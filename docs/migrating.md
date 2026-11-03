@@ -51,6 +51,9 @@ These changes affect how you install or run Site Ops after v1.0.0b7.
 | Want Arc extension settings without a saved Site | Nothing changes for existing use. Review [typed extension settings](#typed-extension-settings). |
 | Upgrade an existing AIO instance that has no configured Site | Nothing changes for existing use. Review the [typed AIO upgrade](#typed-aio-upgrade). |
 | Run v1.0.0b8 content with an earlier Site Ops engine, or produce your own packages | Install the matching engine. Review the [typed map feature](#typed-map-feature). |
+| Use a condition that limits the roles your deployment identity can assign, or run `aio-install` on an instance that already has an AIO extension role on its schema registry | Allow Azure Device Registry Administrator, or manage the role yourself. Review the [schema registry role](#schema-registry-role). |
+| Set `brokerConfig.backendRedundancyFactor` to 1, or run an instance whose default broker has a factor of 1 | Set it to 2 or more for a new installation. Reinstall an existing instance before you upgrade it. Review [broker redundancy](#broker-redundancy). |
+| Upgrade AIO with `aio-upgrade` | Nothing changes for a supported upgrade. Move an AIO target set on `update-extensions` to the Site or `check-upgrade-path`. Review the [upgrade path check](#upgrade-path-check). |
 | Write the YAML key `=` twice in one mapping, quoted or bare | Keep one. Review [repeated equals keys](#repeated-equals-keys). |
 | Match the text of a missing typed input error | Review [missing input messages](#missing-input-messages). |
 | Match the text of a template error from `plan` or `deploy` | Review [template error messages](#template-error-messages). |
@@ -182,12 +185,124 @@ earlier engine refuses a package that declares it, on every route, with
 engine that the content release names. With a local checkout, typed routes on
 an earlier engine fail with `type must be string, boolean or azureResourceId`,
 while configured Sites and `--site-file` runs read no input contract.
+`aio-upgrade` also needs the feature `step-reports/v1`, and an earlier engine
+rejects the `requiredFeatures` key of its Manifest.
 
 If you produce your own packages, add `typed-input-maps/v1` to
 `requiredFeatures`, or `--require-feature typed-input-maps/v1`, for a
 workspace whose input contract declares a `stringMap` input. The producer
-rejects such a workspace without it. See
+rejects such a workspace without it. Add `step-reports/v1` the same way for
+a workspace that contains `aio-upgrade`. See
 [workspace packages](workspace-packages.md#build-workspaces-declared-by-a-release).
+
+### Schema registry role
+
+`aio-install` now gives the AIO extension Azure Device Registry Administrator
+on the schema registry instead of Contributor. If a condition limits
+which roles your deployment identity can assign, allow this role
+(`12675fd7-7f59-493f-9201-f7944860a2f1`). To manage the role yourself, set
+`parameters.skipSchemaRegistryRoleAssignment: true` on the Site, or pass
+`--input skipSchemaRegistryRoleAssignment=true` on a typed route, and the
+content assigns the AIO extension no role on the schema registry. The
+option covers only that grant. The schema registry's own Storage Blob Data
+Contributor grant on its storage account is still assigned, and no earlier
+assignment is removed.
+
+An existing instance keeps its Contributor assignment, and `aio-upgrade`
+changes neither assignment. An `aio-install` run without the option adds the
+new role. With the option it adds none, so assign the role yourself first.
+
+The deployment identity's constrained condition does not let it remove
+Contributor, so an administrator with a separately authorized identity
+removes it, and only after confirming the replacement. Read the AIO
+extension's principal ID, then list its Azure Device Registry Administrator
+assignments at the schema registry. Delete Contributor only when that list
+returns an assignment that you keep, or you keep another grant that gives
+the extension the same access to that registry, and after a new assignment
+has had time to take effect:
+
+```bash
+az k8s-extension show --cluster-type connectedClusters --cluster-name "<cluster>" --resource-group "<resource-group>" --name "<AIO-extension-name>" --query identity.principalId -o tsv
+az role assignment list --assignee "<AIO-extension-principal-ID>" --scope "<schema-registry-resource-ID>" --role "12675fd7-7f59-493f-9201-f7944860a2f1" --query "[].id" -o tsv
+az role assignment list --assignee "<AIO-extension-principal-ID>" --scope "<schema-registry-resource-ID>" --role "b24988ac-6180-42a0-ab88-20f7382dd24c" --query "[].id" -o tsv
+az role assignment delete --ids "<Contributor-role-assignment-ID>"
+```
+
+Azure refuses a second assignment of the same role to the same principal at
+the same scope under another name, with `RoleAssignmentExists`. An
+`aio-install` run that adds the role fails that way when the AIO extension
+already has an Azure Device Registry Administrator assignment at the schema
+registry, for example one created by hand. Find it with the second command
+above. Keep it and set `skipSchemaRegistryRoleAssignment` to true, or have
+the administrator delete it and run `aio-install` again.
+
+### Broker redundancy
+
+A Site that sets `parameters.brokerConfig.backendRedundancyFactor` to 1 now
+fails at the `aio-instance` step of `aio-install`. For a new installation,
+set it to 2 or more, or remove it to use the default of 2.
+
+An existing instance whose default broker has a factor of 1 cannot move to
+2 in place. The default broker can't be modified after deployment, and
+Microsoft does not support MQTT broker upgrades for single replica
+deployments. `aio-upgrade` now reads the factor and stops a version move
+before any change. Every run is a version move except a settled rerun at the
+installed version and train with no other pending version request:
+
+```text
+The default broker runs with a backend redundancy factor of 1, and Azure IoT Operations does not support broker upgrades for a single replica. The default broker cannot change after deployment, so uninstall Azure IoT Operations, then install the target AIO release with a backend redundancy factor of 2 or more.
+```
+
+Uninstall Azure IoT Operations from the cluster, then run `aio-install` for
+the target AIO release with a factor of 2 or more. Replaying `aio-install`
+on the existing instance does not change its broker. See
+[the default broker](https://learn.microsoft.com/azure/iot-operations/manage-mqtt-broker/overview-broker#default-broker-resource)
+and [Upgrade Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-iot-ops/howto-upgrade).
+
+### Upgrade path check
+
+`aio-upgrade` reads the AIO extension and checks the installed AIO version
+before any read that the target release selects and before any change. It stops
+when the target AIO release's supported upgrade list does not include that
+version, or when the move is a downgrade or between preview and GA, for
+example:
+
+```text
+Microsoft's supported upgrade list for AIO release 2609 (1.4.112) does not include AIO 1.1.69. Upgrade to AIO release 2606 first.
+```
+
+Upgrade to the AIO release that the message names, then to your target.
+Supported upgrades and reruns at the same AIO release are unchanged. A build
+of a listed version, such as `1.4.112+support.1`, is not that version. As a
+target it runs with a warning, and an instance that runs one cannot upgrade
+to a release whose list does not name it.
+
+`aio-upgrade` now runs `resolve-aio-extension` and `check-upgrade-path`
+before `resolve-aio`. If custom content sets `aioVersion` or `aioTrain` in a
+parameter file of `update-extensions`, move it to `check-upgrade-path`, or
+set it on the Site. `update-extensions` stops before any write when it would
+apply a target other than the checked one, for example:
+
+```text
+update-extensions would apply AIO 1.4.73 on the stable train, but check-upgrade-path checked AIO 1.4.112 on the stable train. Set the AIO target on the Site, or on the check-upgrade-path step in custom content, not on update-extensions.
+```
+
+`aio-upgrade` also stops before any change when the custom location, host
+cluster or AIO extension that it read is not the instance's own in the
+Site's subscription and resource group, or when the custom location's
+`clusterExtensionIds` does not list the AIO extension. IDs that differ only
+in letter case name the same resource. A resource URL, or an ID with a query
+string such as `?api-version=`, is not a resource ID and does not match. If
+a working installation's custom location omits the AIO extension, or lists
+an earlier one, add the AIO extension's ID to its cluster extensions, or
+reinstall. An AIO extension that Scale Kit did not name is outside what
+`aio-upgrade` supports, and its read fails before the check.
+
+The check also reads the default broker, so the deployment identity needs
+`Microsoft.IoTOperations/instances/brokers/read`, which Contributor
+includes. A broker that reports no backend redundancy factor gives a warning
+on a version move. A failed broker read, such as a missing broker or denied
+access, fails the Site before any change, even for a rerun.
 
 ### Repeated equals keys
 

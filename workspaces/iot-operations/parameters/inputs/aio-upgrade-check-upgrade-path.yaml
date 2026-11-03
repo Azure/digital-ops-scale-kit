@@ -1,0 +1,16 @@
+# Inputs to the check-upgrade-path step of the aio-upgrade manifest.
+# See docs/parameter-resolution.md for the inputs/outputs convention.
+# Consumed by: check-upgrade-path (in manifests/aio-upgrade/manifest.yaml)
+
+# The AIO extension snapshot that update-extensions also consumes, read at the
+# cluster that resolve-aio-extension found through the instance's custom
+# location.
+aio: "{{ steps.resolve-aio-extension.outputs.aio }}"
+
+# The full IDs that resolve-aio-extension read, which the check verifies are
+# the instance's own before it decides.
+identity: "{{ steps.resolve-aio-extension.outputs.identity }}"
+
+# The default broker that resolve-aio-extension read, so the check can refuse a
+# single replica, which cannot upgrade, before any write.
+broker: "{{ steps.resolve-aio-extension.outputs.broker }}"

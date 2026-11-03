@@ -165,6 +165,9 @@ output oidcIssuerUrl string = useSelfHostedIssuer
   ? resolvedCluster.outputs.selfHostedIssuerUrl
   : resolvedCluster.outputs.oidcIssuerUrl
 
+@description('Whether oidcIssuerUrl is the cluster\'s self-hosted issuer rather than its public one, as this step\'s parameters selected.')
+output useSelfHostedIssuer bool = useSelfHostedIssuer
+
 // =====================================================================================
 // Outputs: instance properties (forwarded for safe PUT by downstream templates)
 // =====================================================================================

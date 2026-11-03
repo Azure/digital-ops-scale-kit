@@ -28,6 +28,20 @@ description: |
     - AIO instance must be deployed and running
     - The Site's aioRelease must point to a parameters/aio-releases/<release>.yaml file
 
+  resolve-aio-extension reads the instance and its default broker at one
+  chosen AIO API version, and the AIO Arc extension through the instance's
+  custom location.
+  check-upgrade-path then stops before any read that the target release
+  selects and before any change when the extension it read is not the
+  instance's own, when the target is missing, invalid or contradicts its
+  train, when a version move finds the default broker on a single backend
+  replica, when the target's supported upgrade list does not include the
+  installed AIO version, or when the move is a downgrade or between preview
+  and GA. The extension update applies the target that the check decided on,
+  stops before any write when a parameter file on it would apply another,
+  repeats the check before it writes, and reports only the warnings the check
+  did not.
+
   Out of scope:
     - AIO instance property migrations
     - Child resource types without a release resources module for their API version
@@ -38,11 +52,28 @@ parallel: 3
 # Default selector. Override at the CLI with `-l <key>=<value>`.
 selector: "environment=dev"
 
+# check-upgrade-path and update-extensions report upgrade path warnings
+# through `reports.warnings`.
+requiredFeatures:
+  - step-reports/v1
+
 parameters:
   - parameters/common/common.yaml
   - "parameters/aio-releases/{{ site.properties.aioRelease }}.yaml"
 
 steps:
+  - name: resolve-aio-extension
+    template: templates/aio/upgrade/resolve-aio-extension.bicep
+    scope: resourceGroup
+
+  - name: check-upgrade-path
+    template: templates/aio/upgrade/check-upgrade-path.bicep
+    scope: resourceGroup
+    parameters:
+      - parameters/inputs/aio-upgrade-check-upgrade-path.yaml
+    reports:
+      warnings: warnings
+
   - include: ../_partials/_resolve-aio.yaml
 
   - name: resolve-extensions
@@ -56,6 +87,8 @@ steps:
     scope: resourceGroup
     parameters:
       - parameters/inputs/aio-upgrade-update-extensions.yaml
+    reports:
+      warnings: warnings
 
   - name: deploy-release-resources
     template: templates/aio/upgrade/deploy-release-resources.bicep

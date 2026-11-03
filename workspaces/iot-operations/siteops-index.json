@@ -173,6 +173,14 @@
             "type": "object"
           },
           {
+            "defaultBehavior": "False assigns Azure Device Registry Administrator to the AIO extension identity on the schema registry.",
+            "description": "True assigns no schema registry role, for an AIO extension identity that already has Azure Device Registry Administrator or an equivalent role there. Also set by the typed skipSchemaRegistryRoleAssignment input.",
+            "field": "parameters.skipSchemaRegistryRoleAssignment",
+            "requirement": "optional",
+            "sensitivity": "non-sensitive",
+            "type": "boolean"
+          },
+          {
             "description": "AIO Arc extension settings as string keys and values, also set by the typed aioExtensionSettings input. Each key replaces the release or template value. The values are visible in Azure, so never include secrets.",
             "field": "parameters.aioConfigurationOverrides",
             "requirement": "optional",
@@ -206,7 +214,7 @@
           "An existing resource group and a Kubernetes cluster connected to Azure Arc that meet the selected AIO release's requirements.",
           "Azure CLI for ARM deployment. Source template preparation requires Bicep. Verified workspace packages contain compiled ARM JSON and need no local Bicep compiler for this manifest. This manifest contains no kubectl step.",
           "Guided inputs derived from a resource ID require an explicit read by the selected Azure provider using the operator's already configured Azure identity. Source access and deployment authorization remain separate.",
-          "An authorized deployment identity, including the permissions required to create role assignments. Common guidance is Owner or User Access Administrator plus Contributor.",
+          "An authorized deployment identity, including the permissions required to create role assignments. Common guidance is Contributor plus Role Based Access Control Administrator, with a condition that allows only the roles the content assigns.",
           "Enabling Secret Sync requires OIDC and workload identity to be ready on the cluster beforehand."
         ],
         "removal": [
@@ -283,6 +291,7 @@
           "manifests/aio-upgrade/README.md"
         ],
         "effects": [
+          "Reads the AIO extension and the default broker, then checks the upgrade path before any read that the target release selects and before any change. Stops when the custom location, cluster or extension it read is not the instance's own in the Site's resource group, when the target is invalid, when a version move finds the default broker at a backend redundancy factor of 1, when the target's list does not include the installed AIO version, or when the move is a downgrade or between preview and GA.",
           "Updates extensions and the resources the AIO release requires while preserving supported existing configuration.",
           "With enableCertManager false, leaves the cert-manager extension unread and unchanged.",
           "Does not perform general migrations of instance child resources.",
@@ -290,7 +299,7 @@
         ],
         "inputs": [
           {
-            "description": "The target AIO release. The typed aioRelease input has no default, so the upgrade never selects a target. Choose a supported transition from the instance's current release.",
+            "description": "The target AIO release. The typed aioRelease input has no default, so the upgrade never selects a target. Choose a release whose supported upgrade list includes the AIO version the instance runs.",
             "field": "properties.aioRelease",
             "requirement": "required",
             "sensitivity": "non-sensitive",
@@ -335,7 +344,7 @@
         ],
         "outcome": "Upgrade the AIO extensions and the resources that the selected AIO release explicitly requires.",
         "prerequisites": [
-          "An existing AIO installation and a supported upgrade transition, any patch of the same minor version or the next minor version.",
+          "An existing AIO installation whose AIO version is in the target AIO release's supported upgrade list.",
           "A configured or saved Site with the intended AIO release, or the existing instance ID with typed answers, and permission for the selected updates.",
           "A broker backend redundancy factor of 2 or more, the default, so the broker can upgrade."
         ],

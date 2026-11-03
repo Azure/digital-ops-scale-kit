@@ -73,7 +73,8 @@ _MODEL_FIELDS = {
     }),
     "manifest": frozenset({
         "apiVersion", "kind", "name", "description", "metadata", "spec", "sites",
-        "selector", "siteSelector", "parallel", "parameters", "parameterCompositions", "steps",
+        "selector", "siteSelector", "parallel", "parameters", "parameterCompositions",
+        "requiredFeatures", "steps",
     }),
 }
 
@@ -139,6 +140,8 @@ _CONTENT = (
      "Check local file access and encoding, then validate again."),
     ("schema-unsupported", "A configuration document uses an unsupported schema or kind.",
      "Use the supported document apiVersion and kind."),
+    ("feature-unsupported", "A Manifest requires a Site Ops feature that this engine does not support.",
+     "Install the Site Ops engine that the content release names."),
     ("other", "Configuration validation reported an unclassified problem.",
      "Inspect the detailed error locally, correct the content, and validate again."),
 )
@@ -380,6 +383,8 @@ _definitions.append(_definition(
 CLEANUP_INCOMPLETE = "warning.cleanup-incomplete"
 ARC_PROXY_STOP_FORCED = "warning.arc-proxy-stop-forced"
 ARC_PROXY_EXIT_UNCONFIRMED = "warning.arc-proxy-exit-unconfirmed"
+STEP_REPORTED = "warning.step-reported"
+STEP_REPORT_INVALID = "warning.step-report-invalid"
 _WARNINGS = (
     ("deprecation.manifest-site-selector", "manifest", "A Manifest uses the deprecated siteSelector field.",
      "Rename siteSelector to selector on the Manifest. Both spellings select the same Sites.\n"
@@ -402,6 +407,12 @@ _WARNINGS = (
      "An `az connectedk8s proxy` process may still be running, holding a local port and a connection to the "
      "cluster. When no Site Ops command is running, find that process and stop it, with any process it "
      "started. A local run names the cluster on stderr. The kubectl step's outcome is unchanged."),
+    (STEP_REPORTED, "template", "A deployment step reported a warning.",
+     "The operation outcome is unchanged. Consult the Manifest documentation. Detailed messages are "
+     "available in authorized local stderr or the deployment outputs."),
+    (STEP_REPORT_INVALID, "template", "A deployment step returned an invalid warning report.",
+     "The operation outcome is unchanged. Correct the declared warning output to match the step report "
+     "contract."),
 )
 _definitions.extend(_definition(code, summary, guidance) for code, _, summary, guidance in _WARNINGS)
 WARNING_CODES = frozenset(code for code, *_ in _WARNINGS)

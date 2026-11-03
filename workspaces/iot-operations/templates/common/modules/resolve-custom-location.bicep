@@ -31,3 +31,6 @@ output namespace string = customLocation.properties.namespace
 
 @description('Full ARM resource ID of the host connected cluster.')
 output hostResourceId string = customLocation.properties.hostResourceId
+
+@description('Full ARM resource IDs of the cluster extensions the custom location serves.')
+output clusterExtensionIds array = customLocation.properties.?clusterExtensionIds ?? []

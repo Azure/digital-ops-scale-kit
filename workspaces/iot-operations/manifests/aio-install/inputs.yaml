@@ -89,6 +89,11 @@ inputs:
     description: Install the cert-manager Arc extension.
     sitePath: properties.deployOptions.enableCertManager
     default: true
+  - name: skipSchemaRegistryRoleAssignment
+    type: boolean
+    description: Assign no schema registry role. Set true only when the AIO extension identity already has Azure Device Registry Administrator, or an equivalent role, on the schema registry.
+    sitePath: parameters.skipSchemaRegistryRoleAssignment
+    default: false
   - name: brokerMemoryProfile
     type: string
     description: AIO broker memory profile. Review cluster capacity before selecting another profile.

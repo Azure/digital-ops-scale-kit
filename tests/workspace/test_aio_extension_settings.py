@@ -63,8 +63,13 @@ def _session(tmp_path: Path) -> TemplateCompilationSession:
                 }
                 for name, kind in re.findall(r"^param\s+(\w+)\s+(\w+)", source, re.MULTILINE)
             }
+            template = _arm_template(parameters)
+            template["outputs"] = {
+                name: {"type": kind, "value": None}
+                for name, kind in re.findall(r"^output\s+(\w+)\s+(\w+)", source, re.MULTILINE)
+            }
             Path(argv[argv.index("--outfile") + 1]).write_text(
-                json.dumps(_arm_template(parameters)), encoding="utf-8",
+                json.dumps(template), encoding="utf-8",
             )
         return result
 
@@ -252,9 +257,11 @@ def test_typed_upgrade_applies_settings_over_release_values_at_the_actual_instan
     ]), _observations())
     plan = _plan(workspace, tmp_path, "aio-upgrade", monkeypatch, sites=[site])
     assert [op.identity.step for op in plan.targets[0].operations] == [
-        "resolve-aio", "resolve-extensions", "update-extensions", "deploy-release-resources",
+        "resolve-aio-extension", "check-upgrade-path", "resolve-aio", "resolve-extensions", "update-extensions",
+        "deploy-release-resources",
     ]
     assert resolve_plan_value(_parameters(plan, "resolve-aio")["aioInstanceName"], {}) == "external-instance"
+    assert resolve_plan_value(_parameters(plan, "resolve-aio-extension")["aioInstanceName"], {}) == "external-instance"
     update = _parameters(plan, "update-extensions")
     assert resolve_plan_value(update["aioConfigurationOverrides"], {}) == {
         "observability.metrics.exportIntervalSeconds": "60",
@@ -382,8 +389,9 @@ def test_documented_upgrade_commands_resolve_through_the_cli(workspace, tmp_path
         ):
             assert _invoke(shlex.split(line.replace("<AIO-instance-resource-ID>", INSTANCE_ID))[1:]) == 0
         plan = execute.call_args.args[0].plan
-        assert [op.identity.step for op in plan.targets[0].operations][1:3] == [
-            "resolve-extensions", "update-extensions",
+        assert [op.identity.step for op in plan.targets[0].operations] == [
+            "resolve-aio-extension", "check-upgrade-path", "resolve-aio", "resolve-extensions", "update-extensions",
+            "deploy-release-resources",
         ]
         update = next(op for op in plan.targets[0].operations if op.identity.step == "update-extensions")
         enabled = {entry.key.value: entry.value for entry in update.details.parameters.entries
@@ -416,8 +424,10 @@ def test_upgrade_guide_maps_each_release_to_its_version_and_forbids_downgrades(w
         version = str(yaml.safe_load(release.read_text(encoding="utf-8"))["aioVersion"])
         assert f"| {release.stem} | {version} | {'.'.join(version.split('.')[:2])} |" in readme
     prose = " ".join(readme.split())
-    assert "--query properties.version" in readme
-    assert "Never select an AIO release older than the one the instance runs" in prose
+    assert "--query properties.version" not in readme
+    assert "--query \"[?extensionType=='microsoft.iotoperations'].{installed: currentVersion, requested: version, train: releaseTrain}\"" in readme
+    assert "stops before any change when the target's list does not include it, when the target is older" in prose
+    assert "names the AIO release to upgrade to first when a release in this workspace offers a path" in prose
     assert "returns to the release value on upgrade unless you supply it again" in prose
     assert "../aio-install/README.md#settings-scale-kit-derives" in readme
 

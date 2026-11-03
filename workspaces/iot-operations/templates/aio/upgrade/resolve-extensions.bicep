@@ -2,7 +2,9 @@
 // -------------------------------------------------------------------------------------
 // Resolves the AIO, azure-secret-store, and conditionally cert-manager Arc
 // extensions on the cluster hosting the AIO instance, returning uniform
-// snapshots that update-extensions consumes.
+// snapshots that update-extensions consumes. In aio-upgrade it runs after
+// check-upgrade-path, which decides on the AIO extension that
+// resolve-aio-extension read, and update-extensions writes that one.
 //
 // Discovery: direct `existing` lookups by names sourced from
 // `templates/common/extension-names.bicep`, the same module the install path
@@ -26,11 +28,11 @@
 
 import {
   aioExtensionName as deriveAioExtensionName
-  aioExtensionSuffix as deriveAioExtensionSuffix
   secretStoreExtensionName
   certManagerExtensionName
   certManagerExtensionType
 } from '../../common/extension-names.bicep'
+import { aioExtensionSnapshot } from 'extension-snapshots.bicep'
 
 // =====================================================================================
 // Parameters
@@ -72,18 +74,14 @@ resource certManagerExtension 'Microsoft.KubernetesConfiguration/extensions@2023
 // Outputs: uniform snapshot shape consumed by update-extensions.
 // =====================================================================================
 
-@description('AIO Arc extension snapshot (id, name, extensionType, version, releaseTrain, configurationSettings, identity, releaseNamespace). releaseNamespace is forwarded into update-extensions so the upgrade PUT preserves the cluster namespace stamped by the install path.')
-output aio object = {
-  id: aioExtension.id
-  name: aioExtension.name
-  extensionType: aioExtension.properties.extensionType
-  version: aioExtension.properties.?version ?? ''
-  releaseTrain: aioExtension.properties.?releaseTrain ?? ''
-  configurationSettings: aioExtension.properties.?configurationSettings ?? {}
-  identity: aioExtension.?identity ?? { type: 'None' }
-  releaseNamespace: aioExtension.properties.?scope.?cluster.?releaseNamespace ?? 'azure-iot-operations'
-  extensionSuffix: deriveAioExtensionSuffix(connectedClusterResourceId)
-}
+@description('AIO Arc extension snapshot, in the same shape as resolve-aio-extension.outputs.aio. aio-upgrade checks and writes the snapshot from resolve-aio-extension, and keeps this one for custom content and for the integration tests, which compare the two reads.')
+output aio object = aioExtensionSnapshot(
+  aioExtension.id,
+  aioExtension.name,
+  aioExtension.properties,
+  aioExtension.?identity ?? { type: 'None' },
+  connectedClusterResourceId
+)
 
 @description('Secret store Arc extension snapshot.')
 #disable-next-line outputs-should-not-contain-secrets

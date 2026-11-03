@@ -566,8 +566,9 @@ class TestUpdateInstanceDispatch:
 class TestAioUpgradeChaining:
     """Structural integrity of the aio-upgrade.yaml chain.
 
-    The upgrade manifest fans resolve-aio -> resolve-extensions ->
-    update-extensions -> deploy-release-resources through per-consumer
+    The upgrade manifest fans resolve-aio-extension -> check-upgrade-path and
+    resolve-aio -> resolve-extensions, both into update-extensions, and
+    resolve-aio -> deploy-release-resources, through per-consumer
     chaining files (one chaining YAML per consumer step, named after the
     manifest + consumer step).
     Each consumer step's required Bicep params must be satisfied by
@@ -593,6 +594,11 @@ class TestAioUpgradeChaining:
             "resolve-extensions",
             ("inputs", "aio-upgrade-resolve-extensions.yaml"),
             ("templates", "aio", "upgrade", "resolve-extensions.bicep"),
+        ),
+        (
+            "check-upgrade-path",
+            ("inputs", "aio-upgrade-check-upgrade-path.yaml"),
+            ("templates", "aio", "upgrade", "check-upgrade-path.bicep"),
         ),
         (
             "update-extensions",
@@ -678,11 +684,17 @@ class TestAioUpgradeChaining:
 
     def test_aio_upgrade_chaining_refs_valid_outputs(self, workspace):
         outputs_by_step = {
+            "check-upgrade-path": self._bicep_outputs(
+                workspace / "templates" / "aio" / "upgrade" / "check-upgrade-path.bicep"
+            ),
             "resolve-aio": self._bicep_outputs(
                 workspace / "templates" / "aio" / "resolve-aio.bicep"
             ),
             "resolve-extensions": self._bicep_outputs(
                 workspace / "templates" / "aio" / "upgrade" / "resolve-extensions.bicep"
+            ),
+            "resolve-aio-extension": self._bicep_outputs(
+                workspace / "templates" / "aio" / "upgrade" / "resolve-aio-extension.bicep"
             ),
         }
         for _, chaining_parts, _ in self.CONSUMERS:
@@ -781,7 +793,19 @@ class TestAioUpgradeChaining:
             "chained connectedClusterResourceId; otherwise the resolved name "
             "will not match the name install stamped"
         )
-        assert "deriveAioExtensionSuffix(connectedClusterResourceId)" in resolve_ext
+        snapshot = (
+            workspace / "templates" / "aio" / "upgrade" / "extension-snapshots.bicep"
+        ).read_text(encoding="utf-8")
+        assert "extensionSuffix: aioExtensionSuffix(clusterResourceId)" in snapshot
+        assert re.search(r"aioExtensionSnapshot\([^)]*connectedClusterResourceId\s*\)", resolve_ext)
+
+        # The identity read that aio-upgrade checks and writes derives the name
+        # and the suffix from the cluster resource ID the same way.
+        identity = (
+            workspace / "templates" / "aio" / "upgrade" / "modules" / "read-aio-extension.bicep"
+        ).read_text(encoding="utf-8")
+        assert "name: aioExtensionName(cluster.id)" in identity
+        assert re.search(r"aioExtensionSnapshot\([^)]*cluster\.id\s*\)", identity)
 
 
 
@@ -1142,6 +1166,12 @@ class TestSampleTemplateApiPolicy:
         return oldest
 
     _VERSIONED_MODULE = re.compile(r"-\d{4}-\d{2}-\d{2}(?:-preview)?\.bicep$")
+    # Templates that pin a deliberately chosen API version. aio-upgrade reads the
+    # instance and its broker there to find its AIO extension before the upgrade
+    # path check, at an API version that does not depend on the target release.
+    # tests/workspace/test_aio_upgrade_paths.py records the pin and the API versions
+    # it was chosen against.
+    _NEWEST_PINNED = {Path("templates/aio/upgrade/resolve-aio-extension.bicep")}
 
     def _pin_violations(self, workspace: Path, bicep_files: list[Path]) -> list[str]:
         oldest = self._oldest_versions(workspace)
@@ -1176,6 +1206,7 @@ class TestSampleTemplateApiPolicy:
         bicep_files = [
             f for f in sorted(templates_dir.rglob("*.bicep"))
             if not self._VERSIONED_MODULE.search(f.name)
+            and f.relative_to(workspace) not in self._NEWEST_PINNED
         ]
         assert bicep_files, f"No bicep files found under {templates_dir}"
 
