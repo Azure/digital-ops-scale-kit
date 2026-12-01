@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from siteops import __version__, cache_layout, cli, command_context
+from siteops import diagnostics as diagnostics_module
 from siteops import executor as executor_module
 from siteops.cache_filesystem import CacheError
 from siteops.diagnostics import (
@@ -212,7 +213,10 @@ def test_renderer_refuses_an_invalid_occurrence_count(value):
 
 
 def test_every_engine_warning_names_a_registered_code():
-    constants = {"CLEANUP_INCOMPLETE": CLEANUP_INCOMPLETE}
+    constants = {
+        name: value for name, value in vars(diagnostics_module).items()
+        if isinstance(value, str) and value in WARNING_CODES
+    }
     used = []
     for path in sorted((ROOT / "siteops").glob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):

@@ -19,9 +19,8 @@ Usage:
     siteops -w <workspace> plan <manifest>
     siteops -w <workspace> deploy <manifest>
 
-The package automatically configures Azure CLI User-Agent tracking
-(AZURE_HTTP_USER_AGENT) to include "siteops/{version}" for usage
-telemetry in Azure Activity Logs.
+Each Azure CLI process that Site Ops starts receives AZURE_HTTP_USER_AGENT
+with "siteops/{version}" for usage telemetry in Azure Activity Logs.
 """
 
 __version__ = "1.0.0b1"

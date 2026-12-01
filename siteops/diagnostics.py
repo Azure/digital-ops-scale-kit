@@ -15,8 +15,31 @@ from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Mapping, NamedTuple
 
 _INDEX = "https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/diagnostics.md"
+# A command that repeats a stage needs the options that chose the content and
+# the Sites, and none that only the reporting command accepts.
+_SAME_SELECTION = (
+    "Keep the options that chose the content and Sites: `-w`, `--project`, `--extra-sites-dir`, "
+    "`--approved-source`, `--trust-policy` and `--trusted-root` before the command, and `--source`, "
+    "`--offline-content`, `-l`, `--site-file`, `--input` and `--input-file` after it."
+)
 LOCAL_REPRODUCTION = (
-    "Run `siteops -w <workspace> validate <manifest>` locally for the file and line."
+    "Run `siteops validate <manifest>` locally for the file and line. " + _SAME_SELECTION
+    + " Leave out `--yes`, `-p` and `--describe`, which `validate` does not accept."
+)
+# Each diagnostic names the command that repeats its stage. `validate` checks
+# content without reading Azure resources or preparing operations, so later
+# stages name `plan` instead.
+TARGETING_REPRODUCTION = (
+    "Run `siteops plan <manifest> --describe` locally to see which Sites match. " + _SAME_SELECTION
+    + " Leave out `--yes`, which only `deploy` accepts."
+)
+READ_REPRODUCTION = (
+    "Run `siteops plan <manifest> --describe` locally to repeat the read. " + _SAME_SELECTION
+    + " Leave out `--yes`, which only `deploy` accepts."
+)
+PREPARATION_REPRODUCTION = (
+    "Run `siteops plan <manifest>` locally for the detailed error. " + _SAME_SELECTION
+    + " Leave out `--yes`, which only `deploy` accepts."
 )
 BICEP_COMPILER_SUMMARY = (
     "Azure CLI (`az`) with Bicep is required for Bicep template steps. Install "
@@ -76,15 +99,15 @@ class _Definition:
     member: RegistryCode
     summary: str
     guidance: str
-    content: bool = False
+    reproduction: str | None = None
     addenda: tuple[tuple[str, str], ...] = ()
 
 
 def _definition(
-    code: str, summary: str, guidance: str, *, content: bool = False,
+    code: str, summary: str, guidance: str, *, reproduction: str | None = None,
     addenda: tuple[tuple[str, str], ...] = (),
 ) -> _Definition:
-    return _Definition(RegistryCode(code), summary, guidance, content, addenda)
+    return _Definition(RegistryCode(code), summary, guidance, reproduction, addenda)
 
 
 _CONTENT = (
@@ -133,7 +156,9 @@ _ADDENDA = {
     "schema-unsupported": (("site", "Use SiteTemplate only as an inheritance parent."),),
 }
 _definitions = [
-    _definition(f"content.{code}", summary, guidance, content=True, addenda=_ADDENDA.get(code, ()))
+    _definition(
+        f"content.{code}", summary, guidance, reproduction=LOCAL_REPRODUCTION, addenda=_ADDENDA.get(code, ()),
+    )
     for code, summary, guidance in _CONTENT
 ]
 _PROVIDERS = (
@@ -199,8 +224,42 @@ _GUIDANCE = {
     "run.targeting-required": "Add sites or selector to the Manifest, or pass -l <key>=<value>.",
     "plan.target-set-incomplete": "Correct the Site loading diagnostics or select explicit valid Sites.",
     "run.targeting-incomplete": "Correct the Site loading diagnostics or select explicit valid Sites.",
-    "inputs.invalid": "Run `siteops inputs` for the declared input contract, then correct the answers.",
+    "run.dependency-unavailable": (
+        "Review the outcome of the earlier operation whose outputs this operation reads, "
+        "and correct that failure first."
+    ),
+    "site.invalid": (
+        "Correct the Site file. Run `siteops validate <manifest> --site-file <file>` locally for the file "
+        "and line. Keep the options that chose the content: `-w`, `--project`, `--extra-sites-dir`, "
+        "`--approved-source`, `--trust-policy` and `--trusted-root` before the command, and `--source` and "
+        "`--offline-content` after it. Leave out `--yes`, `-p` and `--describe`, which `validate` does not "
+        "accept."
+    ),
+    "inputs.invalid": (
+        "Run `siteops inputs <manifest>` locally with the same answers to see the problem and the declared "
+        "input contract. Keep the options that chose the content and answers: `-w`, `--project`, "
+        "`--approved-source`, `--trust-policy` and `--trusted-root` before the command, and `--source`, "
+        "`--offline-content`, `--input` and `--input-file` after it. Add `--read-resources` when an answer is "
+        "an Azure resource ID, because `inputs` reads declared resources only then. Leave out `--yes`, `-p`, "
+        "`-l` and `--site-file`, which `inputs` does not accept."
+    ),
     "lookup.missing": "Run `siteops browse` to list Manifests, then use an exact name or path.",
+    "lookup.incomplete": "Use an explicit Manifest path. Run `siteops browse` to list Manifests and their paths.",
+    "lookup.ambiguous": "Use an explicit Manifest path. Run `siteops browse` to list Manifests and their paths.",
+}
+# The command that repeats each preparation stage. Interruption, tool and
+# compiler codes, lookups and the inputs stage carry their own guidance.
+_REPRODUCTIONS = {
+    **dict.fromkeys(("plan.validation-failed", "run.validation-failed"), LOCAL_REPRODUCTION),
+    **dict.fromkeys((
+        "plan.target-set-incomplete", "run.targeting-incomplete", "plan.targeting-empty",
+        "run.targeting-empty", "plan.targeting-required", "run.targeting-required",
+        "plan.targeting.conflict", "plan.subscription-target-missing",
+    ), TARGETING_REPRODUCTION),
+    **dict.fromkeys((
+        "plan.composition-invalid", "plan.operation-preparation-failed", "plan.parameter-selection-invalid",
+        "run.preparation-invalid", "plan.dependency-blocked",
+    ), PREPARATION_REPRODUCTION),
 }
 for _code, _summary in _LEGACY.items():
     _tool = _code.endswith("capability-unavailable")
@@ -209,9 +268,7 @@ for _code, _summary in _LEGACY.items():
         _TOOL_GUIDANCE if _tool else _GUIDANCE.get(
             _code, "Inspect the detailed error locally and correct the reported problem.",
         ),
-        content=not _tool and "compilation" not in _code and _code not in {
-            "run.interrupted", "run.progress-reporting-failed", "run.diagnostic", "plan.diagnostic",
-        },
+        reproduction=_REPRODUCTIONS.get(_code),
     ))
 _RESOURCE_SUMMARIES = {
     "invalid-id": "The resource ID is invalid.",
@@ -247,6 +304,16 @@ _RESOURCE_GUIDANCE = {
         "The subscription is not visible to the account signed in to Azure CLI. "
         "Use an identity with read access to the required subscription."
     ),
+    "nothing-to-read": (
+        "Supply a declared resource ID with `--input` or `--input-file`, or omit `--read-resources`."
+    ),
+    "read-required": (
+        "Run `siteops plan <manifest> --describe` locally to read the declared resources, or "
+        "`siteops inputs <manifest> --read-resources` to preview the Site. Keep the options that chose the "
+        "content and answers: `-w`, `--project`, `--approved-source`, `--trust-policy` and `--trusted-root` "
+        "before the command, and `--source`, `--offline-content`, `--input` and `--input-file` after it. "
+        "Leave out `--yes`, which neither command accepts."
+    ),
 }
 for _code, _summary in _RESOURCE_SUMMARIES.items():
     _definitions.append(_definition(
@@ -254,28 +321,89 @@ for _code, _summary in _RESOURCE_SUMMARIES.items():
         _RESOURCE_GUIDANCE.get(
             _code, "Check the declared input and required read access. Use `siteops inputs` for the input contract.",
         ),
-        content=True,
+        reproduction=None if _code in {"nothing-to-read", "read-required"} else READ_REPRODUCTION,
     ))
+# Content source admission: what a project, an approved source or the content
+# cache can report before a command reads any content, with its remedy. Every
+# other code from those families publishes `source.unavailable`.
+SOURCE_UNAVAILABLE = "source.unavailable"
+_SOURCE_FAMILIES = frozenset({"project", "source", "cache", "artifact", "path"})
+_OFFLINE_RESTORE = (
+    "Run the command once without `--offline-content` where the source is reachable, so Site Ops restores "
+    "the verified package to the cache. Then work offline again."
+)
+_SOURCES = (
+    ("project.missing", "The project directory was not found.",
+     "Pass an existing operator project directory with `--project`, or run the command from that directory."),
+    ("project.io", "The project directory or its workspace pin could not be read.",
+     "Check local access to the project directory and its `siteops.pin` file, then rerun the command."),
+    ("project.pin-missing", "The project has no workspace pin.",
+     "Pin a verified release with `siteops project pin`, or put `-w <workspace>` before the command to use "
+     "local content."),
+    ("project.pin-invalid", "The project's workspace pin is invalid.",
+     "Record the pin again with `siteops project pin`. Do not edit `siteops.pin` by hand."),
+    ("project.trust-required", "Verified content requires an approved source or trust files.",
+     "Put `--approved-source NAME` before the command, or supply both `--trust-policy` and `--trusted-root`. "
+     "Enroll a source first with `siteops source enroll NAME`. A local run names an enrolled source on stderr."),
+    ("project.cache-overlap", "The project directory and the content cache overlap.",
+     "Choose project and cache directories in separate directory trees. `SITEOPS_CACHE_DIR` selects the cache."),
+    ("source.profile-missing", "The approved source is not enrolled.",
+     "Run `siteops source list` to see the enrolled names, or enroll one with `siteops source enroll NAME`."),
+    ("source.profile-expired", "The approved source's enrollment has expired.",
+     "Renew it with `siteops source enroll NAME`. For a custom policy, remove the name and enroll it again "
+     "with reviewed trust files."),
+    ("cache.missing", "The selected package is not in the content cache.", _OFFLINE_RESTORE),
+    ("cache.proof-missing", "The proof for the selected package is not in the content cache.", _OFFLINE_RESTORE),
+    (SOURCE_UNAVAILABLE, "Site Ops could not obtain or verify the selected content.",
+     "Run the command locally for the detailed error. Check the project's pin with `siteops project show`, "
+     "the approved source with `siteops source show NAME` and the cache with `siteops cache list`, then rerun "
+     "the command."),
+)
+_definitions.extend(_definition(code, summary, guidance) for code, summary, guidance in _SOURCES)
+
+
+def is_source_code(code: str) -> bool:
+    """Whether a project, approved source or cache failure code publishes a source diagnostic."""
+    return type(code) is str and (
+        code in {entry for entry, *_ in _SOURCES} or code.partition(".")[0] in _SOURCE_FAMILIES
+    )
+
+
+EXECUTION_SETTING_INVALID = "run.execution-setting-invalid"
+_definitions.append(_definition(
+    EXECUTION_SETTING_INVALID, "An execution setting in the environment is unusable.",
+    "Set `SITEOPS_ARC_PROXY_WAIT`, `SITEOPS_ARC_PROXY_MAX_PORT_RETRIES` or "
+    "`SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS` to a whole number from 1 to 999999999, or unset it to use its "
+    "default. Nothing was submitted. The error on stderr names the variable.",
+))
 # Warnings that the engine logs on stderr and also records for result documents.
 CLEANUP_INCOMPLETE = "warning.cleanup-incomplete"
+ARC_PROXY_STOP_FORCED = "warning.arc-proxy-stop-forced"
+ARC_PROXY_EXIT_UNCONFIRMED = "warning.arc-proxy-exit-unconfirmed"
 _WARNINGS = (
     ("deprecation.manifest-site-selector", "manifest", "A Manifest uses the deprecated siteSelector field.",
      "Rename siteSelector to selector on the Manifest. Both spellings select the same Sites.\n"
-     "Run `siteops -w <workspace> validate <manifest>` locally to see the Manifest file on stderr.", False),
+     "Run `siteops -w <workspace> validate <manifest>` locally to see the Manifest file on stderr."),
     ("warning.manifest-site-repeated", "manifest", "A Manifest lists the same Site more than once.",
      "Remove the repeated Site name from sites. Site Ops deploys each Site once.\n"
-     "Run `siteops -w <workspace> validate <manifest>` locally to see the Manifest and Site names on stderr.",
-     False),
+     "Run `siteops -w <workspace> validate <manifest>` locally to see the Manifest and Site names on stderr."),
     (CLEANUP_INCOMPLETE, None, "Site Ops could not remove some of its temporary or staging files.",
      "When no Site Ops command is running, remove the leftovers. They are usually in the Site Ops temporary "
      "directory, which is `SITEOPS_TEMP_DIR` or the system default, or in the cache's `staging` folder. A local "
      "run names each leftover on stderr. If output redaction withheld a location, look in the folder the "
      "command was writing to. Temporary deployment files can hold resolved parameter values. The command "
-     "outcome is unchanged.", False),
+     "outcome is unchanged."),
+    (ARC_PROXY_STOP_FORCED, None, "An Arc proxy did not stop on request, so Site Ops tried to end its process.",
+     "Site Ops observed that the `az connectedk8s proxy` process it started has exited. The message on stderr "
+     "says whether Site Ops ended it. A process that the proxy started can still be running, holding a local "
+     "port and a connection to the cluster. When no Site Ops command is running, look for one and stop it. A "
+     "local run names the cluster on stderr. The kubectl step's outcome is unchanged."),
+    (ARC_PROXY_EXIT_UNCONFIRMED, None, "Site Ops could not confirm that an Arc proxy exited.",
+     "An `az connectedk8s proxy` process may still be running, holding a local port and a connection to the "
+     "cluster. When no Site Ops command is running, find that process and stop it, with any process it "
+     "started. A local run names the cluster on stderr. The kubectl step's outcome is unchanged."),
 )
-_definitions.extend(
-    _definition(code, summary, guidance, content=content) for code, _, summary, guidance, content in _WARNINGS
-)
+_definitions.extend(_definition(code, summary, guidance) for code, _, summary, guidance in _WARNINGS)
 WARNING_CODES = frozenset(code for code, *_ in _WARNINGS)
 _WARNING_SUBJECTS = MappingProxyType({code: subject for code, subject, *_ in _WARNINGS})
 _base_definitions = MappingProxyType({entry.member.value: entry for entry in _definitions})
@@ -314,7 +442,7 @@ for _code, _aliases in _PUBLIC_NAMES.items():
         _base = _base_definitions[_aliases[0]]
         _definitions.append(_definition(
             _code, _ALIAS_SUMMARIES.get(_code, _base.summary), _base.guidance,
-            content=_base.content, addenda=_base.addenda,
+            reproduction=_base.reproduction, addenda=_base.addenda,
         ))
 REGISTRY = MappingProxyType({entry.member.value: entry for entry in _definitions})
 _PUBLIC_MEMBERS = MappingProxyType({
@@ -325,7 +453,12 @@ _PUBLIC_MEMBERS = MappingProxyType({
 
 
 def resolve_member(code: str, kind: str = "ValidationResult", *, private: bool = False) -> RegistryCode:
-    """Resolve producer codes without admitting producer text or prefix matches."""
+    """Resolve producer codes without admitting producer text or prefix matches.
+
+    An unregistered code from a content source family, such as `cache.identity`,
+    resolves to the one fixed `source.unavailable` member, never a member that
+    its spelling names.
+    """
     if type(code) is str:
         if not private:
             member = _PUBLIC_MEMBERS.get((code, kind))
@@ -337,6 +470,9 @@ def resolve_member(code: str, kind: str = "ValidationResult", *, private: bool =
         entry = REGISTRY.get(code)
         if entry is not None:
             return entry.member
+        # A fixed member for a whole producer family, never one the code names.
+        if code.partition(".")[0] in _SOURCE_FAMILIES:
+            return REGISTRY[SOURCE_UNAVAILABLE].member
     fallback = {"DeploymentPlan": "plan.diagnostic", "DeploymentRun": "run.diagnostic"}.get(kind, "content.other")
     return REGISTRY[fallback].member
 
@@ -356,8 +492,8 @@ def public_entry(member: RegistryCode, subject: str | None) -> PublicEntry:
     addendum = dict(definition.addenda).get(subject) if type(subject) is str else None
     if addendum:
         guidance = f"{guidance} {addendum}"
-    if definition.content:
-        guidance = f"{guidance}\n{LOCAL_REPRODUCTION}"
+    if definition.reproduction:
+        guidance = f"{guidance}\n{definition.reproduction}"
     return PublicEntry(member.value, definition.summary, guidance, f"{_INDEX}#{member.value.replace('.', '')}")
 
 

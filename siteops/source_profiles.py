@@ -23,7 +23,12 @@ from siteops.cache_filesystem import (
     make_private_directory,
 )
 from siteops.cache_layout import write_new
-from siteops.github_attestation import GitHubArtifactPolicy, fetch_trusted_root, load_github_policy
+from siteops.github_attestation import (
+    GitHubArtifactPolicy,
+    check_trusted_root,
+    fetch_trusted_root,
+    load_github_policy,
+)
 from siteops.github_source import GitHubReference
 from siteops.runtime import RuntimePaths, create_private_directory
 
@@ -213,6 +218,7 @@ def _checked_inputs(
         or policy.valid_until <= datetime.now(timezone.utc)
     ):
         raise SourceProfileError("The source, policy and trusted root do not agree.")
+    check_trusted_root(root_bytes)
     return name, f"github:{reference.owner}/{reference.repository}", policy, policy_bytes, root_bytes
 
 

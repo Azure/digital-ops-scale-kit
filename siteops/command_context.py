@@ -40,6 +40,17 @@ from siteops.workspace_source import ResolvedWorkspaceSource
 logger = logging.getLogger(__name__)
 
 
+class CommandOptionError(ValueError):
+    """Command options that cannot be used together or as given.
+
+    A usage refusal: commands report it on stderr and write no result document.
+    """
+
+
+class ProjectOptionError(ProjectError, CommandOptionError):
+    """A usage refusal that commands handling project errors report as one."""
+
+
 @dataclass(frozen=True)
 class SourceRequest:
     reference: str
@@ -56,19 +67,19 @@ def resolve_source_request(
 
     if value is None:
         if approved_source is None:
-            raise ProjectError("Select --source or an approved source.")
+            raise ProjectOptionError("Select --source or an approved source.")
         value = read_source(approved_source, require_valid=not for_inspection).reference
     if not isinstance(value, str) or not value or value != value.strip():
-        raise ProjectError("Source selection must be a locator or approved source name.")
+        raise ProjectOptionError("Source selection must be a locator or approved source name.")
     if "@" in value:
         if release is not None:
-            raise ProjectError("The source release was specified more than once.")
+            raise ProjectOptionError("The source release was specified more than once.")
         value, _, release = value.rpartition("@")
         if not value or not release:
-            raise ProjectError("Source selection must include a nonempty source and release.")
+            raise ProjectOptionError("Source selection must include a nonempty source and release.")
     if not value.startswith(("github:", "https://")):
         if approved_source is not None:
-            raise ProjectError(
+            raise ProjectOptionError(
                 "Choose one approved source: --source NAME@RELEASE or --approved-source NAME, not both."
             )
         approved_source = value
@@ -126,7 +137,7 @@ def require_trust_inputs(
 ) -> tuple[Path, Path]:
     if approved_source is not None:
         if policy is not None or trusted_root is not None:
-            raise ProjectError("Choose --approved-source or explicit trust files, not both.")
+            raise ProjectOptionError("Choose --approved-source or explicit trust files, not both.")
         profile = read_source(approved_source)
         if source_reference is not None and profile.reference.casefold() != source_reference.casefold():
             error = ProjectError("The approved source does not match the selected workspace source.")
@@ -204,17 +215,17 @@ def open_command_context(
     root = project_root(selected_project) if selected_project is not None else None
     if command == "sites" and root is not None:
         if policy is not None or trusted_root is not None or approved_source is not None:
-            raise ProjectError("Trust options apply to package use, not Site inspection.")
+            raise ProjectOptionError("Trust options apply to package use, not Site inspection.")
         yield CommandContext(root, root, project=root)
         return
     if source is None and (workspace is not None or root is None):
         if policy is not None or trusted_root is not None or approved_source is not None:
-            raise ValueError(
+            raise CommandOptionError(
                 "--approved-source, --trust-policy and --trusted-root apply only to a workspace pin "
                 "or --source content, not to a local workspace."
             )
         if offline:
-            raise ValueError("--offline-content applies only to a workspace pin, not to a local workspace.")
+            raise CommandOptionError("--offline-content applies only to a workspace pin, not to a local workspace.")
         selected = workspace if workspace is not None else (discover(current) or current)
         selected = Path(selected).resolve()
         if not selected.is_dir():
@@ -222,14 +233,14 @@ def open_command_context(
         yield CommandContext(selected, root if root is not None else selected, project=root)
         return
     if source is not None and offline:
-        raise ProjectError("Direct release selection needs source access. Use a project pin for --offline-content.")
+        raise ProjectOptionError("Direct release selection needs source access. Use a project pin for --offline-content.")
     request = resolve_source_request(source, approved_source=approved_source) if source is not None else None
     if request is not None and request.release is None:
-        raise ProjectError("Direct source use requires an explicit published release: --source SOURCE@RELEASE.")
+        raise ProjectOptionError("Direct source use requires an explicit published release: --source SOURCE@RELEASE.")
     if request is not None and workspace is not None and (
         workspace.is_absolute() or ".." in workspace.parts
     ):
-        raise ProjectError("A source workspace must be a relative published workspace path.")
+        raise ProjectOptionError("A source workspace must be a relative published workspace path.")
     selection = read_pin(root).pin if request is None else None
     cache_root = default_cache_root()
     approval = request.approved_source if request is not None else approved_source

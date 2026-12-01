@@ -16,6 +16,7 @@ import pytest
 
 from tests.shell_helpers import bash_path, run_script, write_executable
 from tests.verification_helpers import verified_observation
+from tests.yaml_documents import cached_safe_load
 
 GUIDE = Path(__file__).resolve().parent.parent / "docs" / "install-siteops.md"
 INSTALL_HEADING = "### 1. Install Site Ops and approve the official source\n"
@@ -552,6 +553,108 @@ def test_windows_guide_requires_copied_launcher_and_preserves_pipx_migration():
     assert "rejects file symlinks" in guide
     assert "`pipx uninstall siteops`" in guide
     assert "pipx install siteops" not in guide
+
+
+# Each placeholder in the restricted networks commands, and the CI variable that replaces it.
+RESTRICTED_PLACEHOLDERS = {
+    "<zip-sha256>": "$SITEOPS_ZIP_SHA256",
+    "<workspace>": "$SITEOPS_WORKSPACE",
+}
+RESTRICTED_HOSTS = {
+    "github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com", "raw.githubusercontent.com", "cli.github.com",
+}
+
+
+def _restricted_job():
+    ci = GUIDE.parent.parent / ".github" / "workflows" / "ci.yaml"
+    return cached_safe_load(ci.read_text(encoding="utf-8"))["jobs"]["restricted-network"]
+
+
+def _restricted_step(name):
+    return next(step for step in _restricted_job()["steps"] if step["name"] == name)
+
+
+def _documented_restricted_blocks():
+    guide = GUIDE.read_text(encoding="utf-8")
+    section = guide.split("\n## Restricted networks\n", 1)[1].split("\n## ", 1)[0]
+    inside = section.split("\n### Inside your network\n", 1)[1].split("\n### ", 1)[0]
+    return re.findall(r"```bash\n(.*?)\n```", inside, re.DOTALL)
+
+
+def test_restricted_network_job_runs_the_documented_commands():
+    documented = "\n".join(_documented_restricted_blocks())
+    assert set(re.findall(r"<[a-z0-9-]+>", documented)) == set(RESTRICTED_PLACEHOLDERS)
+    for placeholder, variable in RESTRICTED_PLACEHOLDERS.items():
+        documented = documented.replace(placeholder, variable)
+    assert _restricted_step("Install and run the documented commands")["run"].splitlines() == (
+        documented.splitlines()
+    )
+    staging = _restricted_step("Stage a substitute ZIP, workspace and Bicep")["run"]
+    for variable in RESTRICTED_PLACEHOLDERS.values():
+        assert f'echo "{variable[1:]}=' in staging
+
+
+@pytest.mark.parametrize("digest", ["matching", "different"])
+def test_restricted_network_install_stops_before_extraction_when_the_digest_differs(tmp_path, digest):
+    block = next(block for block in _documented_restricted_blocks() if "sha256sum" in block)
+    archive = tmp_path / "siteops-install.zip"
+    archive.write_bytes(b"verified bundle bytes")
+    recorded = hashlib.sha256(archive.read_bytes()).hexdigest() if digest == "matching" else "0" * 64
+    calls = tmp_path / "calls"
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "fakes").mkdir()
+    recorder = '#!/usr/bin/env bash\nprintf "%s %s\\n" "{name}" "$*" >> "$CALLS"\n'
+    write_executable(tmp_path / "fakes" / "python", recorder.format(name="env-python"))
+    write_executable(tmp_path / "fakes" / "siteops", recorder.format(name="env-siteops"))
+    write_executable(tmp_path / "bin" / "python3", recorder.format(name="python3") + (
+        'if [[ "$1 $2 $3" == "-m zipfile -e" ]]; then mkdir -p "$5/wheels"; fi\n'
+        'if [[ "$1 $2" == "-m venv" ]]; then mkdir -p "$3/bin" && cp "$FAKES/python" "$FAKES/siteops" "$3/bin/"; fi\n'
+    ))
+    # A pasted block runs in a shell without errexit, so the block itself must stop.
+    result = run_script(
+        block.replace("<zip-sha256>", recorded), tmp_path,
+        {"CALLS": bash_path(calls), "FAKES": bash_path(tmp_path / "fakes")}, shell_options=(),
+    )
+    if digest == "different":
+        assert result.returncode != 0
+        assert not calls.exists() and not (tmp_path / "siteops-bundle").exists()
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [line.split(" ", 1)[0] for line in calls.read_text().splitlines()] == [
+        "python3", "python3", "env-python", "env-siteops",
+    ]
+
+
+def test_restricted_network_job_blocks_the_selected_hosts_before_the_documented_commands():
+    job = _restricted_job()
+    assert job["permissions"] == {"contents": "read"}
+    assert set(job["env"]["BLOCKED_HOSTS"].split()) == RESTRICTED_HOSTS
+    names = [step["name"] for step in job["steps"]]
+    block = names.index("Block the selected GitHub hosts")
+    assert block < names.index("Check the block") < names.index("Install and run the documented commands")
+    # The runner downloads actions from GitHub, so every step after the block runs a script.
+    assert all("uses" not in step for step in job["steps"][block:])
+    assert job["steps"][-1]["if"] == "always()"
+
+
+@pytest.mark.parametrize("leak", ["none", "resolves", "unresolved", "connects"])
+def test_restricted_network_block_proof_fails_while_a_host_is_reachable(tmp_path, leak):
+    (tmp_path / "bin").mkdir()
+    write_executable(tmp_path / "bin" / "getent", """#!/usr/bin/env bash
+case "$LEAK:$2" in
+  resolves:api.github.com) echo "140.82.112.6 STREAM $2" ;;
+  unresolved:api.github.com) exit 2 ;;
+  *) printf '0.0.0.0 STREAM %s\\n:: STREAM %s\\n' "$2" "$2" ;;
+esac
+""")
+    write_executable(tmp_path / "bin" / "curl", '#!/usr/bin/env bash\n[[ "$LEAK" == connects ]] || exit 7\n')
+    result = run_script(
+        _restricted_step("Check the block")["run"], tmp_path,
+        {"BLOCKED_HOSTS": _restricted_job()["env"]["BLOCKED_HOSTS"], "LEAK": leak},
+    )
+    assert (result.returncode == 0) is (leak == "none"), result.stdout + result.stderr
+    assert ("::error::" in result.stdout) is (leak != "none")
 
 
 def _candidate_blocks():

@@ -308,6 +308,14 @@ replaces `{{ item }}` in order. An omitted property or `[]` loads no files. A
 scalar value reports the list migration rather than iterating its characters.
 Every expanded path stays inside the workspace.
 
+In `forEach`, `when`, parameter file paths, and `{{ site.properties }}` and
+`{{ site.parameters }}` references, a path joins names with dots. A name may
+contain `-`, and a bracket may only follow a name as one decimal index, written
+as `0` or without leading zeros, such as `waves[1]`. A `when` path cannot index
+a name that contains `-`, and a parameter file path reads Site properties, not
+Site parameters. Site Ops checks the Manifest's paths when it loads, and the
+paths in each parameter file that validation reads.
+
 `collections` names the composed parameter arrays that source may contribute.
 A source carrying a governed collection must use the object form. The
 composition rules come from one or more fixed workspace contracts:

@@ -47,6 +47,7 @@ login and deployment are separate.
 | [You have uv](#install-the-release-wheel) | uv and a package feed that serves the runtime dependencies are already configured. | uv from an approved channel and a configured package feed. |
 | [One command](#bootstrap-from-https) | uv is not installed, or you want the verified installation archive. | Supported shell, `curl` and GitHub CLI 2.95 or newer. No administrator rights. |
 | [Checks the script's GitHub attestation before it runs](#verify-the-bootstrap-script) | Your policy requires publisher provenance before any installer code runs. | The same as one command, with GitHub CLI 2.95 or newer in version 2 from an approved channel. No GitHub login. |
+| [Restricted networks](#restricted-networks) | Your network blocks GitHub. | A connected machine to verify the release. Inside your network, Python 3.10 or newer, and Azure CLI and Bicep from approved channels. |
 
 Managed environments can [provision approved tools first](#before-you-start),
 then use the same verified bootstrap. This keeps one bundle verification
@@ -434,16 +435,18 @@ The script verifies `siteops` inside its child shell and prints its
 
 On Windows, the bootstrap then adds that directory to your user PATH with
 `uv tool update-shell`, unless the directory is already there. An existing
-entry counts when PowerShell would find this installation's `siteops.exe`
-through it, including another spelling of the folder, such as other letter
-case or a trailing `\`, and a link to it. The bootstrap compares Windows
-file IDs, so another spelling counts only when Windows reports the ID of
-the file found through it. PowerShell ignores spaces before an entry but
-searches no entry in quotes or with spaces after it, so those entries do
-not count. An entry also needs a drive or a network share, because one such
-as `\Users\me\.local\bin` depends on the current drive. The bootstrap never
-changes the machine PATH or the order of other entries. Open a new terminal
-to use `siteops`, or add the directory to the current terminal:
+entry counts when every PowerShell release would find this installation's
+`siteops.exe` through it, including another spelling of the folder, such as
+other letter case or a trailing `\`, and a link to it. The bootstrap compares
+Windows file IDs, so another spelling counts only when Windows reports the ID
+of the file found through it. PowerShell ignores spaces before an entry and
+searches no entry in quotes, so a quoted entry does not count. An entry with
+spaces after it does not count either, because Windows PowerShell and
+PowerShell 7.6 or earlier search no such entry. An entry also needs a drive
+or a network share, because one such as `\Users\me\.local\bin` depends on the
+current drive. The bootstrap never changes the machine PATH or the order of
+other entries. Open a new terminal to use `siteops`, or add the directory to
+the current terminal:
 
 ```powershell
 $env:PATH = "<printed command directory>;" + $env:PATH
@@ -455,6 +458,8 @@ unless Windows reports no file ID for that command or for this
 installation. Windows searches the machine PATH entries before the user
 entries, so a command in a machine entry runs first. In each folder,
 PowerShell runs a `siteops.ps1` script before any other `siteops` file.
+PowerShell 7.7 and later also search an entry with spaces after it, so the
+warning covers a command that only those releases run first.
 Remove that command with the tool that installed it. With
 `-NoModifyPath`, or when the user PATH cannot be checked or updated, the
 bootstrap prints the commands for this terminal and for new terminals
@@ -633,6 +638,128 @@ downloads and trusted root refresh can require network access. A managed
 environment must approve those channels and storage locations before use.
 If its policy cannot permit them, stop and use an independently approved
 managed distribution rather than bypassing verification.
+
+## Restricted networks
+
+You can install and run Site Ops where your network blocks GitHub. The
+publisher is verified only on a connected machine. Inside your network, the
+SHA-256 digest and source commit that you record there are what tie the
+copied files to that verification, so compare them after every transfer.
+Nothing checks the publisher again when you install from those copies or run
+the imported workspace, so keep them where only approved people can change
+them.
+
+### On a connected machine
+
+Install the release with the [verified bootstrap](#verify-the-bootstrap-script).
+It checks `siteops-install.zip` against its publisher before it installs
+anything, and keeps that ZIP in `<data>/install-downloads/<selection>/`, as
+[installation storage](saved-data.md#installation-storage) describes.
+Record the ZIP's SHA-256, for example with `sha256sum` or `Get-FileHash`.
+
+Clone the content at the same release, and check that the printed commit
+is the source commit in your reviewed release instructions. Record that
+commit:
+
+```bash
+git clone --depth 1 --branch "<release>" https://github.com/Azure/digital-ops-scale-kit
+git -C digital-ops-scale-kit rev-parse HEAD
+```
+
+Carry the ZIP and the repository into your network, for example by
+importing the repository into Azure Repos. Keep the recorded digest and
+commit with your review, apart from the copied files.
+
+### Inside your network
+
+These commands use a Linux shell and Python 3.10 or newer. Run this block
+in the folder with the copied ZIP. It stops unless the ZIP matches the digest
+you recorded, then installs the engine wheel from the ZIP into a new
+environment, without a package index:
+
+```bash
+(
+  set -euo pipefail
+  echo "<zip-sha256>  siteops-install.zip" | sha256sum --check --strict
+  python3 -m zipfile -e siteops-install.zip siteops-bundle
+  python3 -m venv siteops-env
+  siteops-env/bin/python -m pip install --no-index --find-links siteops-bundle/wheels \
+    siteops-bundle/wheels/siteops-*-py3-none-any.whl
+  siteops-env/bin/siteops --version
+)
+```
+
+To use an internal feed instead, upload the wheels that the block extracts
+to `siteops-bundle/wheels`, and install `siteops==<version>` from that feed.
+`<version>` is the version in the engine wheel's name,
+`siteops-<version>-py3-none-any.whl`. A content release can select an engine
+from an earlier release, so do not assume it matches the content tag.
+
+`plan` and `deploy` also need Azure CLI 2.70.0 or newer and Bicep. The
+release verification does not cover them, so install them from channels
+your organization approves, with `bicep` on `PATH` as in a
+[manual installation](https://learn.microsoft.com/azure/azure-resource-manager/bicep/install#install-manually).
+Azure CLI otherwise downloads Bicep on first use and checks for newer
+releases, so tell it to use yours:
+
+```bash
+az config set bicep.use_binary_from_path=true bicep.check_version=false
+```
+
+In a pipeline, you can set the `AZURE_BICEP_USE_BINARY_FROM_PATH` and
+`AZURE_BICEP_CHECK_VERSION` variables to the same values instead.
+
+Check that the imported repository is a clean checkout of the commit you
+recorded: in a clone of it, `git status --porcelain` prints nothing and
+`git rev-parse HEAD` prints that commit. Then run its content as a local
+workspace from the folder with `siteops-env`. `plan --describe` needs
+neither Azure CLI nor Bicep, and `plan` compiles the templates with your
+Bicep. These commands need no Azure sign in for the Sites in your workspace.
+
+```bash
+siteops-env/bin/siteops -w "<workspace>" validate aio-install
+siteops-env/bin/siteops -w "<workspace>" plan aio-install --describe
+siteops-env/bin/siteops -w "<workspace>" plan aio-install
+```
+
+In Azure Pipelines, reference the imported repository as a `git` resource
+and set `siteopsSource` on `siteops-validate.yaml` and `siteops-deploy.yaml`.
+The agent then installs Site Ops with pip from its configured feed, instead
+of running the bootstrap, which downloads from GitHub:
+
+```yaml
+resources:
+  repositories:
+    - repository: scalekit
+      type: git
+      name: <project>/<imported-repository>
+      ref: refs/tags/<release>
+
+stages:
+  - template: /.pipelines/templates/siteops-validate.yaml@scalekit
+    parameters:
+      templateRepository: scalekit
+      workspace: <workspace>
+      manifest: <manifest>
+      siteopsSource: siteops==<version>
+```
+
+[CI/CD setup](ci-cd-setup.md#reference-the-deployment-template-from-another-repository)
+describes the other parameters. An agent that you host needs the template's
+Python version in its
+[tool cache](https://learn.microsoft.com/azure/devops/pipelines/tasks/reference/use-python-version-v0#how-can-i-configure-a-self-hosted-agent-to-use-this-task).
+
+### Network access during deployment
+
+AIO and Azure Arc need no GitHub access. Allow the endpoints in
+[Azure IoT Operations endpoints](https://learn.microsoft.com/azure/iot-operations/deploy-iot-ops/overview-deploy#azure-iot-operations-endpoints),
+which links the Azure Arc and Azure CLI lists it needs. For traffic inside
+the cluster, see
+[network policies for Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-layered-network/howto-configure-network-policies).
+
+The OPC UA samples, `opc-ua-solution` and `aio-with-opc-ua`, currently
+download their simulator manifest from `raw.githubusercontent.com` while
+they deploy, so they need that host.
 
 ## Use the installed CLI
 

@@ -1,16 +1,19 @@
 """Keep the Copilot plugin's manifests, links and skill commands aligned with the CLI."""
 
+import io
 import json
 import re
 import shlex
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
 import yaml
 
 from siteops import cli
+from siteops.guided_inputs import load_contract
 from tests.test_consumer_compatibility import RELEASE_COMMIT, _tagged_commit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +40,7 @@ PLACEHOLDERS = {
     "<site-name>": "plant-two",
     "<other-site-name>": "plant-three",
     "<aio-release>": "2609",
+    "<true-or-false>": "true",
 }
 
 
@@ -216,6 +220,141 @@ def test_upgrade_skill_maps_each_aio_release_to_its_minor_version():
         else:
             expected = f"{releases[0]} to {releases[-1]} are {minor}"
         assert expected in skill
+
+
+
+UPGRADE_SKILL = PLUGIN / "skills" / "upgrade-aio" / "SKILL.md"
+
+
+def _released_workspace(tmp_path):
+    """Extract the published release's IoT Operations workspace."""
+    _tagged_commit()
+    # From a subdirectory, git archive keeps only that directory's files.
+    top = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True, timeout=30,
+    ).stdout.strip()
+    archive = subprocess.run(
+        ["git", "-C", top, "archive", f"{RELEASE_COMMIT}:workspaces/iot-operations"],
+        capture_output=True, check=True, timeout=60,
+    ).stdout
+    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+        bundle.extractall(tmp_path / "iot-operations", filter="data")
+    return tmp_path / "iot-operations"
+
+
+def _route_command(prefix, manifest):
+    (command,) = [
+        _argv(command) for command in _commands([UPGRADE_SKILL])
+        if command.startswith(prefix) and f" {manifest} " in command and "--input" in command
+    ]
+    return command, [command[index + 1] for index, token in enumerate(command) if token == "--input"]
+
+
+# What Azure holds for one installation: an instance, its custom location and the cluster that hosts it.
+INSTANCE = f"{ARM}/Microsoft.IoTOperations/instances/plant-one-aio"
+CUSTOM_LOCATION = f"{ARM}/Microsoft.ExtendedLocation/customLocations/plant-one-location"
+CLUSTER = f"{ARM}/Microsoft.Kubernetes/connectedClusters/plant-one-arc"
+AZURE = {
+    INSTANCE: {"extendedLocation.name": CUSTOM_LOCATION},
+    CUSTOM_LOCATION: {"properties.hostResourceId": CLUSTER},
+}
+
+
+def _saved_site_route_from_an_instance():
+    """Follow the saved Site route with only an instance ID, through the skill's own lookups.
+
+    Each lookup's unknown placeholder is what the lookup before it printed,
+    so the cluster in the saved Site comes from Azure, not from the test.
+    """
+    text = UPGRADE_SKILL.read_text(encoding="utf-8")
+    route = text.split("### Saved Site route", 1)[1].split("## 3.", 1)[0]
+    lookups = [
+        line.strip() for block in re.findall(r"```text\n(.*?)```", route, re.DOTALL)
+        for line in block.splitlines() if line.strip().startswith("az ")
+    ]
+    name = INSTANCE.rsplit("/", 1)[1]
+    known = {
+        "<instance-resource-ID>": INSTANCE, "<site-name>": name.removesuffix("-aio"), "<project>": "./factory",
+        "<source>": "official", "<release>": "v1.0.0b7", "<aio-release>": "2609",
+    }
+    printed = None
+    for lookup in lookups:
+        unknown = sorted(set(re.findall(r"<[^>]+>", lookup)) - set(known))
+        if unknown:
+            assert len(unknown) == 1 and printed is not None, lookup
+            known[unknown[0]] = printed
+        argv = shlex.split(re.sub(r"<[^>]+>", lambda match: known[match.group(0)], lookup))
+        assert argv[:3] == ["az", "resource", "show"], lookup
+        options = dict(zip(argv[3::2], argv[4::2]))
+        printed = AZURE[options["--ids"]][options["--query"]]
+    (save,) = [command for command in _commands([UPGRADE_SKILL]) if " inputs aio-install " in command]
+    assert sorted(set(re.findall(r"<[^>]+>", save)) - set(known)) == ["<cluster-resource-ID>"]
+    known["<cluster-resource-ID>"] = printed
+    return lookups, shlex.split(re.sub(r"<[^>]+>", lambda match: known[match.group(0)], save))
+
+
+@pytest.mark.parametrize("released", [False, True], ids=["current", "v1.0.0b7"])
+def test_upgrade_skill_chooses_its_route_from_the_selected_release(tmp_path, monkeypatch, capsys, released):
+    workspace = _released_workspace(tmp_path) if released else ROOT / "workspaces" / "iot-operations"
+    check = 'siteops inputs aio-upgrade --source "<source>@<release>"'
+    skill = " ".join(UPGRADE_SKILL.read_text(encoding="utf-8").split())
+    assert check in _commands([UPGRADE_SKILL])
+
+    # The check the skill runs, against the release's own content.
+    monkeypatch.setattr(sys, "argv", ["siteops", "-w", str(workspace), "inputs", "manifests/aio-upgrade/manifest.yaml"])
+    with pytest.raises(SystemExit) as finished:
+        cli.main()
+    output = capsys.readouterr()
+
+    if released:
+        # v1.0.0b7 has no typed upgrade inputs, so the skill saves a Site with that release,
+        # starting from nothing but the instance ID the operator supplied.
+        assert finished.value.code == 1 and "This manifest has no typed input contract." in output.err
+        assert "has no typed input contract and the release is v1.0.0b7, use the saved Site route" in skill
+        lookups, command = _saved_site_route_from_an_instance()
+        answers = [command[index + 1] for index, token in enumerate(command) if token == "--input"]
+        contract = load_contract(workspace / "manifests" / "aio-install" / "manifest.yaml")
+        assert lookups and f"cluster={CLUSTER}" in answers
+        assert {"--read-resources", "--save-site"} <= set(command)
+        assert "Show the cluster resource ID and ask the user to confirm it." in skill
+        assert "The cluster must be in the instance's subscription and resource group" in skill
+    else:
+        assert finished.value.code == 0 and re.search(r"^\s*instance \(azureResourceId", output.out, re.MULTILINE)
+        assert "If it lists an `instance` input, use the typed route below." in skill
+        command, answers = _route_command("siteops plan", "aio-upgrade")
+        contract = load_contract(workspace / "manifests" / "aio-upgrade" / "manifest.yaml")
+    # Binding fails when a required answer is missing. Each route reads one resource.
+    bound = contract.bind(values_file=None, inline=answers)
+    assert [resource.field.name for resource in bound.resources] == ["cluster" if released else "instance"]
+    assert "Never choose a newer release only to get typed inputs." in skill
+
+
+def test_upgrade_skill_offers_its_saved_site_route_only_for_the_release_it_was_checked_against():
+    skill = " ".join(UPGRADE_SKILL.read_text(encoding="utf-8").split())
+    assert "For any other release without an `instance` input, stop and explain" in skill
+    assert "releases up to v1.0.0b7 do, use the saved Site route" not in skill
+    top = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True, timeout=30,
+    ).stdout.strip()
+    older = subprocess.run(
+        ["git", "-C", top, "ls-tree", "-r", "--name-only", "v1.0.0b6", "workspaces/iot-operations/manifests"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if older.returncode:
+        pytest.skip("v1.0.0b6 is not fetched in this checkout.")
+    # The release before has no typed contract at all, so no Site can be saved from its inputs.
+    names = older.stdout.split()
+    assert "workspaces/iot-operations/manifests/aio-install.yaml" in names
+    assert not [name for name in names if name.endswith("inputs.yaml")]
+
+
+def test_upgrade_skill_states_the_typed_route_scope_and_cluster_check():
+    skill = " ".join(UPGRADE_SKILL.read_text(encoding="utf-8").split())
+    readme = " ".join((ROOT / "workspaces" / "iot-operations" / "manifests" / "aio-upgrade" / "README.md")
+                      .read_text(encoding="utf-8").split())
+    assert "must stay in the instance's subscription and resource group" in readme
+    assert "The instance, its custom location and its Arc cluster must be in the same subscription and resource group." in skill
+    assert "check that this is the cluster the user named, and stop if it is not" in skill
 
 
 @pytest.mark.parametrize("document", [

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from siteops.cache_filesystem import CacheError, check_trusted_executable
 from siteops.github_attestation import VerificationError
 
 posix = pytest.mark.skipif(os.name == "nt", reason="POSIX ownership and modes.")
+windows = pytest.mark.skipif(os.name != "nt", reason="Windows access controls.")
 _PRIVATE_GROUP = cache_filesystem._private_group
 
 
@@ -116,6 +118,39 @@ def test_trusted_executable_rejects_an_open_parent(tmp_path):
     tool.chmod(0o755)
     with pytest.raises(CacheError):
         check_trusted_executable(tool)
+
+
+@windows
+@pytest.mark.parametrize(("target", "rights", "admitted"), [
+    ("tool", "(RX)", True),
+    ("tool", "(M)", False),
+    ("folder", "(AD)", True),
+    ("folder", "(DC)", False),
+    ("folder", "(OI)(CI)(AD)", False),
+], ids=["tool-read", "tool-modify", "folder-create", "folder-delete-child", "folder-create-inherited"])
+def test_windows_executable_trust_reads_native_access_controls(tmp_path, target, rights, admitted):
+    """Each entry is judged by its principal, never by this account's group memberships.
+
+    Users may read and run the tool, and create entries beside it, without
+    making it replaceable. Rights to change the tool or delete entries in its
+    folder refuse it, and so does a create right the folder passes on to it.
+    """
+    folder = tmp_path / "tools"
+    folder.mkdir()
+    tool = folder / "gh.exe"
+    tool.write_bytes(b"tool")
+    check_trusted_executable(tool)
+    subprocess.run(
+        [str(Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"),
+         str(tool if target == "tool" else folder), "/grant", f"*S-1-5-32-545:{rights}"],
+        check=True, capture_output=True, timeout=15,
+    )
+    if admitted:
+        check_trusted_executable(tool)
+    else:
+        with pytest.raises(CacheError) as refused:
+            check_trusted_executable(tool)
+        assert refused.value.code == "cache.permissions"
 
 
 def _untrusted(_path: Path) -> None:

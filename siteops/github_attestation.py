@@ -256,7 +256,37 @@ def fetch_trusted_root() -> bytes:
         raise VerificationError("The trusted-root snapshot could not be obtained within its limits.") from None
     if code != 0 or not stdout.strip() or len(stdout) > MAX_EVIDENCE_BYTES:
         raise VerificationError("The GitHub trusted-root snapshot could not be obtained.")
+    check_trusted_root(stdout)
     return stdout
+
+
+# The TrustedRoot media types that Sigstore's protobuf specification defines. The verifier decides
+# which of them it reads.
+_TRUSTED_ROOT_MEDIA_TYPES = frozenset({
+    "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+    "application/vnd.dev.sigstore.trustedroot.v0.1+json",
+    "application/vnd.dev.sigstore.trustedroot.v0.2+json",
+})
+_UNPARSED_TRUSTED_ROOT = "The trusted-root snapshot must be JSON Lines of Sigstore trusted roots."
+
+
+def check_trusted_root(raw: bytes) -> None:
+    """Accept bounded JSON Lines, as `gh attestation trusted-root` prints, of Sigstore trusted roots.
+
+    Each nonempty line must be one JSON object with a TrustedRoot `mediaType`. This proves the shape,
+    not the signing material, which the verifier still checks on every use.
+    """
+    lines = [line for line in raw.split(b"\n") if line.strip()]
+    if not lines or len(raw) > MAX_EVIDENCE_BYTES:
+        raise VerificationError(_UNPARSED_TRUSTED_ROOT)
+    for line in lines:
+        try:
+            document = _json(line, MAX_EVIDENCE_BYTES)
+        except VerificationError:
+            raise VerificationError(_UNPARSED_TRUSTED_ROOT) from None
+        media_type = document.get("mediaType") if isinstance(document, dict) else None
+        if not isinstance(media_type, str) or media_type not in _TRUSTED_ROOT_MEDIA_TYPES:
+            raise VerificationError(_UNPARSED_TRUSTED_ROOT)
 
 
 def _expected_certificate(policy: GitHubArtifactPolicy, source_commit: str) -> dict[str, str]:

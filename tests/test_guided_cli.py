@@ -31,7 +31,7 @@ from siteops.planning import (
     resolve_plan_value,
 )
 from siteops.results import RunResult
-from tests.diagnostic_helpers import published
+from tests.diagnostic_helpers import published, reproduction
 
 
 @pytest.fixture
@@ -2559,3 +2559,66 @@ def test_aio_executable_preparation_binds_existing_vault_from_second_resource(
         and entry.key.value == "existingKeyVaultResourceId"
     )
     assert resolve_plan_value(linked_vault, {}) == vault_id
+
+
+def _json_diagnostic(argv, capsys):
+    assert _invoke([*argv, "--output", "json", "--projection", "publishable"]) == 1
+    return json.loads(capsys.readouterr().out)["diagnostics"][0]
+
+
+def test_a_resource_read_failure_names_the_command_that_repeats_the_read(capsys):
+    workspace = Path(__file__).resolve().parents[1] / "workspaces" / "iot-operations"
+    answers = ["--input", f"cluster={_CLUSTER_ID}"]
+
+    class SignedOut:
+        identity = SimpleNamespace(name="azure-cli", version=None)
+
+        def read(self, ref, **_):
+            raise ArmResourceError("NOT_LOGGED_IN")
+
+    validation = _json_diagnostic(["-w", str(workspace), "validate", "aio-install", *answers], capsys)
+    deployment = ["-w", str(workspace), "deploy", "aio-install", "--yes", *answers]
+    with patch("siteops.cli.new_arm_reader", return_value=SignedOut()):
+        read = _json_diagnostic(deployment, capsys)
+        replay = reproduction([*deployment, "--output", "json", "--projection", "publishable"], read["guidance"])
+        assert _invoke(replay) == 1
+        repeated = json.loads(capsys.readouterr().out)["diagnostics"][0]
+
+    # Validation never reads, so its guidance names the command that does.
+    assert validation["code"] == "inputs.resource.read-required"
+    assert "siteops plan <manifest> --describe" in validation["guidance"]
+    assert read["code"] == repeated["code"] == "inputs.resource.not-logged-in"
+    assert replay[:5] == ["-w", str(workspace), "plan", "aio-install", "--describe"] and "--yes" not in replay
+    assert "validate" not in validation["guidance"] + read["guidance"]
+
+
+def test_a_targeting_failure_names_the_command_that_repeats_the_selection(guided_workspace, capsys):
+    deployment = ["-w", str(guided_workspace), "deploy", _manifest(guided_workspace), "--yes", "-l", "environment=prod"]
+
+    failed = _json_diagnostic(deployment, capsys)
+    replay = reproduction([*deployment, "--output", "json", "--projection", "publishable"], failed["guidance"])
+    assert _invoke(replay) == 1
+    repeated = json.loads(capsys.readouterr().out)["diagnostics"][0]
+    assert _invoke(["-w", str(guided_workspace), "validate", _manifest(guided_workspace)]) == 0
+
+    # Validating without the selection passes, so the guidance names `plan --describe` with the selection.
+    assert (failed["code"], repeated["code"]) == ("run.targeting-empty", "plan.targeting-empty")
+    assert replay[2:5] == ["plan", _manifest(guided_workspace), "--describe"]
+    assert ["-l", "environment=prod"] == replay[5:7]
+    assert "validate" not in failed["guidance"]
+
+
+def test_an_invalid_site_file_names_the_validation_that_finds_its_line(guided_workspace, tmp_path, capsys):
+    site_file = tmp_path / "plant.yaml"
+    site_file.write_text("apiVersion: siteops/v1\nkind: Site\nname: plant\nlocation: eastus\n", encoding="utf-8")
+    deployment = ["-w", str(guided_workspace), "deploy", _manifest(guided_workspace), "--yes", "--site-file", str(site_file)]
+
+    failed = _json_diagnostic(deployment, capsys)
+    replay = reproduction([*deployment, "--output", "json", "--projection", "publishable"], failed["guidance"])
+    assert _invoke(replay) == 1
+    repeated = json.loads(capsys.readouterr().out)
+
+    assert failed["code"] == "site.invalid"
+    assert replay[2:6] == ["validate", _manifest(guided_workspace), "--site-file", str(site_file)]
+    assert repeated["kind"] == "ValidationResult"
+    assert [item["code"] for item in repeated["diagnostics"]] == ["content.required-field-missing"]

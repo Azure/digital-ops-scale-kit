@@ -952,10 +952,13 @@ function Read-RawUserPath() {
 function Test-QualifiedPath([string]$Path) {
     return $Path -match '^[A-Za-z]:[\\/]' -or $Path -match '^[\\/]{2}[^\\/?.][^\\/]*[\\/][^\\/]+'
 }
-# Returns the folder PowerShell searches for a PATH entry, or '' when it searches none.
-# Command discovery ignores white space before an entry, but searches no quoted entry or one with white space after it.
-function Get-SearchedFolder([string]$Entry) {
+# Returns the folder that every PowerShell release searches for a PATH entry, or '' when any release skips it.
+# Command discovery ignores white space before an entry and searches no quoted entry. Windows PowerShell and
+# PowerShell 7.6 or earlier search no entry with white space after it. PowerShell 7.7 and later ignore that white
+# space too, and -TrimEnd returns the folder they search.
+function Get-SearchedFolder([string]$Entry, [switch]$TrimEnd) {
     $folder = $Entry.TrimStart()
+    if ($TrimEnd) { $folder = $folder.TrimEnd() }
     if (-not $folder -or $folder.Contains('"') -or $folder.TrimEnd() -cne $folder) { return '' }
     return $folder
 }
@@ -1001,9 +1004,9 @@ function Get-FileIdentity([string]$Path) {
     }
     try { return [SiteOpsFileIdentity]::Of($Path) } catch { return '' }
 }
-# An entry holds this installation when the siteops.exe that command discovery finds through it is the installed
-# file, or when it is exactly the command directory text, which needs no file IDs. With -Qualified, an entry
-# relative to the current drive, such as \Users\x or C:Users\x, never matches.
+# An entry holds this installation when the siteops.exe that every PowerShell release finds through it is the
+# installed file, or when it is exactly the command directory text, which needs no file IDs. With -Qualified, an
+# entry relative to the current drive, such as \Users\x or C:Users\x, never matches.
 function Test-SameDirectory([string]$Entry, [string]$Directory, [switch]$Qualified) {
     $folder = Get-SearchedFolder $Entry
     if (-not $folder) { return $false }
@@ -1047,23 +1050,27 @@ function Find-EarlierSiteOps([string]$Directory) {
     # In each folder, PowerShell runs a siteops.ps1 script before any file named by PATHEXT.
     $extensions = @('.PS1') + @($extensions | Where-Object { $_.ToUpperInvariant() -cne '.PS1' })
     $installed = Get-FileIdentity ($Directory + '\siteops.exe')
-    foreach ($scope in @('Machine', 'User')) {
-        $saved = Read-SavedPath $scope
-        if (-not $saved) { continue }
-        foreach ($entry in $saved.Split(';')) {
-            # Only an entry that command discovery searches can run another command first.
-            $folder = Get-SearchedFolder $entry
-            if (-not $folder -or -not [IO.Path]::IsPathRooted($folder)) { continue }
-            foreach ($extension in $extensions) {
-                try {
-                    $candidate = Join-Path $folder ('siteops' + $extension.ToLowerInvariant())
-                    if (-not [IO.File]::Exists($candidate)) { continue }
-                } catch { continue }
-                # The first command found decides. Another spelling of the command directory, or a link to it, runs
-                # this installation, and a file without a known identity cannot be told apart from it.
-                $found = Get-FileIdentity $candidate
-                if (-not $installed -or -not $found -or $found -ceq $installed) { return $null }
-                return $candidate
+    # PowerShell 7.7 and later also search an entry with white space after it, so their terminals can find another
+    # command first.
+    foreach ($trimEnd in @($false, $true)) {
+        :search foreach ($scope in @('Machine', 'User')) {
+            $saved = Read-SavedPath $scope
+            if (-not $saved) { continue }
+            foreach ($entry in $saved.Split(';')) {
+                # Only an entry that command discovery searches can run another command first.
+                $folder = Get-SearchedFolder $entry -TrimEnd:$trimEnd
+                if (-not $folder -or -not [IO.Path]::IsPathRooted($folder)) { continue }
+                foreach ($extension in $extensions) {
+                    try {
+                        $candidate = Join-Path $folder ('siteops' + $extension.ToLowerInvariant())
+                        if (-not [IO.File]::Exists($candidate)) { continue }
+                    } catch { continue }
+                    # The first command found decides. Another spelling of the command directory, or a link to it,
+                    # runs this installation, and a file without a known identity cannot be told apart from it.
+                    $found = Get-FileIdentity $candidate
+                    if ($installed -and $found -and $found -cne $installed) { return $candidate }
+                    break search
+                }
             }
         }
     }

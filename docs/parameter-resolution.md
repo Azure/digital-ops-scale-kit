@@ -87,6 +87,10 @@ After substitution, the path must be relative to the workspace, contain no `..` 
 resolve to a file inside the workspace. A fixed path without a template may still be absolute when
 a trusted runtime supplies the file.
 
+A path can read the Site fields, labels and `{{ site.properties.X }}`, including one list element
+such as `{{ site.properties.tiers[1] }}`. It cannot read `{{ site.parameters.X }}`, which
+validation refuses.
+
 Every attached parameter file must exist. A missing fixed file fails validation with
 `Manifest parameter file not found` or, at step level, `Parameter file not found`. A path selected
 by the Site fails with an error naming the Site, either because the Site does not carry the property the

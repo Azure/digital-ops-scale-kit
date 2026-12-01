@@ -25,6 +25,25 @@ from siteops.source_profiles import (
 from tests.workspace_acquisition_helpers import make_source
 
 ROOT = Path(__file__).resolve().parents[1]
+TRUSTED_ROOT_MEDIA_TYPE = "application/vnd.dev.sigstore.trustedroot+json;version=0.1"
+
+
+def _sigstore_root(log: str, media_type: str = TRUSTED_ROOT_MEDIA_TYPE) -> bytes:
+    """One line shaped like `gh attestation trusted-root` output, with no real signing material."""
+    return (json.dumps({"mediaType": media_type, "tlogs": [{"baseUrl": log}]}) + "\n").encode("utf-8")
+
+
+ROOT_ONE = _sigstore_root("https://one.example")
+ROOT_TWO = _sigstore_root("https://two.example")
+INDEPENDENT_ROOT = _sigstore_root("https://independent.example")
+REPLACEMENT_ROOT = _sigstore_root("https://replacement.example")
+UNPARSED_TRUSTED_ROOT = "The trusted-root snapshot must be JSON Lines of Sigstore trusted roots."
+UNPARSED_ROOTS = {
+    "html": b"<!DOCTYPE html><html><body>Sign in to continue</body></html>\n",
+    "array": b"[" + ROOT_ONE.strip() + b"]\n",
+    "media-type": _sigstore_root("https://one.example", "application/vnd.dev.sigstore.bundle.v0.3+json"),
+    "one-bad-line": ROOT_ONE + b"{}\n" + ROOT_TWO,
+}
 
 
 @pytest.fixture
@@ -33,7 +52,7 @@ def inputs(tmp_path, monkeypatch):
 
     storage = tmp_path / "private" / "sources"
     monkeypatch.setattr(profiles, "source_root", lambda: storage)
-    root = b'{"trusted":true}\n'
+    root = INDEPENDENT_ROOT
     root_file = tmp_path / "independent-root.jsonl"
     root_file.write_bytes(root)
     policy = {
@@ -161,7 +180,7 @@ def test_reenrollment_refuses_changed_stable_trust(
     original_policy = existing.policy.read_bytes()
     original_root = existing.trusted_root.read_bytes()
     if change == "trusted-root":
-        root_file.write_bytes(b'{"trusted":"replacement"}\n')
+        root_file.write_bytes(REPLACEMENT_ROOT)
         policy["trustedRootSha256"] = hashlib.sha256(root_file.read_bytes()).hexdigest()
     elif change == "policy-id":
         policy["id"] = "replacement"
@@ -240,6 +259,32 @@ def test_expired_enrollment_can_be_inspected_and_removed(inputs):
     remove_source("approved")
 
 
+def test_an_approval_ends_exactly_at_its_valid_until(inputs, monkeypatch):
+    import siteops.source_profiles as profiles
+
+    storage, policy_file, root_file, policy = inputs
+    valid_until = datetime.fromisoformat(policy["validUntil"])
+    clock = [valid_until]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(profiles, "datetime", Clock)
+    with pytest.raises(SourceProfileError, match="do not agree"):
+        enroll_source("approved", "github:example/content", policy_file, root_file)
+    assert not storage.exists()
+    clock[0] = valid_until - timedelta(microseconds=1)
+    enrolled = enroll_source("approved", "github:example/content", policy_file, root_file)
+    assert read_source("approved") == enrolled
+    clock[0] = valid_until
+    with pytest.raises(SourceProfileError) as expired:
+        read_source("approved")
+    assert expired.value.code == "source.profile-expired"
+    assert read_source("approved", require_valid=False) == enrolled
+
+
 def test_unexpected_files_block_removal_without_deleting_operator_data(inputs):
     _, policy_file, root_file, _ = inputs
     selected = enroll_source("approved", "github:example/content", policy_file, root_file)
@@ -305,7 +350,7 @@ def test_cli_help_keeps_approved_source_explicit():
 
 
 def test_cli_enrolls_inspects_and_refuses_a_different_project_source(tmp_path):
-    root = b'{"trusted":true}\n'
+    root = INDEPENDENT_ROOT
     policy = {
         "apiVersion": "siteops/v1alpha1", "kind": "ArtifactVerificationPolicy",
         "id": "approved-content", "version": 1,
@@ -471,7 +516,7 @@ def _standard_root(monkeypatch, *roots: bytes) -> None:
 def test_standard_enrollment_approves_main_branch_releases_and_renews(inputs, monkeypatch):
     from siteops.source_profiles import OFFICIAL_SOURCE, enroll_standard_source
 
-    _standard_root(monkeypatch, b'{"root":1}\n', b'{"root":2}\n')
+    _standard_root(monkeypatch, ROOT_ONE, ROOT_TWO)
     first = enroll_standard_source("core")
     assert first.reference == OFFICIAL_SOURCE == "github:Azure/digital-ops-scale-kit"
     policy = json.loads(first.policy.read_text(encoding="utf-8"))
@@ -483,16 +528,16 @@ def test_standard_enrollment_approves_main_branch_releases_and_renews(inputs, mo
     }
     remaining = datetime.fromisoformat(policy["validUntil"]) - datetime.now(timezone.utc)
     assert timedelta(days=29) < remaining <= timedelta(days=30)
-    assert first.trusted_root.read_bytes() == b'{"root":1}\n'
+    assert first.trusted_root.read_bytes() == ROOT_ONE
 
     renewed = enroll_standard_source("core")
-    assert renewed.trusted_root.read_bytes() == b'{"root":2}\n'
+    assert renewed.trusted_root.read_bytes() == ROOT_TWO
     assert renewed.root_sha256 != first.root_sha256
     assert list_sources() == ("core",)
 
 
 def test_source_enroll_renews_an_existing_name_with_its_enrolled_publisher(inputs, monkeypatch, capsys):
-    _standard_root(monkeypatch, b'{"root":1}\n', b'{"root":2}\n', b'{"root":2}\n')
+    _standard_root(monkeypatch, ROOT_ONE, ROOT_TWO, ROOT_TWO)
     for argv, expected in (
         (["siteops", "source", "enroll", "fork", "--source", "github:example/content"],
          "Approved source fork: github:example/content.\nValid until:"),
@@ -507,7 +552,7 @@ def test_source_enroll_renews_an_existing_name_with_its_enrolled_publisher(input
         output = capsys.readouterr()
         assert stopped.value.code == 0, output.err
         assert expected in output.out
-    assert read_source("fork").trusted_root.read_bytes() == b'{"root":2}\n'
+    assert read_source("fork").trusted_root.read_bytes() == ROOT_TWO
 
 
 @pytest.mark.parametrize("redacted", [False, True])
@@ -574,7 +619,7 @@ def test_failed_standard_renewal_keeps_the_previous_approval(inputs, monkeypatch
     from siteops.source_profiles import enroll_standard_source
 
     storage, _, _, _ = inputs
-    _standard_root(monkeypatch, b'{"root":1}\n', b'{"root":2}\n')
+    _standard_root(monkeypatch, ROOT_ONE, ROOT_TWO)
     first = enroll_standard_source("core")
     before = (first.policy.read_bytes(), first.trusted_root.read_bytes())
     if failure == "write":
@@ -612,9 +657,9 @@ def test_successful_standard_renewal_leaves_no_holding_directory(inputs, monkeyp
     from siteops.source_profiles import enroll_standard_source
 
     storage, _, _, _ = inputs
-    _standard_root(monkeypatch, b'{"root":1}\n', b'{"root":2}\n')
+    _standard_root(monkeypatch, ROOT_ONE, ROOT_TWO)
     enroll_standard_source("core")
-    assert read_source(enroll_standard_source("core").name).trusted_root.read_bytes() == b'{"root":2}\n'
+    assert read_source(enroll_standard_source("core").name).trusted_root.read_bytes() == ROOT_TWO
     assert sorted(path.name for path in storage.parent.iterdir()) == ["sources"]
 
 
@@ -623,7 +668,7 @@ def test_standard_enrollment_never_replaces_different_trust(inputs, monkeypatch)
 
     _, policy_file, root_file, _ = inputs
     enroll_source("approved", "github:example/content", policy_file, root_file)
-    _standard_root(monkeypatch, b'{"root":1}\n', b'{"root":1}\n')
+    _standard_root(monkeypatch, ROOT_ONE, ROOT_ONE)
     for source in ("github:example/content", "github:other/content"):
         with pytest.raises(SourceProfileError, match="differs"):
             enroll_standard_source("approved", source)
@@ -632,7 +677,7 @@ def test_standard_enrollment_never_replaces_different_trust(inputs, monkeypatch)
 
 def test_source_enroll_defaults_to_the_official_publisher_under_any_name(inputs, monkeypatch, capsys):
     storage, policy_file, _, _ = inputs
-    _standard_root(monkeypatch, b'{"root":1}\n')
+    _standard_root(monkeypatch, ROOT_ONE)
     monkeypatch.setattr(sys, "argv", ["siteops", "source", "enroll", "core"])
     with pytest.raises(SystemExit) as stopped:
         cli.main()
@@ -650,3 +695,119 @@ def test_source_enroll_defaults_to_the_official_publisher_under_any_name(inputs,
     assert stopped.value.code == 1
     assert "Supply both --trust-policy and --trusted-root" in capsys.readouterr().err
     assert not (storage / "other").exists()
+
+
+def _let_other_users_modify(path: Path) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            [str(Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"),
+             str(path), "/grant", "*S-1-5-32-545:(M)"],
+            check=True, capture_output=True, timeout=15,
+        )
+    else:
+        path.chmod(0o757)
+
+
+@pytest.mark.parametrize(
+    "fault", ["exit", "empty", "oversized", "limits", "missing", "writable", *UNPARSED_ROOTS],
+)
+def test_failed_trusted_root_acquisition_changes_no_approval(inputs, tmp_path, monkeypatch, capsys, fault):
+    """Standard enrollment records only a root the admitted GitHub CLI returned whole and parsed.
+
+    The first enrollment, from output with one root per line as the GitHub CLI
+    prints it, succeeds and leaves no staging. Each fault then refuses a renewal
+    of that approval and a new name for the intended reason, changes no trust
+    files and stages nothing.
+    """
+    import siteops.github_attestation as attestation
+    from siteops.browse import BrowseError
+    from siteops.github_source import UNTRUSTED_GH
+
+    storage, _, _, _ = inputs
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    gh = tools / ("gh.exe" if os.name == "nt" else "gh")
+    gh.write_bytes(b"fixture")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools))
+    monkeypatch.setenv("PATHEXT", ".EXE")
+    monkeypatch.setenv("SITEOPS_TEMP_DIR", str(tmp_path / "runtime"))
+    replies = {
+        "exit": (1, ROOT_TWO),
+        "empty": (0, b" \n"),
+        "oversized": (0, b"{" + b" " * attestation.MAX_EVIDENCE_BYTES + b"}"),
+        "limits": BrowseError("github.timeout", "GitHub CLI read timed out."),
+        **{shape: (0, root) for shape, root in UNPARSED_ROOTS.items()},
+    }
+    reason = {
+        "limits": "The trusted-root snapshot could not be obtained within its limits.",
+        "missing": "GitHub CLI 2.95 or newer is required for detached verification.",
+        "writable": UNTRUSTED_GH,
+        **dict.fromkeys(UNPARSED_ROOTS, UNPARSED_TRUSTED_ROOT),
+    }.get(fault, "The GitHub trusted-root snapshot could not be obtained.")
+    answers = iter([(0, ROOT_ONE + ROOT_TWO), *[replies.get(fault, (0, ROOT_TWO))] * 2])
+    requests = []
+
+    def run_gh(argv, *, timeout):
+        requests.append(tuple(argv))
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer[0], answer[1], b""
+
+    def enroll(name):
+        monkeypatch.setattr(sys, "argv", ["siteops", "source", "enroll", name])
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        return stopped.value.code, capsys.readouterr().err
+
+    monkeypatch.setattr(attestation, "_run_gh", run_gh)
+    assert enroll("core")[0] == 0
+    kept = {path.name: path.read_bytes() for path in (storage / "core").iterdir()}
+    runtime = tmp_path / "runtime"
+    runtime.rmdir()
+    if fault == "missing":
+        gh.unlink()
+    elif fault == "writable":
+        _let_other_users_modify(gh)
+    for name in ("core", "fresh"):
+        code, error = enroll(name)
+        assert code == 1 and reason in error
+    assert {path.name: path.read_bytes() for path in (storage / "core").iterdir()} == kept
+    assert [path.name for path in storage.iterdir()] == ["core"]
+    assert not runtime.exists()
+    assert set(requests) == {(str(gh.resolve()), "attestation", "trusted-root")}
+
+
+@pytest.mark.parametrize("shape", sorted(UNPARSED_ROOTS))
+def test_explicit_enrollment_records_only_sigstore_trusted_roots(inputs, tmp_path, monkeypatch, capsys, shape):
+    """A policy that pins the hash of a root file does not make that file a trusted root.
+
+    The GitHub CLI's output with one root per line enrolls. A file that is not
+    JSON Lines of Sigstore trusted roots is refused for a new name and for the
+    enrolled one, and changes no approval.
+    """
+    storage, _, _, policy = inputs
+
+    def enroll(name: str, root: bytes) -> tuple[int, str]:
+        root_file = tmp_path / f"{name}-root.jsonl"
+        root_file.write_bytes(root)
+        policy_file = tmp_path / f"{name}-policy.json"
+        policy_file.write_text(
+            json.dumps({**policy, "trustedRootSha256": hashlib.sha256(root).hexdigest()}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(sys, "argv", [
+            "siteops", "--trust-policy", str(policy_file), "--trusted-root", str(root_file),
+            "source", "enroll", name, "--source", "github:example/content",
+        ])
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        return stopped.value.code, capsys.readouterr().err
+
+    assert enroll("approved", ROOT_ONE + ROOT_TWO) == (0, "")
+    kept = {path.name: path.read_bytes() for path in (storage / "approved").iterdir()}
+    for name in ("fresh", "approved"):
+        assert enroll(name, UNPARSED_ROOTS[shape]) == (1, f"Error: {UNPARSED_TRUSTED_ROOT}\n")
+    assert {path.name: path.read_bytes() for path in (storage / "approved").iterdir()} == kept
+    assert [path.name for path in storage.iterdir()] == ["approved"]

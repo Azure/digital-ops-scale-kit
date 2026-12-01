@@ -480,6 +480,96 @@ CONDITION_PATTERN = re.compile(
     r"(?:\s*(==|!=)\s*(?:['\"]([^'\"]*?)['\"]|(true|false)))?\s*\}\}"
 )
 
+# One segment of a Site property path: a name, optionally followed by one canonical decimal list
+# index, which is `0` or digits without a leading zero.
+_PROPERTY_PATH_SEGMENT = re.compile(r"([A-Za-z0-9_-]+)(?:\[(0|[1-9][0-9]*)\])?")
+
+# A `{{ site.properties.<path> }}` or `{{ site.parameters.<path> }}` reference in a value or a
+# parameter file path. The path is captured whole, so a malformed path is refused by
+# `property_path_segments` rather than left in place as text.
+SITE_PROPERTIES_PATTERN = re.compile(r"\{\{\s*site\.properties\.([^\s{}]+)\s*\}\}")
+SITE_PARAMETERS_PATTERN = re.compile(r"\{\{\s*site\.parameters\.([^\s{}]+)\s*\}\}")
+
+# Anything that starts like one of those references, up to the next `}}`. A candidate the patterns
+# above do not match, such as an empty path or one with a space, is refused rather than skipped.
+_SITE_REFERENCE_CANDIDATE = re.compile(r"\{\{\s*site\.(properties|parameters)(?![A-Za-z0-9_])(.*?)\}\}", re.DOTALL)
+_SITE_REFERENCE_REMAINDER = re.compile(r"\.([^\s{}]+)\s*")
+
+
+def _parse_property_path(path: str) -> tuple[tuple[str, int | None], ...] | None:
+    segments = []
+    for segment in path.split("."):
+        match = _PROPERTY_PATH_SEGMENT.fullmatch(segment)
+        if match is None:
+            return None
+        index = match.group(2)
+        segments.append((match.group(1), None if index is None else int(index)))
+    return tuple(segments)
+
+
+def property_path_segments(path: str, root: str = "site.properties") -> tuple[tuple[str, int | None], ...]:
+    """Split a Site property path such as `endpoints[0].host` into names and list indexes.
+
+    `forEach`, `when`, value references and parameter file paths share this grammar, so a path one
+    of them refuses cannot mean something else to another.
+
+    Raises:
+        ValueError: A segment is not a name or a name with one canonical decimal index.
+    """
+    segments = _parse_property_path(path)
+    if segments is not None:
+        return segments
+    # Earlier releases read an index after a dot, or with leading zeros, as a list element in some
+    # places and as a literal key in others, so name the one spelling that now reads the element.
+    suggestion = re.sub(r"\[0+(?=[0-9])", "[", path.replace(".[", "["))
+    if suggestion != path and not suggestion.startswith("[") and _parse_property_path(suggestion) is not None:
+        fix = "Write the index after its name" if ".[" in path else "Write the index without leading zeros"
+        raise ValueError(f"{root}.{path} is not a valid property path. {fix}, as in {root}.{suggestion}.")
+    raise ValueError(
+        f"{root}.{path} is not a valid property path. Write each segment as a "
+        "name or a name with one decimal index, such as waves[1]."
+    )
+
+
+def check_site_references(text: str, *, file_path: bool = False) -> None:
+    """Refuse a `{{ site.properties }}` or `{{ site.parameters }}` reference that cannot be read.
+
+    Args:
+        text: Text that may hold references.
+        file_path: The text selects a parameter file, which can read Site properties only.
+
+    Raises:
+        ValueError: Names the first such reference and how to write it.
+    """
+    for match in _SITE_REFERENCE_CANDIDATE.finditer(text):
+        namespace = match.group(1)
+        remainder = _SITE_REFERENCE_REMAINDER.fullmatch(match.group(2))
+        if remainder is None:
+            raise ValueError(
+                f"'{match.group(0)}' is not a valid reference. Write it as {{{{ site.{namespace}.PATH }}}}, "
+                "with no spaces in the path, such as waves[1]."
+            )
+        property_path_segments(remainder.group(1), f"site.{namespace}")
+        if file_path and namespace == "parameters":
+            raise ValueError(
+                f"A parameter file path cannot read '{match.group(0)}'. Select the file with a Site "
+                "property, such as {{ site.properties.X }}."
+            )
+
+
+def read_property_path(obj: Any, segments: tuple[tuple[str, int | None], ...]) -> Any:
+    """Read parsed path segments from Site data, or return None when any segment is absent."""
+    current = obj
+    for key, index in segments:
+        if not isinstance(current, dict) or key not in current:
+            return None
+        current = current[key]
+        if index is not None:
+            if not isinstance(current, list) or index >= len(current):
+                return None
+            current = current[index]
+    return current
+
 
 @dataclass(frozen=True)
 class AnyCondition:
@@ -502,7 +592,8 @@ def parse_when_condition(
         expressions = when.expressions
     elif isinstance(when, str):
         expression = when.strip()
-        if not CONDITION_PATTERN.fullmatch(expression):
+        match = CONDITION_PATTERN.fullmatch(expression)
+        if not match:
             raise ConditionSyntaxError(
                 f"Invalid 'when' condition syntax on {context}: {when}. "
                 "Expected: {{ site.labels.X == 'value' }}, "
@@ -510,6 +601,21 @@ def parse_when_condition(
                 "{{ site.properties.path }} (truthy check), or "
                 "a mapping with one `any` list."
             )
+        if match.group(1).startswith("properties."):
+            path = match.group(1).removeprefix("properties.")
+            try:
+                segments = property_path_segments(path)
+            except ValueError as error:
+                raise ConditionSyntaxError(f"Invalid 'when' condition on {context}: {error}") from None
+            if any(index is not None and "-" in name for name, index in segments):
+                # Releases before v1.0.0b8 read such a path as a literal key, which is normally
+                # missing, so the step was skipped. Reading the element instead would start it.
+                raise ConditionSyntaxError(
+                    f"Invalid 'when' condition on {context}: site.properties.{path} indexes a name "
+                    "that contains '-', which earlier releases read as a literal key, normally missing. "
+                    "Rename the property without '-' in the condition and in each Site that sets it, "
+                    "such as rolloutFlags[1]."
+                )
         return expression
     elif isinstance(when, dict):
         if set(when) != {"any"}:
@@ -1383,6 +1489,7 @@ class Manifest:
     def __post_init__(self) -> None:
         """Hold the optional fields to the types this class declares."""
         _normalize_null_collections(self)
+        _check_manifest_references(self)
 
     @classmethod
     def from_file(
@@ -1528,7 +1635,7 @@ class Manifest:
         - {{ site.resourceGroup }} - Site resource group
         - {{ site.subscription }} - Site subscription
         - {{ site.labels.<key> }} - Site label value
-        - {{ site.properties.<path> }} - Site property value (nested paths supported)
+        - {{ site.properties.<path> }} - Site property value, by the `property_path_segments` grammar
 
         Args:
             param_path: Parameter file path with optional template variables
@@ -1546,16 +1653,20 @@ class Manifest:
         for key, value in site.labels.items():
             result = result.replace(f"{{{{ site.labels.{key} }}}}", value)
 
-        # Resolve {{ site.properties.<path> }} templates
-        for match in re.finditer(r"\{\{\s*site\.properties\.(\S+?)\s*\}\}", result):
+        for match in SITE_PROPERTIES_PATTERN.finditer(result):
             prop_path = match.group(1)
-            value = site.properties
-            for part in prop_path.split("."):
-                if isinstance(value, dict) and part in value:
-                    value = value[part]
-                else:
-                    value = None
-                    break
+            try:
+                segments = property_path_segments(prop_path)
+            except ValueError as error:
+                raise ParameterSelectionError(f"Parameter path '{param_path}': {error}") from None
+            literal = _literal_index_key(site.properties, prop_path, segments)
+            if literal is not None:
+                raise ParameterSelectionError(
+                    f"Parameter path '{param_path}' reads site.properties.{prop_path} as a list "
+                    f"element, but Site '{site.name}' has the property key '{literal}', which "
+                    "earlier releases read instead. Rename that key without brackets."
+                )
+            value = read_property_path(site.properties, segments)
             if value is not None:
                 if isinstance(value, list):
                     item_path = result.replace(match.group(0), "{{ item }}")
@@ -1569,6 +1680,70 @@ class Manifest:
                 result = result.replace(match.group(0), str(value))
 
         return result
+
+
+def _literal_index_key(
+    properties: dict[str, Any], path: str, segments: tuple[tuple[str, int | None], ...],
+) -> str | None:
+    """Name a key spelled exactly like the path's first indexed segment, such as `tiers[1]`.
+
+    Before v1.0.0b8 a parameter file path read each dotted segment, as written, as a literal key.
+    """
+    current: Any = properties
+    for written, (key, index) in zip(path.split("."), segments):
+        if not isinstance(current, dict):
+            return None
+        if index is not None:
+            return written if written in current else None
+        if key not in current:
+            return None
+        current = current[key]
+    return None
+
+
+def _check_manifest_references(manifest: Manifest) -> None:
+    """Refuse a malformed Site reference in any Manifest expression, before targets are chosen.
+
+    Validation checks the references in each parameter file it reads.
+    """
+    for source in manifest.parameters:
+        path, for_each = (source, None) if isinstance(source, str) else (source.path, source.for_each)
+        try:
+            check_site_references(path, file_path=True)
+            if for_each is not None:
+                match = SITE_PROPERTIES_PATTERN.fullmatch(for_each)
+                if match is None:
+                    raise ValueError(
+                        f"It declares forEach as '{for_each}', but forEach must be one complete "
+                        "`{{ site.properties.X }}` expression."
+                    )
+                property_path_segments(match.group(1))
+        except ValueError as error:
+            raise ParameterSelectionError(
+                f"Manifest parameter source '{path}': {error}", code="parameter-selection.invalid",
+            ) from None
+    for step in manifest.steps:
+        if isinstance(step, DeploymentStep):
+            for path in step.parameters:
+                try:
+                    check_site_references(path, file_path=True)
+                except ValueError as error:
+                    raise ParameterSelectionError(
+                        f"Step '{step.name}' parameter path '{path}': {error}", code="parameter-selection.invalid",
+                    ) from None
+            continue
+        if isinstance(step, KubectlStep):
+            texts: tuple[str, ...] = (*step.files, step.arc.name, step.arc.resource_group)
+        elif isinstance(step, WaitStep):
+            condition = step.condition
+            texts = (condition.resource_id, condition.tag_key, condition.expected_value, condition.failure_pattern or "")
+        else:
+            continue
+        for text in texts:
+            try:
+                check_site_references(str(text))
+            except ValueError as error:
+                raise ContentError(f"Step '{step.name}': {error}", subject="manifest") from None
 
 
 # ---------------------------------------------------------------------------

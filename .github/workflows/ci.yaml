@@ -501,6 +501,125 @@ jobs:
             siteops -w "$workspace" plan "$manifest" --describe --site-file "$site_file"
           done
 
+  # Smoke test of the restricted networks commands. It blocks only the listed
+  # GitHub host names and uses unverified substitute files, so it shows neither
+  # general egress denial nor publisher verification.
+  restricted-network:
+    name: Restricted Network Smoke Test
+    if: github.event_name != 'workflow_dispatch' || inputs.run-mode == 'ci-only'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      # The selected GitHub hosts that this job redirects to sink addresses. Other
+      # egress, including the runner's *.actions.githubusercontent.com services,
+      # stays open.
+      BLOCKED_HOSTS: >-
+        github.com api.github.com codeload.github.com objects.githubusercontent.com
+        release-assets.githubusercontent.com raw.githubusercontent.com cli.github.com
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      # Substitutes for the transferred files: a ZIP of wheels built and downloaded
+      # here, its digest, and a copied workspace.
+      - name: Stage a substitute ZIP, workspace and Bicep
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/restricted"
+          stage="$RUNNER_TEMP/restricted-stage"
+          mkdir -m 700 "$root" "$root/azure" "$root/imported" "$stage"
+          python -m pip wheel --quiet --no-deps --wheel-dir "$stage/wheels" .
+          python -m pip download --quiet --only-binary=:all: --dest "$stage/wheels" \
+            -r scripts/siteops-runtime-requirements.txt
+          engines=("$stage"/wheels/siteops-*.whl)
+          if [[ ${#engines[@]} -ne 1 || ! -f "${engines[0]}" ]]; then
+            echo "::error::The substitute ZIP needs exactly one engine wheel."
+            exit 1
+          fi
+          (cd "$stage" && python -m zipfile -c "$root/siteops-install.zip" wheels)
+          digest="$(sha256sum "$root/siteops-install.zip" | cut -d ' ' -f 1)"
+          cp -R workspaces/iot-operations "$root/imported/iot-operations"
+          bicep --version
+          {
+            echo "SITEOPS_ZIP_SHA256=$digest"
+            echo "SITEOPS_WORKSPACE=$root/imported/iot-operations"
+            echo "AZURE_CONFIG_DIR=$root/azure"
+          } >> "$GITHUB_ENV"
+
+      - name: Block the selected GitHub hosts
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Each host answers first, so the failures after the block come from the block.
+          for host in $BLOCKED_HOSTS; do
+            if ! curl --silent --output /dev/null --max-time 30 --retry 3 --retry-all-errors "https://$host/"; then
+              echo "::error::$host is unreachable before the block."
+              exit 1
+            fi
+          done
+          sudo cp /etc/hosts "$RUNNER_TEMP/hosts.original"
+          for host in $BLOCKED_HOSTS; do
+            printf '0.0.0.0 %s\n:: %s\n' "$host" "$host"
+          done | sudo tee -a /etc/hosts > /dev/null
+
+      - name: Check the block
+        shell: bash
+        run: |
+          set -euo pipefail
+          for host in $BLOCKED_HOSTS; do
+            addresses="$(getent ahosts "$host" | awk '{print $1}' | sort -u)" || addresses=""
+            if [[ -z "$addresses" ]] || grep -qvxE '0\.0\.0\.0|::' <<< "$addresses"; then
+              echo "::error::$host does not resolve to the blocked address."
+              exit 1
+            fi
+            if curl --silent --output /dev/null --max-time 15 "https://$host/"; then
+              echo "::error::$host is still reachable."
+              exit 1
+            fi
+          done
+          echo "Blocked: $BLOCKED_HOSTS"
+
+      # Keep these commands equal to docs/install-siteops.md#restricted-networks.
+      - name: Install and run the documented commands
+        shell: bash
+        working-directory: ${{ runner.temp }}/restricted
+        env:
+          PIP_CONFIG_FILE: /dev/null
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+          PIP_NO_INPUT: "1"
+        run: |
+          (
+            set -euo pipefail
+            echo "$SITEOPS_ZIP_SHA256  siteops-install.zip" | sha256sum --check --strict
+            python3 -m zipfile -e siteops-install.zip siteops-bundle
+            python3 -m venv siteops-env
+            siteops-env/bin/python -m pip install --no-index --find-links siteops-bundle/wheels \
+              siteops-bundle/wheels/siteops-*-py3-none-any.whl
+            siteops-env/bin/siteops --version
+          )
+          az config set bicep.use_binary_from_path=true bicep.check_version=false
+          siteops-env/bin/siteops -w "$SITEOPS_WORKSPACE" validate aio-install
+          siteops-env/bin/siteops -w "$SITEOPS_WORKSPACE" plan aio-install --describe
+          siteops-env/bin/siteops -w "$SITEOPS_WORKSPACE" plan aio-install
+
+      - name: Restore the host file
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/hosts.original" ]]; then
+            sudo cp "$RUNNER_TEMP/hosts.original" /etc/hosts
+          fi
+
   validate:
     name: Validate Manifests
     runs-on: ubuntu-latest
@@ -627,7 +746,7 @@ jobs:
 
   overview:
     name: Overview
-    needs: [lint, test, linux-bootstrap, windows-bootstrap, pip-consumer, validate, release-runner, installer-check, release-preview, attestation-check]
+    needs: [lint, test, linux-bootstrap, windows-bootstrap, pip-consumer, restricted-network, validate, release-runner, installer-check, release-preview, attestation-check]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -643,6 +762,7 @@ jobs:
           LINUX_RESULT: ${{ needs.linux-bootstrap.result }}
           WINDOWS_RESULT: ${{ needs.windows-bootstrap.result }}
           PIP_RESULT: ${{ needs.pip-consumer.result }}
+          RESTRICTED_RESULT: ${{ needs.restricted-network.result }}
           VALIDATE_RESULT: ${{ needs.validate.result }}
           RUNNER_RESULT: ${{ needs.release-runner.result }}
           INSTALLER_RESULT: ${{ needs.installer-check.result }}
@@ -678,7 +798,7 @@ jobs:
           title, extra, scope = mode
           platforms = (
               (("Linux bootstrap (Ubuntu 26.04)", "LINUX_RESULT"), ("Windows bootstrap", "WINDOWS_RESULT"),
-               ("Pip consumer", "PIP_RESULT"))
+               ("Pip consumer", "PIP_RESULT"), ("Restricted network", "RESTRICTED_RESULT"))
               if os.environ["CI_MODE"] == "ci-only" else ()
           )
           rows = (("Lint", "LINT_RESULT"), ("Unit tests", "TEST_RESULT"), *platforms,

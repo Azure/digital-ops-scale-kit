@@ -227,10 +227,11 @@ executable plan held in memory.
 
 ## Invalid plans
 
-An expected validation, targeting, capability, compilation, or composition
-failure can produce a typed JSON envelope with `status: invalid` and a nonzero
-exit code. The `intent` field distinguishes executable preparation from a
-describe request. Content diagnostics identify causes such as
+An expected validation, targeting, capability, compilation, composition,
+source, project pin or lookup failure produces a typed JSON envelope with
+`status: invalid` and a nonzero exit code. The `intent` field records the
+requested preparation, `describe` or `executable`, even when the Manifest
+lookup fails. Content diagnostics identify causes such as
 `content.duplicate-key` and `content.unknown-field`, alongside existing broad
 preparation codes. Their summary, guidance and documentation come from the
 engine registry. The [diagnostic index](diagnostics.md) explains each code.

@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import pytest
 from siteops import __version__, cli, yamlio
 from siteops.cli import cmd_deploy, cmd_plan, cmd_validate
 from siteops.diagnostics import (
+    LOCAL_REPRODUCTION,
     REGISTRY,
     ContentDiagnostic,
     ContentError,
@@ -47,6 +49,7 @@ from siteops.planning import (
 from siteops.reporting import serialize_run_json
 from siteops.results import preparation_failure_result
 from tests.ado_helpers import step
+from tests.diagnostic_helpers import reproduction_rules
 from tests.shell_helpers import bash_path, run_script, write_executable
 from tests.yaml_documents import cached_safe_load
 
@@ -206,6 +209,72 @@ def test_registry_public_text_cannot_be_supplied_by_producer(projection):
             for field in ("summary", "guidance", "documentation"):
                 assert item[field].encode() == getattr(entry, field).encode()
             assert all(sentinel not in json.dumps(document) for sentinel in SENTINELS)
+
+
+def test_only_content_diagnostics_point_to_validation_for_the_file_and_line():
+    # Validation checks content only. Reads, targeting, lookups and preparation
+    # name the command that repeats their stage.
+    validation = {"validation.failed", "plan.validation-failed", "run.validation-failed"}
+    pointing = {code for code, definition in REGISTRY.items()
+                if LOCAL_REPRODUCTION in public_entry(definition.member, None).guidance}
+    assert pointing == {code for code in REGISTRY if code.startswith("content.") or code in validation}
+
+
+_OPTION_VALUES = {
+    "-w": ["content"], "--project": ["project"], "--extra-sites-dir": ["sites"], "--approved-source": ["official"],
+    "--trust-policy": ["policy.json"], "--trusted-root": ["root.jsonl"], "--source": ["official@v1.0.0"],
+    "--offline-content": [], "-l": ["site=munich"], "--site-file": ["site.yaml"], "--input": ["name=value"],
+    "--input-file": ["answers.yaml"], "--read-resources": [], "--yes": [], "-p": ["2"], "--describe": [],
+}
+
+
+def _accepted(argv, monkeypatch, capsys):
+    """Whether the real command line accepts `argv`. Nothing runs past option parsing."""
+    class Parsed(Exception):
+        pass
+
+    def stop(*_args):
+        raise Parsed
+
+    monkeypatch.setattr(cli, "setup_logging", stop)
+    monkeypatch.setattr(sys, "argv", ["siteops", *argv])
+    try:
+        cli.main()
+    except Parsed:
+        return True
+    except SystemExit as stopped:
+        assert stopped.code == 2, capsys.readouterr().err
+        return False
+    finally:
+        capsys.readouterr()
+    raise AssertionError("main returned without parsing")
+
+
+@pytest.mark.parametrize("code", sorted(
+    code for code, definition in REGISTRY.items()
+    if re.search(r"Run `siteops (validate|plan|inputs) <manifest>", public_entry(definition.member, None).guidance)
+))
+def test_a_named_reproduction_accepts_what_it_keeps_and_refuses_what_it_leaves_out(code, monkeypatch, capsys):
+    # The guidance must be a command an operator can run after any failing
+    # command, including `deploy --yes`, with the options that chose the content.
+    guidance = public_entry(REGISTRY[code].member, None).guidance
+    command, suffix, before, after, leave = reproduction_rules(guidance)
+    if code == "inputs.invalid":
+        # Only a read repeats a resource-derived answer's checks.
+        assert command == "inputs" and "Add `--read-resources` when an answer is an Azure resource ID" in guidance
+    suffix = [_OPTION_VALUES[suffix[index - 1]][0] if token.startswith("<") else token
+              for index, token in enumerate(suffix)]
+    argv = [
+        *(token for flag in sorted(before) for token in (flag, *_OPTION_VALUES[flag])),
+        command, "manifest", *suffix,
+        *(token for flag in sorted(after) for token in (flag, *_OPTION_VALUES[flag])),
+    ]
+
+    assert _accepted(argv, monkeypatch, capsys)
+    assert {"-w", "--project", "--source"} <= before | after and "--yes" in leave
+    assert [flag for flag in sorted(leave) if _accepted([*argv, flag, *_OPTION_VALUES[flag]], monkeypatch, capsys)] == []
+    if "Add `--read-resources`" in guidance:
+        assert _accepted([*argv, "--read-resources"], monkeypatch, capsys)
 
 
 @pytest.mark.parametrize("field", ["selector", "siteSelector"])
@@ -945,7 +1014,7 @@ def test_review_local_private_artifact_keeps_real_code(tmp_path, monkeypatch, ca
     document = json.loads(capsys.readouterr().out)
     record = document["diagnostics"][0]
     assert record["code"] == "path.alias"
-    assert record["summary"] == "The deployment run reported a diagnostic."
+    assert record["summary"] == "Site Ops could not obtain or verify the selected content."
     assert "FactoryBlue" not in json.dumps(document)
 
 
