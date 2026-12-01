@@ -242,6 +242,9 @@ OPTIONAL_LABEL_VALUE_PATTERN = re.compile(
 _PARAMETER_MAX_DEPTH = 100
 _PARAMETER_MAX_VALUES = 1_000_000
 _WALK_END = object()
+# Every container the YAML loader builds: mappings, sequences, and the tuples and sets that the
+# `!!pairs`, `!!omap` and `!!set` tags produce.
+_PARAMETER_CONTAINERS = (dict, list, tuple, set, frozenset)
 
 
 def _parameter_data_problem(value: Any, *, references: bool = False) -> str | None:
@@ -253,14 +256,23 @@ def _parameter_data_problem(value: Any, *, references: bool = False) -> str | No
     the stack or the plan.
     """
     def children(container: Any) -> Iterator[Any]:
-        return iter([*container.keys(), *container.values()] if isinstance(container, dict) else container)
+        if isinstance(container, dict):
+            return iter([*container.keys(), *container.values()])
+        if isinstance(container, (set, frozenset)):
+            # Strings are the only members a reference check reports on, so visit them in sorted
+            # order to report the same one every run. Other members are never formatted.
+            strings = sorted(member for member in container if isinstance(member, str))
+            return iter([*strings, *(member for member in container if not isinstance(member, str))])
+        return iter(container)
 
-    if not isinstance(value, (dict, list)):
+    if not isinstance(value, _PARAMETER_CONTAINERS):
         value = [value]
-    # Each frame is [container, remaining children, values in its expanded subtree so far].
-    sizes: dict[int, int] = {}
+    # Each frame is [container, remaining children, values in its expanded subtree so far, levels of
+    # containers below it so far]. A finished container keeps its expanded size and its height, the
+    # levels of containers in its subtree counting itself, so a reused alias is counted in full.
+    finished: dict[int, tuple[int, int]] = {}
     active = {id(value)}
-    stack: list[list[Any]] = [[value, children(value), 1]]
+    stack: list[list[Any]] = [[value, children(value), 1, 0]]
     total = 1
     while stack:
         frame = stack[-1]
@@ -268,21 +280,26 @@ def _parameter_data_problem(value: Any, *, references: bool = False) -> str | No
         if item is _WALK_END:
             stack.pop()
             active.discard(id(frame[0]))
-            sizes[id(frame[0])] = frame[2]
+            finished[id(frame[0])] = (frame[2], frame[3] + 1)
             if stack:
                 stack[-1][2] += frame[2]
+                stack[-1][3] = max(stack[-1][3], frame[3] + 1)
             continue
-        if isinstance(item, (dict, list)):
+        if isinstance(item, _PARAMETER_CONTAINERS):
             if id(item) in active:
                 return "it refers to itself through a YAML alias."
-            if id(item) in sizes:
-                frame[2] += sizes[id(item)]
-                total += sizes[id(item)]
+            if id(item) in finished:
+                size, height = finished[id(item)]
+                if len(stack) + height > _PARAMETER_MAX_DEPTH:
+                    return f"it nests deeper than {_PARAMETER_MAX_DEPTH} levels."
+                frame[2] += size
+                frame[3] = max(frame[3], height)
+                total += size
             elif len(stack) >= _PARAMETER_MAX_DEPTH:
                 return f"it nests deeper than {_PARAMETER_MAX_DEPTH} levels."
             else:
                 active.add(id(item))
-                stack.append([item, children(item), 1])
+                stack.append([item, children(item), 1, 0])
                 total += 1
         else:
             if references and isinstance(item, str):

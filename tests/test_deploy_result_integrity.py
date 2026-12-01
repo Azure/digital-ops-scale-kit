@@ -843,6 +843,41 @@ class TestSitePropertySelectionReachesTheSubmission:
             assert [call.parameters for call in provider.calls if call.action.endswith("create")] == [submitted]
 
 
+def _alias_chain(levels):
+    """A parameter file whose deepest value nests `levels` containers, built bottom-up from reused anchors.
+
+    The file's mapping is the first level. Each `xN` list reuses the anchor before it, so the YAML
+    stays flat while `x{levels - 2}` reaches the deepest level.
+    """
+    lines = ["tier: base", "x0: &x0 []", *(f"x{n}: &x{n} [*x{n - 1}]" for n in range(1, levels - 1))]
+    return "\n".join(lines) + "\n"
+
+
+def _tagged_nesting(tag, levels):
+    """A parameter file whose deepest value nests `levels` containers through a `!!pairs`, `!!omap`
+    or `!!set` collection.
+
+    The file's mapping is the first level. A `!!pairs` or `!!omap` entry is a list holding one
+    (key, value) tuple, two levels. A `!!set` holds only scalars, so it is the innermost level under
+    plain lists.
+    """
+    if tag == "set":
+        inner = "!!set {x}"
+        for _ in range(levels - 2):
+            inner = f"[{inner}]"
+    else:
+        inner = "x" if levels % 2 else "[x]"
+        for _ in range((levels - 1) // 2):
+            inner = f"!!{tag} [{{k: {inner}}}]"
+    return f"tier: base\ndeep: {inner}\n"
+
+
+
+# An integer YAML reads from hexadecimal without converting it to decimal. Printed in decimal it has
+# about 4,817 digits, past Python's default limit of 4,300, so formatting it raises ValueError.
+_UNPRINTABLE_INTEGER = "0x" + "f" * 4000
+
+
 class TestOnePropertyPathGrammar:
     """`forEach`, `when`, value references and parameter file paths read one Site property path grammar.
 
@@ -869,7 +904,11 @@ class TestOnePropertyPathGrammar:
 
     @staticmethod
     def _run(workspace, monkeypatch, capsys, **manifest):
-        """Validate, plan and deploy one Manifest for the Site, and return each result and every submission."""
+        """Validate, plan and deploy one Manifest for the Site.
+
+        Returns each command's result, every submission, and deploy's exit code with the status
+        in the JSON result it prints.
+        """
         path = _write_manifest(workspace, "wave", sites=["plant"], **manifest)
         provider = _ProviderProcesses(monkeypatch, lambda call: (0, _deployment_state("Succeeded"), ""))
         validated = _siteops("-w", str(workspace), "validate", str(path))
@@ -877,10 +916,10 @@ class TestOnePropertyPathGrammar:
         planned = _siteops("-w", str(workspace), "plan", str(path))
         output = capsys.readouterr()
         planning = " ".join((output.out + output.err).split())
-        _siteops("-w", str(workspace), "deploy", str(path), "--yes", "--output", "json")
-        capsys.readouterr()
+        deployed = _siteops("-w", str(workspace), "deploy", str(path), "--yes", "--output", "json")
+        result = json.loads(capsys.readouterr().out)
         submitted = [call.parameters for call in provider.calls if call.action.endswith("create")]
-        return validated, validation, planned, planning, submitted
+        return validated, validation, planned, planning, submitted, (deployed, result["status"])
 
     @pytest.mark.parametrize(("path", "submitted"), [
         ("waves[1]", {"tier": "canary"}), ("rollout-waves[1]", {"tier": "canary"}),
@@ -888,7 +927,7 @@ class TestOnePropertyPathGrammar:
         ("[1]", None), ("waves[01]", None),
     ])
     def test_for_each_selects_by_index_or_refuses_the_path(self, workspace, monkeypatch, capsys, path, submitted):
-        validated, validation, planned, planning, calls = self._run(
+        validated, validation, planned, planning, calls, _ = self._run(
             workspace, monkeypatch, capsys,
             parameters=[{"path": "parameters/waves/{{ item }}.yaml", "forEach": f"{{{{ site.properties.{path} }}}}"}],
             steps=[{"name": "deploy", "template": "templates/wave.json"}],
@@ -920,7 +959,7 @@ class TestOnePropertyPathGrammar:
     def test_when_reads_the_indexed_value_or_refuses_the_path(
         self, workspace, monkeypatch, capsys, path, runs, refusal,
     ):
-        validated, validation, planned, planning, calls = self._run(
+        validated, validation, planned, planning, calls, _ = self._run(
             workspace, monkeypatch, capsys,
             steps=[{"name": "deploy", "template": "templates/wave.json", "when": f"{{{{ site.properties.{path} }}}}"}],
         )
@@ -944,7 +983,7 @@ class TestOnePropertyPathGrammar:
     ):
         file = f"parameters/tiers/{{{{ site.properties.{path} }}}}.yaml"
         step = {"name": "deploy", "template": "templates/wave.json"}
-        validated, validation, planned, planning, calls = self._run(
+        validated, validation, planned, planning, calls, _ = self._run(
             workspace, monkeypatch, capsys,
             **({"parameters": [file], "steps": [step]} if level == "manifest" else {"steps": [{**step, "parameters": [file]}]}),
         )
@@ -972,7 +1011,7 @@ class TestOnePropertyPathGrammar:
         _write_site(workspace, "plant", properties=properties)
         file = f"parameters/tiers/{{{{ site.properties.{path} }}}}.yaml"
         step = {"name": "deploy", "template": "templates/wave.json"}
-        validated, validation, planned, planning, calls = self._run(
+        validated, validation, planned, planning, calls, _ = self._run(
             workspace, monkeypatch, capsys,
             **({"parameters": [file], "steps": [step]} if level == "manifest" else {"steps": [{**step, "parameters": [file]}]}),
         )
@@ -997,7 +1036,7 @@ class TestOnePropertyPathGrammar:
         (workspace / "parameters" / "tier.yaml").write_text(f"tier: '{{{{ {reference} }}}}'\n", encoding="utf-8")
         step = {"name": "deploy", "template": "templates/wave.json"}
         file = "parameters/tier.yaml"
-        validated, validation, planned, planning, calls = self._run(
+        validated, validation, planned, planning, calls, _ = self._run(
             workspace, monkeypatch, capsys,
             **({"parameters": [file], "steps": [step]} if level == "manifest" else {"steps": [{**step, "parameters": [file]}]}),
         )
@@ -1013,7 +1052,7 @@ class TestOnePropertyPathGrammar:
         (workspace / "parameters" / "tier.yaml").write_text("tier: '{{ site.properties.missing }}'\n", encoding="utf-8")
         step = {"name": "deploy", "template": "templates/wave.json"}
         file = "parameters/tier.yaml"
-        validated, _, planned, planning, calls = self._run(
+        validated, _, planned, planning, calls, _ = self._run(
             workspace, monkeypatch, capsys,
             **({"parameters": [file], "steps": [step]} if level == "manifest" else {"steps": [{**step, "parameters": [file]}]}),
         )
@@ -1098,7 +1137,11 @@ class TestOnePropertyPathGrammar:
             f"l{level}: &l{level} [{', '.join([f'*l{level - 1}'] * 10) if level else ', '.join(['x'] * 10)}]\n"
             for level in range(7)
         ), "it holds more than 1,000,000 values once YAML aliases are expanded."),
-    ], ids=["cycle", "shared", "deep", "deeper-than-the-reader", "expanded"])
+        (_alias_chain(100), None),
+        (_alias_chain(101), "it nests deeper than 100 levels."),
+        (_alias_chain(1001), "it nests deeper than 100 levels."),
+    ], ids=["cycle", "shared", "deep", "deeper-than-the-reader", "expanded", "alias-chain-at-limit",
+            "alias-chain-over-limit", "alias-chain-far-over-limit"])
     def test_validation_without_targets_bounds_parameter_file_data(self, tmp_workspace, capsys, level, content, refusal):
         """A parameter file is read whole by every plan, so validation refuses data it cannot walk."""
         _write_arm_template(tmp_workspace / "templates" / "wave.json", [], tier="standard")
@@ -1116,14 +1159,82 @@ class TestOnePropertyPathGrammar:
             assert code == 1 and refusal in error
 
     @pytest.mark.parametrize("level", ["manifest", "step"])
-    def test_a_plan_refuses_a_parameter_file_that_refers_to_itself(self, workspace, monkeypatch, capsys, level):
-        (workspace / "parameters" / "data.yaml").write_text("tier: base\nloop: &loop\n  - *loop\n", encoding="utf-8")
+    @pytest.mark.parametrize(("content", "refusal"), [
+        ("tier: base\nloop: &loop\n  - *loop\n", "it refers to itself through a YAML alias."),
+        (_alias_chain(101), "it nests deeper than 100 levels."),
+        (_alias_chain(1001), "it nests deeper than 100 levels."),
+        (_alias_chain(100), None),
+    ], ids=["cycle", "alias-chain-over-limit", "alias-chain-far-over-limit", "alias-chain-at-limit"])
+    def test_a_plan_refuses_parameter_data_it_cannot_resolve(self, workspace, monkeypatch, capsys, level, content, refusal):
+        """Plan resolves parameter data recursively, so data past the bounds stops with a fixed message."""
+        (workspace / "parameters" / "data.yaml").write_text(content, encoding="utf-8")
         step = {"name": "deploy", "template": "templates/wave.json"}
         file = "parameters/data.yaml"
-        validated, validation, planned, planning, calls = self._run(
+        validated, validation, planned, planning, calls, deployed = self._run(
             workspace, monkeypatch, capsys,
             **({"parameters": [file], "steps": [step]} if level == "manifest" else {"steps": [{**step, "parameters": [file]}]}),
         )
-        refusal = "data.yaml' cannot be read: it refers to itself through a YAML alias."
-        assert (validated, planned, calls) == (1, 1, [])
-        assert refusal in validation and refusal in planning
+        if refusal is None:
+            assert (validated, planned, deployed) == (0, 0, (0, "succeeded"))
+            assert [call["tier"] for call in calls] == ["base"]
+        else:
+            refusal = f"data.yaml' cannot be read: {refusal}"
+            assert (validated, planned, deployed, calls) == (1, 1, (1, "invalid"), [])
+            assert refusal in validation and refusal in planning
+
+    @pytest.mark.parametrize("level", ["manifest", "step"])
+    @pytest.mark.parametrize(("tag", "levels"), [
+        ("pairs", 100), ("pairs", 101), ("pairs", 401), ("omap", 100), ("omap", 101), ("omap", 401),
+        ("set", 100), ("set", 101),
+    ])
+    def test_tagged_yaml_collections_count_toward_the_nesting_limit(
+        self, workspace, monkeypatch, capsys, level, tag, levels,
+    ):
+        """The tuples and sets that `!!pairs`, `!!omap` and `!!set` build nest like any other container.
+
+        Uncounted, 401 levels of either pair tag could pass the walk and exhaust the stack when the
+        loader copied the data.
+        """
+        (workspace / "parameters" / "data.yaml").write_text(_tagged_nesting(tag, levels), encoding="utf-8")
+        step = {"name": "deploy", "template": "templates/wave.json"}
+        file = "parameters/data.yaml"
+        files = {"parameters": [file], "steps": [step]} if level == "manifest" else {"steps": [{**step, "parameters": [file]}]}
+        provider = _ProviderProcesses(monkeypatch, lambda call: (0, _deployment_state("Succeeded"), ""))
+
+        def run(*arguments):
+            code = _siteops("-w", str(workspace), *arguments)
+            output = capsys.readouterr()
+            return code, " ".join((output.out + output.err).split())
+
+        results = [
+            run("validate", str(_write_manifest(workspace, "library", **files))),
+            run("plan", str(_write_manifest(workspace, "configured", sites=["plant"], **files)), "--describe"),
+            run("plan", str(workspace / "manifests" / "configured.yaml")),
+        ]
+        if levels > 100:
+            assert [code for code, _ in results] == [1, 1, 1]
+            assert all("cannot be read: it nests deeper than 100 levels." in text for _, text in results)
+        else:
+            assert [code for code, _ in results] == [0, 0, 0]
+        assert provider.calls == []
+
+    @pytest.mark.parametrize("level", ["manifest", "step"])
+    def test_a_set_is_walked_without_formatting_its_members(self, workspace, monkeypatch, capsys, level):
+        """A `!!set` of mixed scalars, one too large to print in decimal, is accepted as before."""
+        (workspace / "parameters" / "data.yaml").write_text(
+            f"tier: base\nmixed: !!set {{{_UNPRINTABLE_INTEGER}, 7, 2.5, true, 2026-11-30, bravo, alpha}}\n",
+            encoding="utf-8",
+        )
+        step = {"name": "deploy", "template": "templates/wave.json"}
+        file = "parameters/data.yaml"
+        files = {"parameters": [file], "steps": [step]} if level == "manifest" else {"steps": [{**step, "parameters": [file]}]}
+        provider = _ProviderProcesses(monkeypatch, lambda call: (0, _deployment_state("Succeeded"), ""))
+
+        validated = _siteops("-w", str(workspace), "validate", str(_write_manifest(workspace, "library", **files)))
+        validation = capsys.readouterr()
+        configured = _write_manifest(workspace, "configured", sites=["plant"], **files)
+        described = _siteops("-w", str(workspace), "plan", str(configured), "--describe")
+        description = capsys.readouterr()
+        assert (validated, validation.err) == (0, "")
+        assert (described, description.err.count("Error")) == (0, 0)
+        assert provider.calls == []

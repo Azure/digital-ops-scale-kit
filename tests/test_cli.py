@@ -51,7 +51,12 @@ from siteops.results import (
     SiteResult,
 )
 from tests.diagnostic_helpers import published
-from tests.test_deploy_result_integrity import _result_renderer
+from tests.test_deploy_result_integrity import (
+    _UNPRINTABLE_INTEGER,
+    _result_renderer,
+    _write_arm_template,
+    _write_manifest,
+)
 
 
 def _prepared_plan(*operations):
@@ -3833,3 +3838,31 @@ def test_offline_content_with_local_content_names_where_it_applies(complete_work
     assert capsys.readouterr().err == (
         "Error: --offline-content applies only to a workspace pin, not to a local workspace.\n"
     )
+
+
+def test_validate_reports_the_same_malformed_set_member_under_any_string_hash_seed(tmp_workspace):
+    """String set order follows a per-process hash seed, so the first reported member must not."""
+    names = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")
+    members = ", ".join(
+        [f"'{{{{ site.properties.{name}[x] }}}}'" for name in reversed(names)] + [_UNPRINTABLE_INTEGER, "7"]
+    )
+    (tmp_workspace / "parameters" / "data.yaml").write_text(f"tier: base\nmixed: !!set {{{members}}}\n", encoding="utf-8")
+    _write_arm_template(tmp_workspace / "templates" / "wave.json", [], tier="standard")
+    manifest = _write_manifest(
+        tmp_workspace, "library", parameters=["parameters/data.yaml"],
+        steps=[{"name": "deploy", "template": "templates/wave.json"}],
+    )
+    reported = []
+    for seed in ("0", "1", "2", "3"):
+        completed = subprocess.run(
+            [sys.executable, "-m", "siteops", "-w", str(tmp_workspace), "validate", str(manifest)],
+            env={
+                **os.environ, "PYTHONHASHSEED": seed, "SITEOPS_REDACT_OUTPUT": "0",
+                "SITEOPS_CACHE_DIR": str(tmp_workspace.parent / "cache"),
+                "SITEOPS_TEMP_DIR": str(tmp_workspace.parent / "runtime"),
+            },
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+        )
+        found = re.search(r"site\.properties\.(\w+)\[x\] is not a valid property path", " ".join(completed.stderr.split()))
+        reported.append((completed.returncode, found.group(1) if found else completed.stderr[-300:]))
+    assert reported == [(1, "alpha")] * 4
