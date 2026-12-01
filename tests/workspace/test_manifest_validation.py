@@ -4,7 +4,7 @@ from pathlib import Path
 
 import yaml
 
-from siteops.models import Manifest
+from siteops.models import KubectlStep, Manifest
 
 
 def _all_manifest_files(workspace: Path) -> list[Path]:
@@ -108,6 +108,36 @@ class TestManifestValidation:
                 f"{manifest_path.relative_to(workspace)} has duplicate step "
                 f"names: {set(duplicates)}"
             )
+
+    def test_kubectl_steps_apply_files_the_workspace_carries(self, workspace):
+        """Every kubectl step applies a file inside the workspace.
+
+        An acquired package applies only the files it carries and rejects a
+        remote URL, so a manifest that downloads its Kubernetes objects would
+        deploy only from a checkout.
+        """
+        root = workspace.resolve()
+        applied: list[str] = []
+        offenders: list[str] = []
+        for manifest_path in _all_manifest_files(workspace):
+            manifest = Manifest.from_file(manifest_path, workspace_root=workspace)
+            for step in manifest.steps:
+                if not isinstance(step, KubectlStep):
+                    continue
+                for declared in step.files:
+                    applied.append(declared)
+                    target = (root / declared).resolve()
+                    if "://" in declared or not target.is_relative_to(root) or not target.is_file():
+                        offenders.append(
+                            f"{manifest_path.relative_to(workspace)} step "
+                            f"'{step.name}' applies {declared!r}"
+                        )
+
+        assert applied, "No kubectl step found, so this check covers nothing."
+        assert not offenders, (
+            "Kubectl steps must apply files inside the workspace:\n  "
+            + "\n  ".join(offenders)
+        )
 
     def test_partial_manifests_use_underscore_prefix(self, workspace):
         """A manifest authored to be `include:`-d (a partial) must use the `_`

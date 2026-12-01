@@ -7,8 +7,8 @@ This sample expresses its dataflow as ARM resources in `template.bicep`, alongsi
 ## What this sample deploys
 
 1. **resolve-aio**: reads custom location and ADR namespace names from the existing AIO instance.
-2. **opc-ua-solution** (`template.bicep`): an OPC UA `device` and `asset` in the resolved ADR namespace, an Event Hub namespace + hub, an Event Hubs Data Sender role assignment for the AIO extension principal, and a dataflow that maps the oven's data points (Temperature, EnergyUse, Weight) from the broker to the Event Hub.
-3. **opc-plc-simulator** (`kubectl`): applies Microsoft's OPC PLC simulator deployment to the cluster so the asset has something to read.
+2. **opc-ua-solution** (`template.bicep`): an OPC UA `device` and `asset` in the resolved ADR namespace, an Event Hub namespace + hub, an Event Hubs Data Sender role assignment for the AIO extension principal, and a dataflow that maps the oven's data points (Temperature, EnergyUse, Weight) from the broker to the Event Hub. Its Event Hub endpoint copies the connector's MQTT properties to event headers, so each event carries the asset reference.
+3. **opc-plc-simulator** (`kubectl`): applies `opc-plc-simulator.k8s`, a copy of Microsoft's OPC PLC simulator deployment that pins the OPC PLC image by digest, so the asset has something to read.
 
 Once running, the OPC UA connector polls the simulator over `opc.tcp://opcplc-000000:50000`, publishes oven telemetry to the broker on `azure-iot-operations/data/oven`, and the dataflow forwards each message to the Event Hub.
 
@@ -82,8 +82,13 @@ The Bicep deploy is incremental. To remove the OPC UA resources after a deploy:
 # Remove the asset, device, and dataflow ARM resources
 az resource delete --ids <assetResourceId> <deviceResourceId> <dataflowResourceId>
 
-# Remove the simulator pod
-kubectl delete -f https://raw.githubusercontent.com/Azure-Samples/explore-iot-operations/0072eb6cdd3602bbd48858f21cf097e36a6b0b7e/samples/quickstarts/opc-plc-deployment.yaml
+# Remove the simulator objects that opc-plc-simulator.k8s applies
+kubectl delete -n azure-iot-operations \
+  deployment/opc-plc-000000 service/opcplc-000000 \
+  job/opcplc-000000-execute-mutual-trust configmap/opcplc-000000-execute-commands-script \
+  secret/opc-plc-trust-list serviceaccount/opcplc-000000-service-account \
+  role/opc-plc-000000-secret-access-role rolebinding/opc-plc-000000-secret-access-rolebinding \
+  issuer.cert-manager.io/opc-plc-self-signed-issuer certificate.cert-manager.io/opc-plc-default-application-cert
 
 # Optional: delete the Event Hub namespace if no other workloads use it
 az eventhubs namespace delete --name <eventHubName> --resource-group <rg>

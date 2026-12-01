@@ -32,6 +32,7 @@ Each AIO release in this workspace installs one AIO version:
 | 2607 | 1.4.41 | 1.4 |
 | 2608 | 1.4.73 | 1.4 |
 | 2609 | 1.4.112 | 1.4 |
+| 2610 | 1.5.45 | 1.5 |
 
 Before you choose a target, find the AIO version the instance runs. That is
 the AIO Arc extension's `currentVersion`, and `aio-upgrade` decides from it.
@@ -45,8 +46,15 @@ az k8s-extension list --cluster-name <cluster> --resource-group <resource-group>
 When the instance runs an AIO release from this workspace, `installed`
 matches that release's AIO version in the table above.
 
-Choose a target whose list includes the version the instance runs. AIO
-releases 2607 to 2609 upgrade from any 1.3 or 1.2 release in this workspace.
+Choose a target whose list includes the exact version the instance runs.
+[`upgrade-paths.yaml`](../../templates/aio/upgrade/upgrade-paths.yaml) holds
+each AIO release's list: Microsoft's list in `upgradeFrom`, and versions that
+another Microsoft source adds in `additionalUpgradeFrom`. A version that
+neither names is refused, even a patch of a listed minor version. For
+example, 2610 accepts the AIO versions of 2603 to 2609 and 1.5.41, so an
+instance on AIO 1.2 upgrades to 2609 first. AIO releases 2512 and 2602 are
+[deprecated](../../../../docs/aio-releases.md#deprecated-aio-releases), and
+the check reports a warning after it passes when the target is one of them.
 
 `aio-upgrade` reads the instance and its default broker at one chosen AIO
 API version, and the AIO Arc extension through the instance's custom
@@ -63,8 +71,8 @@ Microsoft's supported upgrade list for AIO release 2609 (1.4.112) does not inclu
 ```
 
 Upgrade to the AIO release that the message names, then to your target.
-When no release in this workspace offers a path, the message points to
-Microsoft's list instead. A rerun at the installed AIO release passes. When
+When no AIO release in this workspace offers a path, the message says so and
+points to Microsoft's versions page. A rerun at the installed AIO release passes. When
 the extension reports no readable installed version, or the target is an AIO
 version that this workspace does not list, such as a build of a listed
 version, and nothing else refuses it, the upgrade continues and Site Ops
@@ -171,7 +179,7 @@ values:
 Replace each placeholder, then supply the file with `--input-file` instead
 of the inline answers. A setting you made at installation for a key that the
 AIO release also sets, such as the cert-manager settings of releases 2607 to
-2609, returns to the release value on upgrade unless you supply it again.
+2610, returns to the release value on upgrade unless you supply it again.
 [Settings Scale Kit derives](../aio-install/README.md#settings-scale-kit-derives)
 lists the AIO settings that the installation computes. Deploy shows
 the read resource IDs and the plan, then asks for confirmation. Add `--yes`
@@ -194,6 +202,31 @@ Kit's live tests do not yet cover this route, so review the plan and check
 extension provisioning afterward. Keep the current release for a settings
 change rather than selecting a newer one.
 
+## Share an instance with other tools
+
+Some settings and resources that `aio-upgrade` writes stay in place when
+another tool later manages the instance:
+
+- Each extension that it updates gets `autoUpgradeMinorVersion: false`, as at
+  installation, so Azure does not upgrade the extension to a new minor
+  version on its own.
+- Installation and upgrade to 2610 write the release's `connectors.image.*`
+  settings on the AIO extension, as Microsoft's 2610 release templates do.
+  These settings select the OPC UA connector version. A later upgrade that
+  changes only the extension version keeps them, so the connectors stay at
+  that version until the settings change. `aio-upgrade` rewrites them when
+  its target release sets them.
+- When OPC UA is not disabled, the OPC UA connector template is named
+  `azureiotoperationsconnectorforopcua-` followed by four characters derived
+  from the instance resource ID, as in Microsoft's release templates. When an
+  instance already has a template with that prefix under another name, the
+  upgrade adds a second template beside it. Before you upgrade an instance
+  that Scale Kit did not install, list its connector templates:
+
+```bash
+az rest --method get --url "https://management.azure.com<AIO-instance-resource-ID>/akriConnectorTemplates?api-version=2026-07-01" --query "value[].name" --output tsv
+```
+
 ## Review and deploy
 
 From the repository root, replace `<site>` with the configured Site:
@@ -214,6 +247,10 @@ default for the development fleet.
 After the upgrade, observe extension provisioning and AIO workload health.
 Then reapply the Site's selected workload definitions through
 [aio-resources](../aio-resources/README.md).
+
+The extension update changes cert-manager first when the upgrade includes
+it, then the secret store, then AIO, the order that installation uses. When
+an earlier extension update fails, the later ones do not run.
 
 An interrupted or failed upgrade can leave partial changes. There is no
 general rollback. Read the reported operation outcomes and the release's

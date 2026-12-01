@@ -255,6 +255,10 @@ resource dataflowEndpointEventHub 'Microsoft.IoTOperations/instances/dataflowEnd
     endpointType: 'Kafka'
     kafkaSettings: {
       host: '${eventHubHost}:9093'
+      // Forwards the connector's MQTT user properties, such as the asset
+      // reference, as event headers. Set here so the events carry them
+      // whatever the endpoint's default is.
+      copyMqttProperties: 'Enabled'
       batching: {
         latencyMs: 0
         maxMessages: 100

@@ -209,7 +209,10 @@ planning. Secret Sync needs an instance that runs AIO 2607, 2608 or 2609,
 and Site Ops does not check its release. If the user has not said which
 release it runs, ask. For an older release, stop and explain that AIO must
 be upgraded first. Offer the upgrade-aio skill when the instance name ends
-in `-aio`.
+in `-aio`. For 2610, stop and explain that this route covers AIO 2607 to
+2609, and that Secret Sync on an existing 2610 instance needs a configured
+Site that sets `properties.aioRelease: "2610"` and the instance's name in
+`parameters.aioInstanceName`.
 
 ## 5. Use the defaults
 

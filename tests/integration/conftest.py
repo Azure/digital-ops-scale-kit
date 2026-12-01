@@ -33,6 +33,8 @@ import copy
 import os
 import subprocess
 import sys
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -98,6 +100,13 @@ _UPGRADE_PHASE_ALLOWED_CLASSES = frozenset({
     "TestCertManagerExtensionInvariants",
     "TestExtensionAdditiveOverrides",
 })
+
+# Upgrade-phase classes in other modules, each with the module that holds it. A
+# dispatch selects modules through its `tests` input, so the check below expects
+# such a class only when its module was collected.
+_UPGRADE_PHASE_MODULE_CLASSES = {
+    "TestSyncSecretsAfterUpgrade": "test_sync_secrets_manifest.py",
+}
 
 # Classes in test_aio_upgrade_manifest.py that deliberately need install-phase
 # state and therefore stay skipped when the upgrade phase stubs aio_install_result.
@@ -231,16 +240,22 @@ def pytest_collection_finish(session):
             f"check when {_UPGRADE_FIRST_HOP_ENV} expects a refusal"
         )
         seen_classes: set[str] = set()
+        seen_modules: set[str] = set()
         kept = 0
         for item in items:
             cls = getattr(item, "cls", None)
             cls_name = cls.__name__ if cls is not None else None
+            seen_modules.add(item.path.name)
             if cls_name is not None:
                 seen_classes.add(cls_name)
+            allowed = (
+                cls_name in _UPGRADE_PHASE_ALLOWED_CLASSES
+                or _UPGRADE_PHASE_MODULE_CLASSES.get(cls_name or "") == item.path.name
+            )
             selected = (
                 cls_name == _REFUSED_UPGRADE_CLASS
                 if refused_hop
-                else cls_name in _UPGRADE_PHASE_ALLOWED_CLASSES and cls_name != _REFUSED_UPGRADE_CLASS
+                else allowed and cls_name != _REFUSED_UPGRADE_CLASS
             )
             if not selected:
                 item.add_marker(skip_upgrade)
@@ -250,7 +265,10 @@ def pytest_collection_finish(session):
         # The allowlist is matched by name, so a rename or a moved test drops
         # coverage with no other signal. Both checks below turn that into a
         # fast failure rather than an expensive green run.
-        missing = _UPGRADE_PHASE_ALLOWED_CLASSES - seen_classes
+        expected = _UPGRADE_PHASE_ALLOWED_CLASSES | {
+            name for name, module in _UPGRADE_PHASE_MODULE_CLASSES.items() if module in seen_modules
+        }
+        missing = expected - seen_classes
         if missing:
             pytest.exit(
                 f"{_UPGRADE_PHASE_ENV} allowlist names classes that were not "
@@ -411,10 +429,21 @@ def secretsync_result(
 
 
 @pytest.fixture(scope="session")
+def opc_ua_solution_started_at(aio_install_result: RunResult | object) -> datetime:
+    """When this run started deploying the OPC UA solution sample, in UTC.
+
+    `opc_ua_solution_result` requests it, so it is taken just before that
+    deploy. The Event Hub receipt check accepts only events enqueued from then.
+    """
+    return datetime.now(timezone.utc)
+
+
+@pytest.fixture(scope="session")
 def opc_ua_solution_result(
     orchestrator: Orchestrator,
     selector: str | None,
     aio_install_result: RunResult | object,
+    opc_ua_solution_started_at: datetime,
 ) -> RunResult:
     """Deploy samples/opc-ua-solution/manifest.yaml after AIO is installed."""
     manifest_path = WORKSPACE_PATH / "samples" / "opc-ua-solution" / "manifest.yaml"
@@ -751,6 +780,45 @@ def sync_secret_result(
         sites=sites,
     )
     return _assert_deployed(result, "sync-secrets")
+
+
+@pytest.fixture(scope="session")
+def sync_secret_after_upgrade_result(
+    request: pytest.FixtureRequest,
+    orchestrator: Orchestrator,
+    selector: str | None,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[RunResult, dict[str, str]]:
+    """Sync one more secret through the Secret Sync sample after a cross-release upgrade.
+
+    Returns the run result and the added entry's `secretName` and `value`. Both
+    are new in this session, and no Kubernetes Secret of that name exists before
+    the deploy, so the Secret can only come from a sync after the upgrade. A step
+    parameter file adds the entry to the sample's `secrets` and `secretValues`,
+    so the Secret Provider Class keeps every sample object.
+    """
+    if _forward_upgrade() is None:
+        pytest.skip("Not a cross-release upgrade, so no secret is synced after one.")
+    manifest_path = WORKSPACE_PATH / "samples" / "secretsync-sample" / "manifest.yaml"
+    manifest, sites = _resolve_or_fail(orchestrator, manifest_path, selector)
+    if not all((site.properties.get("deployOptions") or {}).get("enableSecretSync") is True for site in sites):
+        pytest.skip("Secret Sync is disabled for a selected Site.")
+    request.getfixturevalue("aio_upgrade_result")
+    request.getfixturevalue("kubectl_available")
+    namespace = request.getfixturevalue("aio_namespace")
+    from tests.integration.helpers.kube import get_secret
+    from tests.integration.helpers.secretsync import add_sample_secret
+
+    token = uuid.uuid4().hex
+    added = {"secretName": f"secretsync-after-upgrade-{token[:8]}", "value": f"after-upgrade-{token}"}
+    if get_secret(added["secretName"], namespace) is not None:
+        raise AssertionError(f"A Kubernetes Secret named {added['secretName']!r} exists before the sync.")
+
+    sample = yaml.safe_load((manifest_path.parent / "secrets.yaml").read_text(encoding="utf-8"))
+    add_sample_secret(manifest, sample, added, tmp_path_factory.mktemp("siteops-secretsync-after-upgrade"))
+
+    result = orchestrator.deploy(manifest_path=manifest_path, manifest=manifest, sites=sites)
+    return _assert_deployed(result, "sync-secrets after the upgrade"), added
 
 
 @pytest.fixture(scope="session")

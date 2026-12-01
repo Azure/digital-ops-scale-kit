@@ -39,6 +39,7 @@ samples/<name>/
 ├── template.bicep    Optional. The sample's own Bicep. Omit it when the steps run shared templates.
 ├── inputs.yaml       Optional. Step output to step input wiring (consumer inputs). Attaches at step level.
 ├── <declaration>.yaml Optional. Values that operators author. Attaches at manifest level.
+├── <name>.k8s        Optional. Kubernetes objects that a kubectl step applies.
 └── outputs.yaml      Optional. Sample step outputs forwarded to downstream consumers.
 ```
 
@@ -61,6 +62,7 @@ samples/<name>/
 - **`inputs.yaml`** wires upstream step outputs into the sample's step parameters. Kept with the sample (not in `parameters/inputs/` at the workspace root). Attaches at step level, since chaining belongs to one consumer.
 - **Declaration files** hold values that operators author, such as a `secrets` array or resource definitions. Attach them at manifest level so several steps can read one source. Ordinary values remain overridable through `site.parameters`. Composed resource definitions change through `properties.resourceSets`. Keep declarations separate from `inputs.yaml` even when the same step consumes both. See `docs/parameter-resolution.md` (Choosing an attachment tier).
 - **`outputs.yaml`** (optional) is the producer's output file when the sample's step outputs are consumed elsewhere. Same shape as `parameters/outputs/`.
+- **`<name>.k8s`** (optional) holds Kubernetes objects that a `kubectl` step applies by workspace path. The extension keeps multiple document Kubernetes YAML apart from the workspace's own YAML files. A manifest taken from another repository is a recorded copy, as described in [files copied from other repositories](../../../CONTRIBUTING.md#files-copied-from-other-repositories). `opc-ua-solution/opc-plc-simulator.k8s` is an example.
 
 ## Adding a new reusable workload sample
 

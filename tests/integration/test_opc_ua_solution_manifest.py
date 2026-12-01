@@ -4,8 +4,10 @@ import json
 import time
 
 import pytest
+import yaml
 
 from siteops.results import RunStatus, SiteStatus
+from siteops.sanitize import site_name_for_output
 from tests.integration.conftest import WORKSPACE_PATH
 from tests.integration.helpers.assertions import (
     assert_output_exists,
@@ -15,13 +17,27 @@ from tests.integration.helpers.assertions import (
     site_results,
 )
 from tests.integration.helpers.azure import poll_az_observation, run_az
+from tests.integration.helpers.eventhub import (
+    CliTokenCredential,
+    ReaderAccess,
+    ReceiptCheck,
+    ReceiptOutcome,
+    asset_uuid,
+    grant_reader,
+    read_receipt,
+    reader_access,
+    receipt_failure,
+    remove_reader,
+)
 from tests.integration.helpers.kube import (
+    OPCUA_TEMPLATE_PREFIX,
     KubectlError,
     apply_manifest,
     cr_identity,
     delete_resource,
     get_pod_logs,
     kubectl_json,
+    list_pods,
     wait_for_deployment_ready,
     wait_for_pod_phase,
     wait_for_service_endpoints,
@@ -34,11 +50,14 @@ pytestmark = [pytest.mark.integration]
 
 OPC_UA_SOLUTION_MANIFEST = WORKSPACE_PATH / "samples" / "opc-ua-solution" / "manifest.yaml"
 
-# The simulator manifest applied by the opc-plc-simulator step (pinned ref in
-# samples/opc-ua-solution/_partial.yaml). The names below are fixed by that
-# upstream manifest and would only change with a deliberate pinned-ref bump.
+# The simulator manifest applied by the opc-plc-simulator step
+# (samples/opc-ua-solution/opc-plc-simulator.k8s, a copy recorded in
+# upstream-files.yaml). The names below are fixed by that copy and would only
+# change when the copy is updated to another upstream commit.
 SIMULATOR_DEPLOYMENT_NAME = "opc-plc-000000"
 SIMULATOR_SERVICE_NAME = "opcplc-000000"
+UPSTREAM_FILES = WORKSPACE_PATH.parent.parent / "upstream-files.yaml"
+SIMULATOR_COPY = "workspaces/iot-operations/samples/opc-ua-solution/opc-plc-simulator.k8s"
 
 # The oven asset / device / dataflow names are stamped by
 # samples/opc-ua-solution/template.bicep.
@@ -122,6 +141,76 @@ def _opcua_connector_version(orchestrator, site_name: str) -> str:
     return str(connector_configuration.get("version") or "")
 
 
+def _recorded_simulator_image() -> str:
+    """The OPC PLC image, with tag and digest, that `upstream-files.yaml` records for the copy."""
+    record = yaml.safe_load(UPSTREAM_FILES.read_text(encoding="utf-8"))
+    [entry] = [item for item in record["files"] if item["path"] == SIMULATOR_COPY]
+    [image] = [
+        change["to"] for change in entry["modifications"]["images"] if "/opc-plc:" in change["to"]
+    ]
+    return image
+
+
+def _telemetry_skip_reason(orchestrator, site_name: str) -> str | None:
+    """Why the Site's release sends no oven telemetry, or `None` when it does."""
+    release = _aio_release(orchestrator, site_name)
+    if release in TELEMETRY_EXCLUDED_RELEASES:
+        return TELEMETRY_EXCLUDED_RELEASES[release]
+    api_version = _aio_api_version(orchestrator, site_name)
+    if api_version >= TEMPLATE_MANAGED_API_VERSION and not _opcua_connector_version(
+        orchestrator, site_name
+    ):
+        return (
+            "Release 2607 uses the template-managed connector without a "
+            "release-provided ConnectorTemplate, a documented limitation, "
+            "so no telemetry is expected."
+        )
+    return None
+
+
+@pytest.fixture(scope="module")
+def event_hub_readers(orchestrator, opc_ua_solution_result):
+    """Read access on the event hub of each Site that sends telemetry.
+
+    `TestOpcUaSolutionEventHubReader` runs early and grants it, so the role
+    takes effect while the other checks run. A failed grant is kept as its
+    message for the tests to report. Teardown removes the role assignment and
+    the consumer group.
+    """
+    credential = CliTokenCredential()
+    readers: dict[str, ReaderAccess | str] = {}
+    attempted: list[ReaderAccess] = []
+    for name in site_names(opc_ua_solution_result):
+        if _telemetry_skip_reason(orchestrator, name):
+            continue
+        site = orchestrator.load_site(name)
+        step = find_step(opc_ua_solution_result, name, "opc-ua-solution")
+        event_hub = assert_output_exists(step, "eventHub")
+        namespace_id = (
+            f"/subscriptions/{site.subscription}/resourceGroups/{site.resource_group}"
+            f"/providers/Microsoft.EventHub/namespaces/{event_hub['namespace']}"
+        )
+        try:
+            access = reader_access(namespace_id, event_hub["name"], credential)
+        except RuntimeError as error:
+            readers[name] = f"Event Hub reader not set up. {error}"
+            continue
+        attempted.append(access)
+        try:
+            grant_reader(access)
+            readers[name] = access
+        except RuntimeError as error:
+            readers[name] = str(error)
+    yield readers
+    errors = []
+    for access in attempted:
+        try:
+            remove_reader(access)
+        except RuntimeError as error:
+            errors.append(str(error))
+    assert not errors, f"The Event Hub reader was not removed: {' '.join(errors)}"
+
+
 def _schema_count(registry_id: str, timeout: float) -> int:
     """The number of schemas on the first page of one registry's listing.
 
@@ -191,6 +280,22 @@ class TestOpcUaSolutionDeployment:
         for name in site_names(opc_ua_solution_result):
             step = assert_step_succeeded(opc_ua_solution_result, name, "opc-ua-solution")
             assert_output_exists(step, "resolvedExtensionName")
+
+
+class TestOpcUaSolutionEventHubReader:
+    """The identity running the tests can read the sample's event hub.
+
+    Runs early, so the role takes effect before the Event Hub receipt check in
+    `TestOpcUaSolutionDataFlowing` reads. A grant also shows that the identity
+    may assign Azure Event Hubs Data Receiver, which a constrained role
+    assignment condition has to list.
+    """
+
+    def test_reader_role_is_granted(self, event_hub_readers):
+        if not event_hub_readers:
+            pytest.skip("No Site under test sends oven telemetry, so none needs a reader.")
+        for name, access in event_hub_readers.items():
+            assert isinstance(access, ReaderAccess), f"Site '{site_name_for_output(name)}': {access}"
 
 
 class TestOpcUaSolutionSimulator:
@@ -368,6 +473,44 @@ class TestOpcUaSolutionSimulatorRuntime:
                     f"pods. {e}"
                 )
 
+    def test_simulator_runs_the_recorded_image(
+        self, opc_ua_solution_result, aio_namespace, kubectl_available
+    ):
+        """The simulator runs the OPC PLC image recorded for the workspace copy.
+
+        The upstream manifest uses `opc-plc:latest`. A Deployment and running
+        pods with the recorded tag and digest show that the step applied the
+        copy that the workspace carries.
+        """
+        expected = _recorded_simulator_image()
+        for name in site_names(opc_ua_solution_result):
+            deployment = kubectl_json(
+                ["get", "deployment", SIMULATOR_DEPLOYMENT_NAME, "-n", aio_namespace]
+            )
+            spec = deployment.get("spec", {})
+            template = [
+                container.get("image")
+                for container in spec.get("template", {}).get("spec", {}).get("containers", [])
+            ]
+            labels = spec.get("selector", {}).get("matchLabels", {})
+            assert labels, f"Site '{name}': the simulator Deployment has no label selector."
+            running = [
+                [container.get("image") for container in pod.get("spec", {}).get("containers", [])]
+                for pod in list_pods(
+                    aio_namespace,
+                    label_selector=",".join(f"{key}={value}" for key, value in sorted(labels.items())),
+                )
+                if pod.get("status", {}).get("phase") == "Running"
+            ]
+            assert template == [expected], (
+                f"Site '{name}': the simulator Deployment uses {template}, not the "
+                f"recorded {expected}."
+            )
+            assert running and all(images == [expected] for images in running), (
+                f"Site '{name}': the running simulator pods use {running}, not the "
+                f"recorded {expected}."
+            )
+
 
 class TestOpcUaSolutionDataflowRuntime:
     """Validate the dataflow CR projected from ARM is healthy on the cluster.
@@ -436,7 +579,7 @@ class TestOpcUaConnectorTemplate:
             matching = [
                 value
                 for value in names
-                if value.startswith("azureiotoperationsconnectorforopcua-")
+                if value.startswith(OPCUA_TEMPLATE_PREFIX)
             ]
             assert matching, (
                 f"Site '{name}': no OPC UA connector template is present in "
@@ -453,22 +596,24 @@ class TestOpcUaConnectorTemplate:
 
 
 class TestOpcUaSolutionDataFlowing:
-    """Prove data is flowing from the simulator through the AIO MQTT broker.
+    """Prove data flows from the simulator through the AIO MQTT broker to the Event Hub.
 
     Subscribes to the oven dataset's MQTT topic via an ephemeral pod and
     asserts at least one message arrives with the expected oven schema.
-    Proves the full upstream half of the data path: simulator → OPC UA
-    connector → broker. The dataflow → Event Hub egress is not asserted
-    here. That is the cloud-side scope deferred to a follow-up. The
-    connector's schema is also checked in the Site's schema registry.
+    Proves the upstream half of the data path: simulator → OPC UA
+    connector → broker. The Event Hub receipt check then proves the
+    dataflow's egress: a fresh event from the Site's oven asset reaches the
+    sample's Event Hub. The connector's schema is also checked in the Site's
+    schema registry.
 
     Earlier releases deploy the connector statically. Template-managed
     releases run when their release configuration declares the connector
     version. `samples/opc-ua-solution/README.md` links the Microsoft issue
     explaining why release 2607 has neither path, so that site is skipped
-    without spending the subscribe budget. The telemetry test also skips the
-    releases in `TELEMETRY_EXCLUDED_RELEASES`, and the schema check still runs
-    on them. The schema check skips the releases in `SCHEMA_EXCLUDED_RELEASES`.
+    without spending the subscribe budget. The telemetry and receipt tests
+    also skip the releases in `TELEMETRY_EXCLUDED_RELEASES`, and the schema
+    check still runs on them. The schema check skips the releases in
+    `SCHEMA_EXCLUDED_RELEASES`.
     """
 
     SA_NAME = "scalekit-mqtt-test-client"
@@ -486,6 +631,9 @@ class TestOpcUaSolutionDataFlowing:
     # first, so the connector is already sampling when the schema read starts.
     SCHEMA_WAIT_SECONDS = 180
     SCHEMA_POLL_SECONDS = 10
+    # The receipt check runs last, after the reader role was granted early in
+    # this module and after the telemetry test saw data at the broker.
+    EVENT_HUB_WAIT_SECONDS = 300
 
     def test_oven_telemetry_observed_on_mqtt(
         self, opc_ua_solution_result, aio_namespace, kubectl_available, orchestrator
@@ -493,18 +641,9 @@ class TestOpcUaSolutionDataFlowing:
         checked = 0
         skip_reasons: list[str] = []
         for name in site_names(opc_ua_solution_result):
-            release = _aio_release(orchestrator, name)
-            if release in TELEMETRY_EXCLUDED_RELEASES:
-                skip_reasons.append(TELEMETRY_EXCLUDED_RELEASES[release])
-                continue
-            api_version = _aio_api_version(orchestrator, name)
-            connector_version = _opcua_connector_version(orchestrator, name)
-            if api_version >= TEMPLATE_MANAGED_API_VERSION and not connector_version:
-                skip_reasons.append(
-                    "Release 2607 uses the template-managed connector without a "
-                    "release-provided ConnectorTemplate, a documented limitation, "
-                    "so no telemetry is expected."
-                )
+            reason = _telemetry_skip_reason(orchestrator, name)
+            if reason:
+                skip_reasons.append(reason)
                 continue
             manifest = mqtt_subscriber_pod_manifest(
                 sa_name=self.SA_NAME,
@@ -636,3 +775,46 @@ class TestOpcUaSolutionDataFlowing:
 
         if checked == 0:
             pytest.skip(" ".join(dict.fromkeys(skip_reasons)))
+
+    def test_oven_telemetry_reaches_the_event_hub(
+        self,
+        opc_ua_solution_result,
+        opc_ua_solution_started_at,
+        event_hub_readers,
+        orchestrator,
+        record_property,
+    ):
+        """A fresh event from the Site's oven asset reaches the sample's Event Hub.
+
+        Reads through the harness's own consumer group from the time this run
+        started deploying the sample, so an event from an earlier run cannot
+        pass. An event counts only when a connector property names the UUID
+        that Azure Device Registry gave this Site's asset, so an event from
+        another Site cannot pass either. The JUnit property
+        `event_hub_receipt` records counts, timestamps and property names. A
+        failure names its outcome: not observed, access denied, unreachable or
+        reader not set up. A deployment failure errors in the fixture before
+        this test runs.
+        """
+        if not event_hub_readers:
+            reasons = [
+                _telemetry_skip_reason(orchestrator, name)
+                for name in site_names(opc_ua_solution_result)
+            ]
+            pytest.skip(" ".join(dict.fromkeys(reason for reason in reasons if reason)))
+        for name, access in event_hub_readers.items():
+            label = site_name_for_output(name)
+            if not isinstance(access, ReaderAccess):
+                pytest.fail(f"Site '{label}': {access}")
+            resolve = find_step(opc_ua_solution_result, name, "resolve-aio")
+            adr_namespace_id = assert_output_exists(resolve, "adrNamespaceResourceId")
+            check = ReceiptCheck(
+                started_at=opc_ua_solution_started_at,
+                asset_uuid=asset_uuid(f"{adr_namespace_id}/assets/{OVEN_ASSET_NAME}"),
+            )
+            read_receipt(access, check, wait_seconds=self.EVENT_HUB_WAIT_SECONDS)
+            record_property("event_hub_receipt", json.dumps(check.evidence(), sort_keys=True))
+            if check.outcome is not ReceiptOutcome.RECEIVED:
+                pytest.fail(
+                    f"Site '{label}': {receipt_failure(check, self.EVENT_HUB_WAIT_SECONDS)}"
+                )

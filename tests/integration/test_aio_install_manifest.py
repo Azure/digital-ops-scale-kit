@@ -1,12 +1,14 @@
 """Integration tests for the aio-install.yaml manifest."""
 
 import json
+import os
 import time
 
 import pytest
 import yaml
 
 from siteops.results import RunStatus, SiteStatus
+from siteops.step_reports import step_warnings
 from tests.integration.conftest import WORKSPACE_PATH
 from tests.integration.helpers.assertions import (
     assert_output_exists,
@@ -18,13 +20,19 @@ from tests.integration.helpers.assertions import (
 )
 from tests.integration.helpers.azure import run_az
 from tests.integration.helpers.kube import is_pod_ready, list_opcua_connector_templates, list_pods
-from tests.integration.helpers.releases import load_aio_release
+from tests.integration.helpers.releases import (
+    EXTENSION_API_VERSION,
+    installed_aio_version,
+    load_aio_release,
+    opcua_connector_endpoint_types,
+    opcua_endpoint_types,
+    release_notices,
+)
 
 pytestmark = [pytest.mark.integration]
 
 SECURITY_PKI_APPLICATION_URI = "connectors.values.securityPki.applicationUri"
 SECURITY_PKI_SUBJECT_NAME = "connectors.values.securityPki.subjectName"
-EXTENSION_API_VERSION = "2023-05-01"
 
 
 def _extension_configuration_keys(extension_id: str) -> set[str]:
@@ -97,6 +105,19 @@ class TestAioInstallDeployment:
         for name in site_names(aio_install_result):
             assert_step_succeeded(aio_install_result, name, "schema-registry-role")
 
+    def test_aio_instance_reports_the_release_notices(self, aio_install_result, orchestrator):
+        """aio-instance reports the selected release file's notices, such as
+        the AIO 1.2 deprecation, and Site Ops publishes exactly those
+        messages as `warning.step-reported`."""
+        for name in site_names(aio_install_result):
+            step = assert_step_succeeded(aio_install_result, name, "aio-instance")
+            release_key, release = load_aio_release(orchestrator, name, WORKSPACE_PATH)
+            reported = step_warnings(step.copy_outputs(), "warnings")
+            assert reported == release_notices(release), (
+                f"Site '{name}': aio-instance reported {reported!r}, not the "
+                f"notices of release {release_key}."
+            )
+
 
 class TestAioInstallConditionalSteps:
     """Validate that conditional steps are gated correctly."""
@@ -123,6 +144,15 @@ class TestAioInstallConditionalSteps:
                 continue
             assert_step_skipped(aio_install_result, name, "resolve-aio")
             assert_step_skipped(aio_install_result, name, "secretsync")
+
+    def test_secretsync_steps_run_when_enabled(self, aio_install_result, orchestrator):
+        """A configured Site that enables Secret Sync runs its steps inside aio-install."""
+        for name in site_names(aio_install_result):
+            site = orchestrator.load_site(name)
+            if not site.properties.get("deployOptions", {}).get("enableSecretSync", True):
+                continue
+            for step in ("resolve-aio", "check-secretsync-prerequisites", "secretsync"):
+                assert_step_succeeded(aio_install_result, name, step)
 
 
 class TestAioInstallVersioning:
@@ -171,6 +201,26 @@ class TestAioInstallVersioning:
                 f"selected the wrong API version or the version YAML is stale."
             )
 
+    def test_installed_aio_version_matches_the_release(self, aio_install_result, orchestrator):
+        """The AIO extension's `currentVersion`, read from ARM rather than from
+        a deployment output, is the release's `aioVersion`.
+
+        The release comes from `AIO_RELEASE`, which the workflow exports apart
+        from the Site file, and from the Site when it is unset.
+        """
+        for name in site_names(aio_install_result):
+            assert_step_succeeded(aio_install_result, name, "aio-instance")
+            release_key = os.environ.get("AIO_RELEASE", "").strip()
+            if not release_key:
+                release_key, _ = load_aio_release(orchestrator, name, WORKSPACE_PATH)
+            version_config = WORKSPACE_PATH / "parameters" / "aio-releases" / f"{release_key}.yaml"
+            expected = str(yaml.safe_load(version_config.read_text(encoding="utf-8"))["aioVersion"])
+            installed = installed_aio_version(orchestrator, name, expected)
+            assert installed == expected, (
+                f"Site '{name}': the AIO extension runs {installed!r}, not "
+                f"{expected!r} from release {release_key}."
+            )
+
     def test_opcua_connector_template_matches_feature_mode(
         self, aio_install_result, orchestrator, aio_namespace, kubectl_available,
     ):
@@ -179,7 +229,7 @@ class TestAioInstallVersioning:
             connector = release["aioReleaseConfiguration"].get("resources", {}).get("opcUaConnector", {})
             if not connector.get("version"):
                 continue
-            assert_step_succeeded(aio_install_result, name, "aio-instance")
+            step = assert_step_succeeded(aio_install_result, name, "aio-instance")
             site = orchestrator.load_site(name)
             features = site.parameters.get("features") or {}
             opcua_feature = features.get("opcua")
@@ -189,6 +239,14 @@ class TestAioInstallVersioning:
             templates = list_opcua_connector_templates(aio_namespace)
             assert bool(templates) is not disabled, (
                 f"Site '{name}': OPC UA template presence does not match its feature mode"
+            )
+            api_version = release["aioApiVersion"]
+            custom_location = assert_output_exists(step, "customLocation")
+            endpoint_types = opcua_connector_endpoint_types(orchestrator, name, custom_location["id"], api_version)
+            expected = [] if disabled else [set(opcua_endpoint_types(api_version))]
+            assert endpoint_types == expected, (
+                f"Site '{name}': OPC UA connector templates in ARM list endpoint "
+                f"types {endpoint_types!r}, expected {expected!r} at {api_version}."
             )
 
     def test_security_pki_settings_match_release_contract(
@@ -214,9 +272,9 @@ class TestAioInstallVersioning:
 
             expected = {
                 SECURITY_PKI_APPLICATION_URI: aio_api_version
-                in {"2026-03-01", "2026-07-01"},
+                in {"2026-03-01", "2026-07-01", "2026-10-01"},
                 SECURITY_PKI_SUBJECT_NAME: (
-                    aio_api_version == "2026-07-01"
+                    aio_api_version in {"2026-07-01", "2026-10-01"}
                     or extension.get("securityPkiSubjectName") is True
                 ),
             }

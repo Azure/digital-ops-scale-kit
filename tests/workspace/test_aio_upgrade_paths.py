@@ -10,10 +10,16 @@ import shutil
 import subprocess
 from datetime import date
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 import yaml
 
+from tests.integration.helpers.extension_settings import (
+    assert_settings_after_update,
+    derived_aio_settings,
+    release_and_site_settings,
+)
 from tests.workspace.conftest import WORKSPACE_PATH, az_path
 
 UPGRADE = Path("templates") / "aio" / "upgrade"
@@ -68,12 +74,15 @@ SUPPORTED_IDENTITY = (
     "subscription and resource group, with the extension listed by the custom location."
 )
 # The identity read's API version is a deliberate choice. It was the newest generation this content
-# supported when it was chosen, so every known source is read at its own or a newer API version, the
-# direction that the live upgrades from 2602 and 2608 qualified. Content that adds an AIO API version
-# must decide again: adopt the new version once live runs qualify the identity read at it for every
-# supported source, or keep the pin as a qualified bridge, and update both values here.
+# supported when it was chosen, the direction that the live upgrades from 2602 and 2608 qualified.
+# It stays as a bridge for 2026-10-01, which adds only the instance SKU and a dataflow graph setting
+# that this read does not use, and AIO 1.5.45 still serves 2026-07-01. So a 2610 source is read at an
+# older API version than its own, and every other known source at its own or a newer one. Content
+# that adds an AIO API version must decide again: adopt the new version once live runs qualify the
+# identity read at it for every supported source, or keep the pin as a qualified bridge, and update
+# both values here.
 IDENTITY_API = "2026-07-01"
-IDENTITY_API_DECIDED_FOR = ("2025-10-01", "2026-03-01", "2026-07-01")
+IDENTITY_API_DECIDED_FOR = ("2025-10-01", "2026-03-01", "2026-07-01", "2026-10-01")
 # The table at its pinned revision lists every older release here, and each reaches
 # the last one. This is data about today's table, not a rule for later releases, and
 # a release that is retired as docs/aio-releases.md describes leaves it for the rest.
@@ -147,14 +156,19 @@ def _releases() -> dict[str, dict]:
 
 def _catalog(variant: str) -> tuple[dict, dict]:
     """The table rows and release files as shipped, after retiring 2512 as docs/aio-releases.md
-    describes, or with a 2610 row that omits the 1.2.x sources."""
+    describes, or with a later release whose list omits the 1.3.x sources."""
     rows, releases = dict(_table()["releases"]), _releases()
     if variant == "retired":
         del rows["2512"], releases["2512"]
     elif variant == "added":
-        rows.update(_with_2610()["releases"])
-        releases["2610"] = {"aioVersion": "1.5.41", "aioTrain": "stable"}
+        rows.update(_with_2611()["releases"])
+        releases["2611"] = {"aioVersion": "1.6.10", "aioTrain": "stable"}
     return rows, releases
+
+
+def _sources(row: dict) -> list[str]:
+    """Every version a row accepts: the versions page list, then each addition."""
+    return row["upgradeFrom"] + [addition["version"] for addition in row.get("additionalUpgradeFrom", [])]
 
 
 def _hops(rows: dict, target: str) -> dict[str, int]:
@@ -165,7 +179,7 @@ def _hops(rows: dict, target: str) -> dict[str, int]:
         reached = []
         for name in frontier:
             for other, row in rows.items():
-                if other not in hops and row["version"] in rows[name]["upgradeFrom"]:
+                if other not in hops and row["version"] in _sources(rows[name]):
                     hops[other] = hops[name] + 1
                     reached.append(other)
         frontier = reached
@@ -179,10 +193,10 @@ def _expected(rows: dict, source: str, source_train: str, name: str) -> tuple[st
         return "unchanged", ""
     if _train_for(source) != row["train"] or _version_key(source) > _version_key(row["version"]):
         return "refused", ""
-    if source in row["upgradeFrom"]:
+    if source in _sources(row):
         return "supported", ""
     hops = _hops(rows, name)
-    firsts = [key for key, other in rows.items() if source in other["upgradeFrom"] and hops.get(key, 0) > 0]
+    firsts = [key for key, other in rows.items() if source in _sources(other) and hops.get(key, 0) > 0]
     fewest = min((hops[key] for key in firsts), default=None)
     return "refused", max((key for key in firsts if hops[key] == fewest),
                           key=lambda key: _version_key(rows[key]["version"]), default="")
@@ -288,9 +302,11 @@ class TestTable:
         identities = [(row["version"], row["train"]) for row in rows.values()]
         assert len(set(identities)) == len(identities)
         for name, row in rows.items():
-            assert set(row) == {"version", "train", "upgradeFrom"}, name
+            assert {"version", "train", "upgradeFrom"} <= set(row) <= {
+                "version", "train", "upgradeFrom", "additionalUpgradeFrom",
+            }, name
             assert len(set(row["upgradeFrom"])) == len(row["upgradeFrom"]), name
-            for source in row["upgradeFrom"]:
+            for source in _sources(row):
                 assert _version_key(source) < _version_key(row["version"]), (name, source)
 
     @CATALOGS
@@ -303,7 +319,7 @@ class TestTable:
     def test_every_listed_hop_is_a_move_the_decision_allows(self, variant):
         """A row may omit sources, but each source it lists is older and on the same channel."""
         for name, row in _catalog(variant)[0].items():
-            for source in row["upgradeFrom"]:
+            for source in _sources(row):
                 assert SEMVER.fullmatch(source), (name, source)
                 assert _train_for(source) == row["train"], (name, source)
 
@@ -321,9 +337,37 @@ class TestTable:
             assert older <= set(rows[name]["upgradeFrom"]), name
         assert set(connected) <= set(_hops(rows, connected[-1]))
 
+    def test_each_addition_names_a_version_and_its_microsoft_source(self):
+        rows = _table()["releases"]
+        additions = [(name, addition) for name, row in rows.items() for addition in row.get("additionalUpgradeFrom", [])]
+        assert additions
+        for name, addition in additions:
+            assert set(addition) == {"version", "source"}, name
+            assert SEMVER.fullmatch(addition["version"]), (name, addition)
+            url = urlsplit(addition["source"])
+            # GitHub hosts anyone's content, so a GitHub source must sit in a Microsoft organization.
+            organization = url.path.split("/")[1] if url.path.count("/") > 1 else ""
+            assert url.scheme == "https" and (
+                url.hostname in {"learn.microsoft.com", "aka.ms"}
+                or url.hostname == "github.com" and organization in {"Azure", "microsoft"}
+            ), (name, addition)
+
+    def test_additions_do_not_repeat_the_versions_page_list(self):
+        for name, row in _table()["releases"].items():
+            added = [addition["version"] for addition in row.get("additionalUpgradeFrom", [])]
+            assert len(set(added)) == len(added), name
+            assert not set(added) & set(row["upgradeFrom"]), name
+
     def test_2609_keeps_microsofts_list(self):
         assert _table()["releases"]["2609"]["upgradeFrom"] == [
             "1.4.73", "1.4.41", "1.3.137", "1.3.105", "1.3.70", "1.3.38", "1.2.189", "1.2.154", "1.2.112",
+        ]
+
+    def test_2610_keeps_microsofts_list_and_adds_its_first_build_from_the_release_notes(self):
+        row = _table()["releases"]["2610"]
+        assert row["upgradeFrom"] == ["1.4.112", "1.4.73", "1.4.41", "1.3.137", "1.3.105", "1.3.70", "1.3.38"]
+        assert row["additionalUpgradeFrom"] == [
+            {"version": "1.5.41", "source": "https://github.com/Azure/azure-iot-operations/releases/tag/v1.5.45"},
         ]
 
 
@@ -364,6 +408,15 @@ class TestDecision:
             ("1.4.73", "stable", "1.4.112", "stable"): ("supported", "", ""),
             ("1.3.38", "stable", "1.4.112", "stable"): ("supported", "", ""),
             ("1.2.154", "stable", "1.4.112", "stable"): ("supported", "", ""),
+            ("1.2.189", "stable", "1.5.45", "stable"): ("refused", "2609", (
+                "Microsoft's supported upgrade list for AIO release 2610 (1.5.45) does not include "
+                "AIO 1.2.189. Upgrade to AIO release 2609 first."
+            )),
+            ("1.5.41", "stable", "1.5.45", "stable"): ("supported", "", ""),
+            ("1.5.45", "stable", "1.5.41", "stable"): ("refused", "", (
+                "AIO 1.5.41 is older than the installed AIO 1.5.45. Azure IoT Operations does not "
+                "support a downgrade. Uninstall and reinstall to use an older version."
+            )),
         }
         decisions = _decide(templates, "statuses", list(cases))
         for case, decision in zip(cases, decisions, strict=True):
@@ -478,7 +531,7 @@ class TestDecision:
         rows = (paths or _table())["releases"]
         trains = {row["version"]: row["train"] for row in rows.values()}
         sources = sorted({row["version"] for row in rows.values()} | {
-            version for row in rows.values() for version in row["upgradeFrom"]
+            version for row in rows.values() for version in _sources(row)
         }, key=_version_key)
         cases = [(source, trains.get(source, _train_for(source)), row["version"], row["train"])
                  for row in rows.values() for source in sources]
@@ -518,6 +571,22 @@ class TestDecision:
         decisions = _decide(templates, "fewer-hops", [("1.0.0", "stable", "2.0.0", "stable")], paths)
         assert [(decision["status"], decision["nextHop"]) for decision in decisions] == [("refused", "near")]
 
+
+    def test_an_addition_is_a_supported_source_and_a_hop(self, templates):
+        source = "https://learn.microsoft.com/azure/iot-operations/"
+        paths = {"releases": {
+            "first": {"version": "1.0.0", "train": "stable", "upgradeFrom": []},
+            "patched": {"version": "1.0.5", "train": "stable", "upgradeFrom": [],
+                        "additionalUpgradeFrom": [{"version": "1.0.0", "source": source}]},
+            "next": {"version": "2.0.0", "train": "stable", "upgradeFrom": ["1.0.5"]},
+        }}
+        decisions = _decide(templates, "additions", [
+            ("1.0.0", "stable", "1.0.5", "stable"),
+            ("1.0.0", "stable", "2.0.0", "stable"),
+        ], paths)
+        assert [(decision["status"], decision["nextHop"]) for decision in decisions] == [
+            ("supported", ""), ("refused", "patched"),
+        ]
 
 class TestVersions:
     """The decision reads versions as Semantic Versioning 2.0.0, checked against the grammar that
@@ -592,12 +661,10 @@ class TestVersions:
             assert decision == {"status": status, "message": message, "nextHop": ""}, case
 
 
-def _with_2610() -> dict:
-    """The shipped table with AIO release 2610 (1.5.41) and Microsoft's list for it."""
+def _with_2611() -> dict:
+    """The shipped table with a later release 2611 (1.6.10) whose list omits the 1.3.x sources."""
     releases = dict(_table()["releases"])
-    releases["2610"] = {"version": "1.5.41", "train": "stable", "upgradeFrom": [
-        "1.4.112", "1.4.73", "1.4.41", "1.3.137", "1.3.105", "1.3.70", "1.3.38",
-    ]}
+    releases["2611"] = {"version": "1.6.10", "train": "stable", "upgradeFrom": ["1.5.45", "1.4.112", "1.4.73"]}
     return {"releases": releases}
 
 
@@ -606,14 +673,14 @@ class TestInstalledVersion:
 
     def test_an_incomplete_change_is_decided_from_the_installed_version(self, templates):
         cases = {
-            ("1.2.189", "stable", "1.4.112", "1.5.41", "stable"): ("refused", "2609", (
-                f"{PENDING} Microsoft's supported upgrade list for AIO release 2610 (1.5.41) does not include "
+            ("1.2.189", "stable", "1.4.112", "1.5.45", "stable"): ("refused", "2609", (
+                f"{PENDING} Microsoft's supported upgrade list for AIO release 2610 (1.5.45) does not include "
                 "AIO 1.2.189. Upgrade to AIO release 2609 first."
             )),
             ("1.2.189", "stable", "1.4.112", "1.4.112", "stable"): ("supported", "", ""),
             ("1.2.189", "stable", "1.4.112", "1.2.189", "stable"): ("unchanged", "", ""),
         }
-        decisions = _decide(templates, "pending", list(cases), _with_2610(), raw=True)
+        decisions = _decide(templates, "pending", list(cases), raw=True)
         for case, decision in zip(cases, decisions, strict=True):
             status, hop, message = cases[case]
             assert decision == {
@@ -762,7 +829,7 @@ class TestPlacement:
     def test_the_check_reads_nothing_itself(self, workspace):
         template = _compiled(workspace / CHECK)
         assert _writes(template) == [] and not template.get("resources")
-        assert set(template["parameters"]) == {"aio", "identity", "broker", "aioVersion", "aioTrain"}
+        assert set(template["parameters"]) == {"aio", "identity", "broker", "aioVersion", "aioTrain", "aioReleaseNotices"}
         assert {name: output["type"] for name, output in template["outputs"].items()} == {
             "status": "string", "installedVersion": "string", "targetVersion": "string", "targetTrain": "string",
             "warnings": "array",
@@ -1027,6 +1094,21 @@ class TestWriter:
         assert versions == {"azure-iot-operations-abcde": target.get("aioVersion") or installed,
                             "azure-secret-store": "1.5.3", "cert-manager": "1.1.2"}
 
+    def test_the_extensions_update_in_installation_order(self, workspace):
+        """cert-manager when the step updates it, then the secret store, then AIO. ARM orders the
+        writes of one deployment only by dependsOn, and a skipped cert-manager satisfies its
+        dependents."""
+        resources = _compiled(workspace / self.TEMPLATE)["resources"]
+        writes = {name: resource for name, resource in resources.items() if not resource.get("existing")}
+
+        def after(name: str) -> set[str]:
+            return {found for dependency in writes[name].get("dependsOn", []) for found in {dependency} | after(dependency)}
+
+        order = ["certManagerExtensionUpdate", "secretStoreExtensionUpdate", "aioExtensionUpdate"]
+        assert sorted(writes) == sorted(order)
+        assert [after(name) for name in order] == [set(), set(order[:1]), set(order[:2])]
+        assert writes[order[0]]["condition"] == "[parameters('enableCertManager')]"
+
     def test_a_refused_target_writes_nothing(self, templates):
         result = _snapshot(templates, "writer-downgrade", self.TEMPLATE, _writer(
             "1.4.112", aioVersion="1.4.73", aioTrain="stable",
@@ -1044,6 +1126,34 @@ class TestWriter:
                                       _writer(requested, "1.4.112"))
         versions = {resource["name"]: resource["properties"]["version"] for resource in document["predictedResources"]}
         assert versions["azure-iot-operations-abcde"] == "1.4.112"
+
+    def test_a_2610_upgrade_keeps_other_settings_and_applies_the_release_and_site_settings(self, templates):
+        release = _releases()["2610"]
+        site = {"connectors.values.image.registry": "registry.contoso.example"}
+        pre = {
+            "operator.setting": "kept",
+            "connectors.image.tag": "1.5.19",
+            "connectors.values.securityPki.applicationUri": "urn:operator",
+        }
+        parameters = _writer(
+            "1.5.41", aioVersion=release["aioVersion"], aioTrain=release["aioTrain"],
+            aioApiVersion=release["aioApiVersion"], aioReleaseConfiguration=release["aioReleaseConfiguration"],
+            aioConfigurationOverrides=site,
+        )
+        parameters["aio"]["configurationSettings"] = pre
+        document = _snapshot_document(templates, "writer-2610", self.TEMPLATE, parameters)
+        (aio,) = [item for item in document["predictedResources"] if item["name"] == "azure-iot-operations-abcde"]
+        post = aio["properties"]["configurationSettings"]
+        assert aio["properties"]["version"] == "1.5.45"
+        assert (post["operator.setting"], post["connectors.image.tag"], post["connectors.values.image.registry"]) == (
+            "kept", "1.5.22", "registry.contoso.example",
+        )
+        extension = release["aioReleaseConfiguration"]["extension"]
+        assert_settings_after_update(
+            name="plant", component="AIO", pre=pre, post=post,
+            applied=release_and_site_settings(extension["configurationOverrides"], site),
+            added_when_missing=derived_aio_settings(release["aioApiVersion"], extension),
+        )
 
     @pytest.mark.parametrize(("requested", "installed", "message"), [
         pytest.param("1.4.112", "1.2.189", f"{PENDING} {NO_TARGET}", id="incomplete-change"),
@@ -1170,6 +1280,7 @@ def test_the_early_check_and_the_writer_decide_from_the_same_versions(templates,
     writer = (workspace / UPGRADE / "update-extensions.bicep").read_text(encoding="utf-8")
     assert ("checkDecision(installedVersion, installedTrain, aio.?version ?? '', aioVersion, aioTrain, broker, "
             "upgradePaths)") in check
+    assert "output warnings array = concat(decision.warnings, aioReleaseNotices)" in check
     assert "installedAioVersion = aio.?currentVersion ?? ''" in writer
     assert "targetDecision(installedAioVersion, aio.releaseTrain, aio.version, aioVersion, aioTrain, upgradePaths)" in writer
     assert "effectiveAioVersion = preserved(aioVersion, installedAioVersion)" in writer

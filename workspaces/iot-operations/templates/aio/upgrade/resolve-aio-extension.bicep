@@ -10,11 +10,14 @@
 // target AIO release's. check-upgrade-path therefore decides before
 // resolve-aio reads the instance at the target's API version, and a read that
 // the target's API generation cannot serve cannot hide a refusal. The chosen
-// version was the newest this content supported, so every known source is
-// read at its own or a newer API version, the read that resolve-aio makes for
-// every forward upgrade. Content that adds an aioApiVersion decides this pin
-// again, and tests/workspace/test_aio_upgrade_paths.py records the API
-// versions it was chosen against.
+// version, 2026-07-01, was the newest this content supported when it was
+// chosen. It stays as a bridge for 2026-10-01, which adds only the instance
+// SKU and a dataflow graph setting that this read does not use, and AIO 1.5.45
+// still serves 2026-07-01. A 2610 source is therefore read at an older API
+// version than its own, and every other known source at its own or a newer
+// one. Content that adds an aioApiVersion decides this pin again, and
+// tests/workspace/test_aio_upgrade_paths.py records the API versions it was
+// chosen against.
 //
 // The broker read uses the same API version, for the same reason. The
 // instance's own API version is not known before the extension is read, and

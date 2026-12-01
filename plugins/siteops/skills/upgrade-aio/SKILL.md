@@ -138,18 +138,24 @@ the Site.
 
 ## 3. Choose the target AIO release
 
-Microsoft lists, for each AIO version, the versions that can upgrade to it,
-in [IoT Operations versions](https://aka.ms/aio-versions). AIO releases 2512
-and 2602 are 1.2, 2603 to 2606 are 1.3, and 2607 to 2609 are 1.4, which
-upgrade from any 1.3 or 1.2 release in this workspace. A downgrade, or a
-switch between preview and GA, needs an uninstall and reinstall. Confirm the
-current and target AIO releases with the user. `aio-upgrade` checks the path
-before any change and stops when the target's list does not include the
-installed version. When a release in this workspace offers a path, its
-message names the AIO release to upgrade to first. Run that upgrade, with
-its own plan and deploy, before the target. When no release offers a path,
-or the user wants a path that the list does not include, stop and point the
-user to
+Each AIO release upgrades only from the exact AIO versions that Microsoft
+lists for it in [IoT Operations versions](https://aka.ms/aio-versions), plus
+any version another Microsoft source adds. The content's
+`templates/aio/upgrade/upgrade-paths.yaml` holds these lists. A version not
+listed is refused, even a patch of a listed minor version. AIO releases 2512
+and 2602 are 1.2, 2603 to 2606 are 1.3, 2607 to 2609 are 1.4, and 2610 is
+1.5. For example, 2610 accepts the AIO versions of 2603 to 2609 and 1.5.41,
+so an instance on AIO 1.2 upgrades to 2609 before 2610. 2512 and 2602 are
+deprecated, so a successful deploy that selects one shows a warning. A
+downgrade, or a switch between preview and GA, needs an uninstall and
+reinstall. Confirm the current and target AIO releases with the user.
+
+`aio-upgrade` checks the path before any change and stops when the target's
+list does not include the installed version. When a release in the content
+offers a path, its message names the AIO release to upgrade to first. Run
+that upgrade, with its own plan and deploy, before the target. When the
+message says that no AIO release in the content offers a path, or the user
+wants a path that the list does not include, stop and point the user to
 [Upgrade Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-iot-ops/howto-upgrade).
 
 For saved Sites, and with the user's agreement, set the target in each Site
@@ -157,7 +163,7 @@ file:
 
 ```yaml
 properties:
-  aioRelease: "2609"
+  aioRelease: "2610"
 ```
 
 Do not deploy resource sets between this change and the end of the upgrade,

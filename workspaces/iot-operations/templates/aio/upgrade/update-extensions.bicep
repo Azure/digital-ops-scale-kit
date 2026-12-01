@@ -99,6 +99,7 @@ param aioTrain string = ''
   '2025-10-01'
   '2026-03-01'
   '2026-07-01'
+  '2026-10-01'
 ])
 param aioApiVersion string
 
@@ -138,7 +139,8 @@ var effectiveAioVersion = preserved(aioVersion, installedAioVersion)
 var effectiveAioTrain = preserved(aioTrain, aio.releaseTrain)
 var releaseExtensionConfiguration = aioReleaseConfiguration.?extension ?? {}
 var releaseAioConfigurationOverrides = releaseExtensionConfiguration.?configurationOverrides ?? {}
-var configureSecurityPkiSubjectName = aioApiVersion == '2026-07-01' || bool(releaseExtensionConfiguration.?securityPkiSubjectName ?? false)
+// The subject name is part of every generation from 2026-07-01. On 2026-03-01 a release opts in.
+var configureSecurityPkiSubjectName = contains(['2026-07-01', '2026-10-01'], aioApiVersion) || bool(releaseExtensionConfiguration.?securityPkiSubjectName ?? false)
 var configureWasmGraphControllerMqttTrust = bool(releaseExtensionConfiguration.?wasmGraphControllerMqttTrust ?? false)
 
 var aioTrustSource = contains(aio.configurationSettings, 'trustSource')
@@ -251,10 +253,11 @@ resource aioExtensionUpdate 'Microsoft.KubernetesConfiguration/extensions@2023-0
       aioConfigurationOverrides
     )
   }
-  // AIO reconciles against cert-manager CRDs and webhooks, so it must not upgrade
-  // while cert-manager is mid-upgrade. Install serializes the same pair.
-  // Must stay in sync with the `if (enableCertManager)` guard below.
-  dependsOn: enableCertManager ? [certManagerExtensionUpdate] : []
+  // AIO updates last, after cert-manager and the secret store, the order that
+  // installation uses. AIO reconciles against cert-manager CRDs and webhooks, so
+  // it must not upgrade while cert-manager is mid-upgrade. When the step does not
+  // update cert-manager, ARM removes that resource from the dependencies.
+  dependsOn: [certManagerExtensionUpdate, secretStoreExtensionUpdate]
 }
 
 // =====================================================================================

@@ -510,6 +510,47 @@ def test_a_custom_secret_sync_manifest_without_the_guard_still_plans(
     assert values["oidcIssuerUrl"].reference.source.step == "resolve-aio"
 
 
+
+def test_a_secret_added_to_the_sample_reaches_both_class_writers(workspace, orchestrator, monkeypatch, tmp_path):
+    """The live upgrade phase syncs one more secret through `add_sample_secret`. Both steps that
+    PUT the Secret Provider Class plan every sample entry and the added one, and the sync step
+    plans every sample value and the added value."""
+    import yaml
+
+    from siteops.models import Manifest
+    from tests.integration.helpers.secretsync import add_sample_secret
+
+    path = workspace / "samples" / "secretsync-sample" / "manifest.yaml"
+    sample = yaml.safe_load((path.parent / "secrets.yaml").read_text(encoding="utf-8"))
+    manifest = Manifest.from_file(path, workspace_root=workspace)
+    added = {"secretName": "secretsync-after-upgrade-0000", "value": "after-upgrade-value"}
+    add_sample_secret(manifest, sample, added, tmp_path)
+    site = copy.deepcopy(orchestrator.load_site("munich-dev"))
+    site.properties["deployOptions"]["enableSecretSync"] = True
+    templates = {
+        workspace / "templates" / "aio" / "resolve-aio.bicep",
+        workspace / "templates" / "secretsync" / "check-prerequisites.bicep",
+        workspace / "templates" / "secretsync" / "enable-secretsync.bicep",
+        workspace / "templates" / "secretsync" / "sync-secrets.bicep",
+    }
+    _guard_local_compilation(monkeypatch, tmp_path, {template.resolve() for template in templates})
+    result = orchestrator.build_plan(path, sites=[site], intent=PlanIntent.EXECUTABLE, manifest=manifest)
+    assert result.status is PlanStatus.PLANNED, result.diagnostics
+    values = {
+        operation.identity.step: {
+            entry.key.value: entry.value for entry in operation.details.parameters.entries
+            if isinstance(entry.key, LiteralValue)
+        }
+        for operation in result.plan.targets[0].operations
+    }
+    expected = [*sample["secrets"], {"secretName": added["secretName"]}]
+    assert {step: resolve_plan_value(values[step]["secrets"], {}) for step in ("secretsync", "sync-secrets")} == {
+        "secretsync": expected, "sync-secrets": expected,
+    }
+    assert resolve_plan_value(values["sync-secrets"]["secretValues"], {}) == {
+        **sample["secretValues"], added["secretName"]: added["value"],
+    }
+
 def test_aio_install_executable_plan_omits_nullable_instance_parameters(
     workspace,
     orchestrator,

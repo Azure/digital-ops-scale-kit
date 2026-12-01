@@ -307,11 +307,11 @@ class TestIntegrationApiVersionsMatchTheWorkspace:
 
     def test_extension_read_uses_the_deployed_resource_api(self, workspace):
         constants = _module_constants(
-            INTEGRATION_DIR / "test_aio_install_manifest.py"
+            INTEGRATION_DIR / "helpers" / "releases.py"
         )
         expected = constants.get("EXTENSION_API_VERSION")
         assert expected, (
-            "test_aio_install_manifest.py no longer defines "
+            "helpers/releases.py no longer defines "
             "EXTENSION_API_VERSION"
         )
 
@@ -332,6 +332,22 @@ class TestIntegrationApiVersionsMatchTheWorkspace:
             f"templates. Integration: {expected!r}. Templates: "
             f"{sorted(versions)}"
         )
+
+
+    def test_extension_types_match_the_workspace_declarations(self, workspace):
+        constants = _module_constants(INTEGRATION_DIR / "helpers" / "releases.py")
+        declared = dict(re.findall(
+            r"^var (\w+ExtensionType) = '([^']+)'",
+            (workspace / "templates" / "common" / "extension-names.bicep").read_text(encoding="utf-8"),
+            re.MULTILINE,
+        ))
+        assert {
+            "AIO_EXTENSION_TYPE": constants.get("AIO_EXTENSION_TYPE"),
+            "SECRET_STORE_EXTENSION_TYPE": constants.get("SECRET_STORE_EXTENSION_TYPE"),
+        } == {
+            "AIO_EXTENSION_TYPE": declared.get("aioExtensionType"),
+            "SECRET_STORE_EXTENSION_TYPE": declared.get("secretStoreExtensionType"),
+        }
 
 
 class TestKubernetesResourceTypesAreConsistent:

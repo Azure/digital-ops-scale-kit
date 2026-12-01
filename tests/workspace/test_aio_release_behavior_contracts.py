@@ -1,5 +1,6 @@
 """Release behavior that differs across AIO versions and API generations."""
 
+import copy
 import json
 import re
 import subprocess
@@ -120,9 +121,10 @@ def connector_arm(request, workspace):
     pytest.param(None, False, False, id="no-version"),
     pytest.param({"opcua": {"mode": "Stable", "settings": {}}}, False, False, id="stable-no-version"),
 ])
-def test_opcua_template_respects_effective_feature_mode(connector_arm, features, configured, expected):
+@pytest.mark.parametrize("api_version", ["2026-07-01", "2026-10-01"])
+def test_opcua_template_respects_effective_feature_mode(connector_arm, api_version, features, configured, expected):
     parameters = {
-        "aioApiVersion": "2026-07-01",
+        "aioApiVersion": api_version,
         "aioReleaseConfiguration": {"resources": {"opcUaConnector": {"version": "1.4.14"}}}
         if configured else {},
     }
@@ -136,9 +138,12 @@ def test_opcua_template_respects_effective_feature_mode(connector_arm, features,
             if any(resource["type"] == "Microsoft.IoTOperations/instances/akriConnectorTemplates"
                    for resource in _resources(nested)):
                 connectors.append((module, template, child))
-    assert len(connectors) == 1, "Expected one typed OPC UA connector deployment"
-    module, template, connector = connectors[0]
-    assert _arm_value(module["condition"], connector_arm, parameters) is True
+    active = [
+        candidate for candidate in connectors
+        if _arm_value(candidate[0]["condition"], connector_arm, parameters) is True
+    ]
+    assert len(active) == 1, f"Expected one typed OPC UA connector deployment at {api_version}"
+    module, template, connector = active[0]
     forwarded = module["properties"]["parameters"]
     child_parameters = {
         name: _arm_value(forwarded[name]["value"], connector_arm, parameters)
@@ -180,7 +185,12 @@ def test_aio_install_forwards_site_extension_settings_over_release_values(worksp
                        "defaultValue": None}
                 for name, kind in declarations
             }
-            Path(argv[argv.index("--outfile") + 1]).write_text(json.dumps(_arm_template(parameters)), encoding="utf-8")
+            template = _arm_template(parameters)
+            template["outputs"] = {
+                name: {"type": kind, "value": None}
+                for name, kind in re.findall(r"^output\s+(\w+)\s+(\w+)", source, re.MULTILINE)
+            }
+            Path(argv[argv.index("--outfile") + 1]).write_text(json.dumps(template), encoding="utf-8")
         return result
 
     session = TemplateCompilationSession(command_runner=compile_locally, tool_resolver=lambda name: str(tmp_path / name))
@@ -240,10 +250,6 @@ def test_security_pki_defaults_follow_released_aio_behavior(workspace):
         workspace,
         "templates/aio/modules/instance-2026-03-01.bicep",
     )
-    create_2026_07 = _read(
-        workspace,
-        "templates/aio/modules/instance-2026-07-01.bicep",
-    )
     update_extensions = _read(
         workspace,
         "templates/aio/upgrade/update-extensions.bicep",
@@ -253,7 +259,7 @@ def test_security_pki_defaults_follow_released_aio_behavior(workspace):
     subject_name = "connectors.values.securityPki.subjectName"
 
     # The application URI starts with the 2026-03-01 generation. Subject name
-    # starts in releases 2605 and 2606, then becomes a 2026-07-01 baseline.
+    # starts in releases 2605 and 2606, then becomes a baseline from 2026-07-01.
     assert application_uri not in create_2025
     assert subject_name not in create_2025
     assert application_uri in create_2026_03
@@ -263,8 +269,10 @@ def test_security_pki_defaults_follow_released_aio_behavior(workspace):
         "bool(releaseExtensionConfiguration.?securityPkiSubjectName ?? false)"
         in create_2026_03
     )
-    assert application_uri in create_2026_07
-    assert subject_name in create_2026_07
+    for generation in ("2026-07-01", "2026-10-01"):
+        create = _read(workspace, f"templates/aio/modules/instance-{generation}.bicep")
+        assert application_uri in create
+        assert subject_name in create
     assert "deriveAioExtensionSuffix(clusterResourceId)" in create_2026_03
 
     for release in ("2603", "2604"):
@@ -272,7 +280,7 @@ def test_security_pki_defaults_follow_released_aio_behavior(workspace):
     for release in ("2605", "2606"):
         extension = _release(workspace, release)["aioReleaseConfiguration"]["extension"]
         assert extension["securityPkiSubjectName"] is True
-    for release in ("2607", "2608", "2609"):
+    for release in ("2607", "2608", "2609", "2610"):
         extension = (
             _release(workspace, release)["aioReleaseConfiguration"].get("extension", {})
         )
@@ -283,7 +291,7 @@ def test_security_pki_defaults_follow_released_aio_behavior(workspace):
         in update_extensions
     )
     assert (
-        "var configureSecurityPkiSubjectName = aioApiVersion == '2026-07-01' "
+        "var configureSecurityPkiSubjectName = contains(['2026-07-01', '2026-10-01'], aioApiVersion) "
         "|| bool(releaseExtensionConfiguration.?securityPkiSubjectName ?? false)"
         in update_extensions
     )
@@ -291,6 +299,65 @@ def test_security_pki_defaults_follow_released_aio_behavior(workspace):
     assert subject_name in update_extensions
     assert "contains(aio.configurationSettings" in update_extensions
     assert "aio.extensionSuffix" in update_extensions
+
+
+# Extension settings that each release file sets. `aio-upgrade` merges them over
+# the settings the cluster already has and never removes a key, so a setting
+# that one release writes stays on every cluster that later upgrades.
+CARRIED_SETTINGS = {
+    "AIO": lambda release: release["aioReleaseConfiguration"].get("extension", {}).get("configurationOverrides", {}),
+    "cert-manager": lambda release: release["certManagerConfigurationOverrides"],
+}
+# (extension, setting) pairs that a later release may stop setting, each with
+# the reason the value left on an upgraded cluster is still right. None yet.
+DROPPED_SETTINGS: dict[tuple[str, str], str] = {}
+
+
+def _dropped_settings(releases: dict[str, dict]) -> list[str]:
+    """Settings that an earlier release sets and a later release leaves out.
+
+    aio-upgrade refuses a downgrade, so an instance only upgrades to later
+    releases, but it can reach any later release whatever API generation that
+    release selects. Every later release must therefore set each key that an
+    earlier release sets. Releases before the first one that sets a key, such
+    as AIO 1.2 and the 2026-03-01 releases, are unaffected.
+    """
+    names = sorted(releases, key=int)
+    dropped = []
+    for extension, settings in CARRIED_SETTINGS.items():
+        for index, earlier in enumerate(names):
+            for later in names[index + 1:]:
+                for key in sorted(set(settings(releases[earlier])) - set(settings(releases[later]))):
+                    if (extension, key) not in DROPPED_SETTINGS:
+                        dropped.append(f"{later} drops {extension} setting {key!r} that {earlier} sets")
+    return dropped
+
+
+def _all_releases(workspace: Path) -> dict[str, dict]:
+    return {
+        path.stem: yaml.safe_load(path.read_text(encoding="utf-8"))
+        for path in sorted((workspace / "parameters" / "aio-releases").glob("*.yaml"))
+    }
+
+
+def test_later_releases_keep_setting_every_extension_key(workspace):
+    assert _dropped_settings(_all_releases(workspace)) == []
+
+
+def test_a_later_release_that_drops_a_setting_is_reported(workspace):
+    releases = _all_releases(workspace)
+    same_generation = copy.deepcopy(releases["2610"])
+    del same_generation["aioReleaseConfiguration"]["extension"]["configurationOverrides"]["connectors.image.tag"]
+    assert _dropped_settings({**releases, "2611": same_generation}) == [
+        "2611 drops AIO setting 'connectors.image.tag' that 2610 sets",
+    ]
+    older_generation = copy.deepcopy(releases["2610"])
+    older_generation["aioApiVersion"] = "2026-07-01"
+    del older_generation["certManagerConfigurationOverrides"]["trust-manager.secretTargets.enabled"]
+    assert _dropped_settings({**releases, "2611": older_generation}) == [
+        f"2611 drops cert-manager setting 'trust-manager.secretTargets.enabled' that {earlier} sets"
+        for earlier in ("2607", "2608", "2609", "2610")
+    ]
 
 
 def test_release_contract_does_not_opt_in_to_gds_manager(workspace):

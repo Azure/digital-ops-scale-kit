@@ -10,6 +10,11 @@ description: |
   by `aio-install` (which adds the Secret Sync step) and by compositional
   samples (which add capabilities on top).
 
+# aio-instance reports the AIO release file's notices, such as a
+# deprecation, through `reports.warnings`.
+requiredFeatures:
+  - step-reports/v1
+
 # Shared parameters applied to all steps (filtered automatically for each template). The
 # aio-releases YAML lives at the manifest level so any step that declares
 # aioVersion / aioApiVersion / adrApiVersion / certManagerVersion /
@@ -49,6 +54,8 @@ steps:
     scope: resourceGroup
     parameters:
       - parameters/inputs/aio-instance.yaml
+    reports:
+      warnings: warnings
 
   - name: schema-registry-role
     template: templates/deps/schema-registry-role.bicep

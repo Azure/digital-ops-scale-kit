@@ -275,6 +275,13 @@ The plan contains only instance resolution and Secret Sync enablement.
 It uses the actual instance name and does not reinstall or upgrade AIO.
 The shared typed contract supports existing AIO 2607, 2608 and 2609 instances.
 Configured Sites retain their release selection for other API generations.
+For AIO 2610, enable Secret Sync at installation with
+`--input enableSecretSync=true`. For an existing 2610 instance, deploy the
+`secretsync` manifest with a configured Site that sets
+`properties.aioRelease: "2610"` and the instance's actual name in
+`parameters.aioInstanceName`, as
+[Secret Sync](secret-sync.md#option-2-standalone-enablement-on-existing-instances)
+describes.
 
 The default Site name comes from the associated cluster, matching the
 basic AIO resource route. Supply `siteName` to retain an earlier explicit
@@ -346,7 +353,7 @@ deleting the existing cluster or resources owned by others.
 `aioRelease` is a typed answer mapped to the selected Site's
 `properties.aioRelease`. The packaged IoT Operations workspace supplies
 the [supported AIO release configurations](aio-releases.md#available-aio-releases),
-including `2608`. `2609` is the default.
+including `2608` and `2610`. `2609` is the default.
 To use different AIO releases without saving Site files, prepare and
 deploy each existing Arc cluster in a separate invocation:
 

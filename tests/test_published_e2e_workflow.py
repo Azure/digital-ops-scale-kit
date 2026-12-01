@@ -916,8 +916,8 @@ def test_published_upgrade_installs_the_release_and_upgrades_with_the_checkout(h
     ({"INPUT_TESTS": "aio-install"}, "requires tests=aio-install,aio-upgrade"),
     ({"INPUT_UPGRADE_TO": "", "INPUT_UPGRADE_FIRST_HOP": "2608"}, "upgrade-first-hop requires upgrade-to"),
     ({"INPUT_UPGRADE_FIRST_HOP": "2609"}, "must name another AIO release in this workspace"),
-    ({"INPUT_UPGRADE_FIRST_HOP": "2610"}, "must name another AIO release in this workspace"),
-    ({"INPUT_UPGRADE_TO": "2610"}, "upgrade-to '2610' has no matching"),
+    ({"INPUT_UPGRADE_FIRST_HOP": "2611"}, "must name another AIO release in this workspace"),
+    ({"INPUT_UPGRADE_TO": "2611"}, "upgrade-to '2611' has no matching"),
 ])
 def test_published_upgrade_rejects_an_unsupported_shape(changes, message):
     result = _parse_inputs(**{**_PUBLISHED_UPGRADE, **changes})
@@ -2080,15 +2080,17 @@ def test_published_readiness_is_bounded_and_existing_teardown_is_retained():
         assert value in workflow
 
 
-def test_2609_qualification_documents_a_second_full_stable_dispatch():
+def test_newest_release_qualification_documents_a_full_stable_dispatch():
     guide = (ROOT / "docs" / "e2e-testing.md").read_text(encoding="utf-8")
+    releases = ROOT / "workspaces" / "iot-operations" / "parameters" / "aio-releases"
+    newest = max(path.stem for path in releases.glob("*.yaml"))
     dispatches = []
     for block in re.findall(r"```bash\n(.*?)```", guide, re.DOTALL):
         tokens = shlex.split(block.replace("\\\n", " "))
         if tokens[:4] != ["gh", "workflow", "run", "e2e-test.yaml"]:
             continue
         fields = dict(tokens[index + 1].split("=", 1) for index, token in enumerate(tokens) if token == "-f")
-        if fields.get("aio-releases") == "2609" and fields.get("opcua-modes") == "Stable":
+        if fields.get("aio-releases") == newest and fields.get("opcua-modes") == "Stable":
             dispatches.append(fields)
     assert len(dispatches) == 1
     fields = dispatches[0]

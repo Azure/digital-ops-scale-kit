@@ -6,7 +6,42 @@ namespace defaults, and the schema of the SecretSync controller's
 status fields. Generic kubectl primitives stay in `kube.py`.
 """
 
+from pathlib import Path
+from typing import Any
+
+import yaml
+
 from tests.integration.helpers.kube import KubectlError, kubectl_text
+
+# The Secret Sync sample's steps that PUT the Secret Provider Class from `secrets`.
+SECRET_PROVIDER_CLASS_STEPS = ("secretsync", "sync-secrets")
+
+
+def add_sample_secret(manifest: Any, sample: dict[str, Any], added: dict[str, str], folder: Path) -> Path:
+    """Add one secret to a loaded Secret Sync sample through a step parameter file.
+
+    The file lists every sample entry and the added one in `secrets`, and the
+    added value in `secretValues`, which merges with the sample's values. Both
+    steps that PUT the Secret Provider Class take it, so the class keeps every
+    sample object, and step parameters outrank the Site and the manifest.
+    """
+    steps = [step for step in manifest.steps if step.name in SECRET_PROVIDER_CLASS_STEPS]
+    if sorted(step.name for step in steps) != sorted(SECRET_PROVIDER_CLASS_STEPS):
+        raise RuntimeError(
+            "The Secret Sync sample no longer has one `secretsync` and one "
+            "`sync-secrets` step. Update add_sample_secret."
+        )
+    path = folder / "added-secret.yaml"
+    path.write_text(
+        yaml.safe_dump({
+            "secrets": [*sample["secrets"], {"secretName": added["secretName"]}],
+            "secretValues": {added["secretName"]: added["value"]},
+        }),
+        encoding="utf-8",
+    )
+    for step in steps:
+        step.parameters.append(str(path))
+    return path
 
 
 def dump_secretsync_status(

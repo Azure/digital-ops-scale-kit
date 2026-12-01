@@ -1,17 +1,21 @@
 # Supported AIO upgrade paths for each AIO release in this content.
 #
 # Each row projects one release file under parameters/aio-releases/ (its
-# aioVersion and aioTrain) and copies that AIO version's "Upgrade From (AIO)"
-# list from Microsoft's IoT Operations versions page verbatim, including
-# versions this content does not ship. Workspace tests keep the rows equal to
+# aioVersion and aioTrain). upgradeFrom copies that AIO version's "Upgrade
+# From (AIO)" list from Microsoft's IoT Operations versions page verbatim,
+# including versions this content does not ship. The optional
+# additionalUpgradeFrom lists versions that another Microsoft source, such as
+# the release notes for that AIO version, says can upgrade to it. Each entry
+# has the version and the HTTPS URL of that Microsoft source. aio-upgrade
+# accepts a version from either list. Workspace tests keep the rows equal to
 # the release files. Adding an AIO release adds its row here.
 #
 # upgrade-path.bicep loads this file at compile time. Sites cannot change it.
 
 source:
   url: https://github.com/Azure/azure-iot-ops-cli-extension/wiki/IoT-Operations-versions
-  revision: 0e13558839b12cce52c957477f9344daf4dedbdc
-  retrieved: "2026-11-02"
+  revision: 0182dc19562beba4876b465ec8af540d26f9013b
+  retrieved: "2026-11-30"
 
 releases:
   "2512":
@@ -50,3 +54,10 @@ releases:
     version: "1.4.112"
     train: stable
     upgradeFrom: ["1.4.73", "1.4.41", "1.3.137", "1.3.105", "1.3.70", "1.3.38", "1.2.189", "1.2.154", "1.2.112"]
+  "2610":
+    version: "1.5.45"
+    train: stable
+    upgradeFrom: ["1.4.112", "1.4.73", "1.4.41", "1.3.137", "1.3.105", "1.3.70", "1.3.38"]
+    additionalUpgradeFrom:
+      - version: "1.5.41"
+        source: https://github.com/Azure/azure-iot-operations/releases/tag/v1.5.45

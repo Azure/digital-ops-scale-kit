@@ -75,8 +75,9 @@ for credentials and approvals and adds the sample selector automatically.
 
 The advanced manifest applies the included OPC PLC simulator and creates
 `external-opc-ua` through its own Bicep step before the catalog steps run. The
-simulator manifest is adapted from a pinned upstream commit and pins every
-container image by a digest that covers all architectures. The device is external to the
+simulator manifest is adapted from a pinned upstream commit, as
+`upstream-files.yaml` records, and pins every container image by a digest that
+covers all architectures. The device is external to the
 catalog even though the sample owns its lifecycle. An external assertion
 validates the declared identity and expected endpoint shape during
 composition. It does not query Azure to prove that the device currently

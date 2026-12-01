@@ -11,3 +11,5 @@ certManagerTrain: stable
 certManagerConfigurationOverrides: {}
 secretStoreVersion: "1.1.6"
 secretStoreTrain: stable
+aioReleaseNotices:
+  - message: "AIO release 2602 is deprecated because AIO 1.2 is outside Microsoft's support window. Upgrade to AIO release 2609, the newest AIO release that upgrades from AIO 1.2."
