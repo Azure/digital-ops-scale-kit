@@ -1917,6 +1917,7 @@ def test_native_command_directory_is_saved_once_through_uv(tmp_path, case, kind,
 
 # Each spelling names the command directory σbin. Its sibling ςbin holds another siteops.exe. Final sigma and
 # sigma differ in NTFS names, although the ordinal comparison of .NET 10 treats them as one letter in two cases.
+# Each spelling lists what Windows PowerShell and PowerShell 7.6 or earlier find through it.
 _SEARCHED_SPELLINGS = {
     "exact": ("{directory}", "ours"),
     "letter-case": ("{upper}", "ours"),
@@ -1933,6 +1934,8 @@ _SEARCHED_SPELLINGS = {
     "byte-order-mark": ("{parent}\\\u03c3b\ufeffin", "none"),
     "final-sigma": ("{parent}\\\u03c2bin", "other"),
 }
+# PowerShell 7.7 and later also ignore white space after an entry, so they find these commands instead.
+_SEARCHED_FROM_7_7 = {"trailing-space": "ours"}
 
 
 @pytest.mark.parametrize("shell", ["powershell.exe", "pwsh"])
@@ -1964,6 +1967,7 @@ def test_native_counted_command_directory_is_one_discovery_searches(tmp_path, sh
         )
         + _PATH_STUBS
         + r"""
+"$($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
 $entries = $env:TEST_ENTRIES | ConvertFrom-Json
 foreach ($name in $entries.PSObject.Properties.Name) {
     $script:userPath = $entries.$name
@@ -1990,11 +1994,16 @@ foreach ($name in $entries.PSObject.Properties.Name) {
         TEST_MACHINE_PATH="",
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    # The saver counts an entry, and asks uv for nothing, exactly when discovery finds this command through it.
-    assert dict(line.split("=", 1) for line in result.stdout.splitlines()) == {
-        name: "present 0 ours" if found == "ours" else f"unchanged 1 {found}"
-        for name, (_, found) in _SEARCHED_SPELLINGS.items()
-    }
+    version, *lines = result.stdout.splitlines()
+    # The command that discovery finds depends on the release of this shell.
+    later = _SEARCHED_FROM_7_7 if tuple(map(int, version.split("."))) >= (7, 7) else {}
+    expected = {}
+    for name, (_, found) in _SEARCHED_SPELLINGS.items():
+        # The saver counts an entry, and asks uv for nothing, exactly when every PowerShell release finds this
+        # command through it.
+        counted = found == _SEARCHED_FROM_7_7.get(name, found) == "ours"
+        expected[name] = ("present 0 " if counted else "unchanged 1 ") + later.get(name, found)
+    assert dict(line.split("=", 1) for line in lines) == expected
 
 
 @pytest.mark.parametrize(
@@ -2211,14 +2220,19 @@ _EARLIER_CASES = {
     # A new terminal on this drive runs this installation through the entry relative to the drive root.
     "ours-root-relative": ("", "{ours_root_relative};{later}", {"later": "siteops.exe"}, None),
     "ours-trailing-dot": ("", "{ours}.;{later}", {"later": "siteops.exe"}, None),
-    # Discovery skips a quoted or space padded entry, so a later command runs instead of this installation.
+    # Discovery skips a quoted entry, so a later command runs instead of this installation.
     "ours-quoted": ("", '"{ours}";{later}', {"later": "siteops.exe"}, "later"),
-    "ours-trailing-space": ("", "{ours} ;{later}", {"later": "siteops.exe"}, "later"),
     "ours-quoted-only": ("", '"{ours}"', {}, None),
-    # For the same reason, another installation behind such an entry never runs first.
+    # For the same reason, another installation behind a quoted entry never runs first.
     "before-quoted": ("", '"{before}";{ours}', {"before": "siteops.cmd"}, None),
-    "before-trailing-space": ("", "{before} ;{ours}", {"before": "siteops.cmd"}, None),
     "machine-quoted": ('"{machine}"', "{ours}", {"machine": "siteops.exe"}, None),
+    # Windows PowerShell and PowerShell 7.6 or earlier skip an entry with white space after it, so a later command
+    # runs there.
+    "ours-trailing-space": ("", "{ours} ;{later}", {"later": "siteops.exe"}, "later"),
+    # PowerShell 7.7 and later search that entry, so another installation in it runs first there.
+    "before-trailing-space": ("", "{before} ;{ours}", {"before": "siteops.cmd"}, "before"),
+    # Those releases run this installation first, and earlier releases find no siteops.
+    "trailing-space-ours-first": ("", "{ours} ;{later} ", {"later": "siteops.exe"}, None),
     # Discovery ignores spaces before an entry, so that installation runs first.
     "before-leading-space": ("", " {before};{ours}", {"before": "siteops.cmd"}, "before"),
 }

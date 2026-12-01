@@ -11,6 +11,7 @@ import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import threading
 from argparse import Namespace
@@ -30,7 +31,7 @@ from siteops.cli import (
     resolve_manifest_path,
     setup_logging,
 )
-from siteops.diagnostics import ValidationResult
+from siteops.diagnostics import REGISTRY, ValidationResult, public_entry
 from siteops.models import Site
 from siteops.planning import (
     DiagnosticSeverity,
@@ -50,13 +51,20 @@ from siteops.results import (
     SiteResult,
 )
 from tests.diagnostic_helpers import published
+from tests.test_deploy_result_integrity import (
+    _UNPRINTABLE_INTEGER,
+    _result_renderer,
+    _write_arm_template,
+    _write_manifest,
+)
 
 
-def _prepared_plan():
+def _prepared_plan(*operations):
+    target = SimpleNamespace(kind=TargetKind.RESOURCE_GROUP, subscription="sub", operations=operations)
     return SimpleNamespace(
         executable=True,
         status=PlanStatus.PLANNED,
-        plan=SimpleNamespace(targets=(object(),)),
+        plan=SimpleNamespace(targets=(target,)),
     )
 
 
@@ -1867,46 +1875,33 @@ class TestMainArgumentParsing:
                 assert args.workspace == tmp_path.resolve()
 
 
-class TestUserAgentConfiguration:
-    """Tests for Azure CLI User-Agent configuration."""
+class TestImportingTheCli:
+    """Importing the CLI reads no execution setting and changes no environment value."""
 
-    def test_user_agent_set_on_import(self):
-        """Verify AZURE_HTTP_USER_AGENT is set when executor module loads."""
-        from siteops import __version__
+    def _run(self, script: str, **environment: str) -> subprocess.CompletedProcess[str]:
+        env = {key: value for key, value in os.environ.items() if key != "AZURE_HTTP_USER_AGENT"}
+        env.update(environment)
+        return subprocess.run(
+            [sys.executable, "-c", script, "--help"], env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=120, check=False,
+        )
 
-        user_agent = os.environ.get("AZURE_HTTP_USER_AGENT", "")
-        assert f"siteops/{__version__}" in user_agent
+    def test_help_runs_with_unusable_execution_settings(self):
+        result = self._run(
+            "from siteops.cli import main; main()",
+            SITEOPS_ARC_PROXY_WAIT="3m",
+            SITEOPS_ARC_PROXY_MAX_PORT_RETRIES="many",
+            SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS="",
+        )
+        assert result.returncode == 0, result.stderr
+        assert "SITEOPS_ARC_PROXY_WAIT" in result.stdout
 
-    def test_user_agent_not_duplicated(self):
-        """Verify User-Agent isn't duplicated on repeated configuration."""
-        from siteops import __version__
-        from siteops.executor import _configure_user_agent
-
-        _configure_user_agent()
-        _configure_user_agent()
-
-        user_agent = os.environ.get("AZURE_HTTP_USER_AGENT", "")
-        count = user_agent.count(f"siteops/{__version__}")
-        assert count == 1, f"User-Agent duplicated: {user_agent}"
-
-    def test_user_agent_appends_to_existing(self, monkeypatch):
-        """Verify siteops agent is appended when other tools set User-Agent first."""
-        from siteops import __version__
-        from siteops.executor import _configure_user_agent
-
-        monkeypatch.setenv("AZURE_HTTP_USER_AGENT", "other-tool/2.0")
-        _configure_user_agent()
-
-        user_agent = os.environ.get("AZURE_HTTP_USER_AGENT", "")
-        assert "other-tool/2.0" in user_agent
-        assert f"siteops/{__version__}" in user_agent
-
-    def test_user_agent_format(self):
-        """Verify User-Agent follows Azure SDK conventions."""
-        from siteops import __version__
-
-        user_agent = os.environ.get("AZURE_HTTP_USER_AGENT", "")
-        assert re.search(rf"siteops/{re.escape(__version__)}", user_agent)
+    def test_import_leaves_the_azure_cli_user_agent_unset(self):
+        result = self._run(
+            "import os, siteops.cli; print(os.environ.get('AZURE_HTTP_USER_AGENT', '<unset>'))"
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "<unset>"
 
 
 class TestPrintValue:
@@ -3241,6 +3236,371 @@ class TestDeployResultOutput:
         assert "private-site" in captured.out
 
 
+class TestJsonResultForEveryExpectedError:
+    """With `--output json`, an expected error still writes the command's one result document."""
+
+    def _args(self, workspace, manifest, **overrides):
+        values = {
+            "command": "plan", "manifest": manifest, "workspace": workspace, "selector": None,
+            "parallel": None, "yes": True, "verbose": False, "describe": False,
+            "output": "json", "projection": "publishable",
+        }
+        values.update(overrides)
+        return Namespace(**values)
+
+    def _main(self, argv, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "argv", ["siteops", *argv])
+        with pytest.raises(SystemExit) as stopped:
+            main()
+        captured = capsys.readouterr()
+        return stopped.value.code, captured.out, captured.err
+
+    @pytest.mark.parametrize("projection", ["publishable", "local-private"])
+    @pytest.mark.parametrize(("describe", "intent"), [(True, "describe"), (False, "executable")])
+    @pytest.mark.parametrize("manifest", ["manifests/missing.yaml", "no-such-manifest"])
+    def test_a_lookup_failure_keeps_the_requested_plan_intent(
+        self, complete_workspace, capsys, projection, describe, intent, manifest,
+    ):
+        from siteops.orchestrator import Orchestrator
+
+        args = self._args(
+            complete_workspace, manifest, describe=describe, projection=projection,
+        )
+
+        exit_code = cmd_plan(args, Orchestrator(complete_workspace))
+
+        document = json.loads(capsys.readouterr().out)
+        assert exit_code == 1
+        assert (document["status"], document["executable"], document["intent"]) == (
+            "invalid", False, intent,
+        )
+        assert document["diagnostics"][0]["code"] == "lookup.missing"
+
+    @pytest.mark.parametrize(("error", "code", "source"), [
+        ("composition", "plan.composition-invalid", "composition.invalid"),
+        ("parameters", "plan.parameter-selection-invalid", "parameter-selection.invalid"),
+    ])
+    def test_plan_reports_a_preparation_error_as_an_invalid_plan(
+        self, complete_workspace, capsys, error, code, source,
+    ):
+        from siteops.composition import CompositionError
+        from siteops.models import ParameterSelectionError
+        from siteops.orchestrator import Orchestrator
+
+        kind = CompositionError if error == "composition" else ParameterSelectionError
+        orchestrator = Orchestrator(complete_workspace)
+        manifest = complete_workspace / "manifests" / "test-manifest.yaml"
+        args = self._args(complete_workspace, manifest, describe=True)
+
+        with patch.object(orchestrator, "build_plan", side_effect=kind("private-set needs private-site")):
+            exit_code = cmd_plan(args, orchestrator)
+
+        captured = capsys.readouterr()
+        document = json.loads(captured.out)
+        assert exit_code == 1
+        assert (document["kind"], document["status"], document["intent"]) == (
+            "DeploymentPlan", "invalid", "describe",
+        )
+        assert document["diagnostics"][0] == published(code, source_code=source)
+        assert "private-set" not in captured.out
+        assert "Error: private-set needs private-site" in captured.err
+
+    @pytest.mark.parametrize(("stage", "error", "code", "source"), [
+        ("build_plan", "composition", "run.preparation-invalid", "composition.invalid"),
+        ("build_plan", "parameters", "run.preparation-invalid", "parameter-selection.invalid"),
+        ("check_execution", "subscriptions", "run.validation-failed", "validation.failed"),
+        ("check_execution", "settings", "run.execution-setting-invalid", None),
+    ])
+    def test_deploy_reports_a_preparation_error_as_an_invalid_run(
+        self, complete_workspace, capsys, stage, error, code, source,
+    ):
+        from siteops.composition import CompositionError
+        from siteops.executor import ExecutionSettingError
+        from siteops.models import MultipleSubscriptionSitesError, ParameterSelectionError
+        from siteops.orchestrator import Orchestrator
+
+        kind = {
+            "composition": CompositionError, "parameters": ParameterSelectionError,
+            "subscriptions": MultipleSubscriptionSitesError, "settings": ExecutionSettingError,
+        }[error]
+        orchestrator = Orchestrator(complete_workspace)
+        manifest = complete_workspace / "manifests" / "test-manifest.yaml"
+        args = self._args(complete_workspace, manifest, command="deploy")
+        failure = kind("private-site and private-other share private-subscription")
+
+        with (
+            patch.object(orchestrator, "build_plan", **(
+                {"side_effect": failure} if stage == "build_plan" else {"return_value": _prepared_plan()}
+            )),
+            patch.object(orchestrator, "check_execution", side_effect=failure),
+            patch.object(orchestrator, "execute_plan") as execute,
+        ):
+            exit_code = cmd_deploy(args, orchestrator)
+
+        captured = capsys.readouterr()
+        document = json.loads(captured.out)
+        assert exit_code == document["exitCode"] == 1
+        assert (document["kind"], document["status"]) == ("DeploymentRun", "invalid")
+        assert document["diagnostics"][0] == published(code, source_code=source)
+        assert document["summary"]["operations"]["total"] == 0
+        assert "private-" not in captured.out
+        execute.assert_not_called()
+
+    @pytest.mark.parametrize("error", ["subscriptions", "settings", "composition", "artifact"])
+    def test_an_error_raised_by_execution_fabricates_no_preparation_result(
+        self, complete_workspace, capsys, error,
+    ):
+        from siteops.artifacts import ArtifactError
+        from siteops.composition import CompositionError
+        from siteops.executor import ExecutionSettingError
+        from siteops.models import MultipleSubscriptionSitesError
+        from siteops.orchestrator import Orchestrator
+
+        kind = {
+            "composition": CompositionError, "subscriptions": MultipleSubscriptionSitesError,
+            "settings": ExecutionSettingError, "artifact": ArtifactError,
+        }[error]
+        orchestrator = Orchestrator(complete_workspace)
+        args = self._args(complete_workspace, complete_workspace / "manifests" / "test-manifest.yaml", command="deploy")
+
+        with (
+            patch.object(orchestrator, "build_plan", return_value=_prepared_plan()),
+            patch.object(orchestrator, "execute_plan", side_effect=kind("raised after submission")),
+            pytest.raises(kind),
+        ):
+            cmd_deploy(args, orchestrator)
+
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("projection", ["publishable", "local-private"])
+    @pytest.mark.parametrize(("command", "kind"), [
+        ("validate", "ValidationResult"), ("plan", "DeploymentPlan"), ("deploy", "DeploymentRun"),
+    ])
+    def test_a_failure_before_content_admission_publishes_its_registered_remedy(
+        self, tmp_path, monkeypatch, capsys, command, kind, projection,
+    ):
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "0")
+        project = tmp_path / "project"
+        project.mkdir()
+        options = ["--yes"] if command == "deploy" else []
+
+        exit_code, out, err = self._main(
+            ["--project", str(project), command, "aio-install", *options,
+             "--output", "json", "--projection", projection],
+            monkeypatch, capsys,
+        )
+
+        document = json.loads(out)
+        assert exit_code == document.get("exitCode", 1) == 1
+        assert (document["kind"], document["status"]) == (kind, "invalid")
+        (diagnostic,) = document["diagnostics"]
+        entry = public_entry(REGISTRY["project.pin-missing"].member, None)
+        assert diagnostic["code"] == "project.pin-missing"
+        assert (diagnostic["summary"], diagnostic["guidance"]) == (entry.summary, entry.guidance)
+        assert "siteops project pin" in diagnostic["guidance"]
+        assert "Workspace pin not found" in err
+        assert str(project) not in out
+        if projection == "publishable":
+            renderer = _result_renderer()
+            for platform, prefix in (("ado", "##vso[task.logissue type=error]"), ("github", "::error::")):
+                logs, summary, valid = renderer.render(document, kind, exit_code, platform)
+                assert valid
+                assert [line for line in logs if line.startswith(f"{prefix}project.pin-missing: ")]
+                assert any("siteops project pin" in line for line in summary)
+
+    def test_a_source_failure_without_its_own_code_publishes_the_source_remedy(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        from siteops.cache_filesystem import CacheError
+
+        def refuse(**_options):
+            raise CacheError("The cache entry identity is invalid.", code="cache.identity")
+
+        monkeypatch.setattr("siteops.cli.open_command_context", refuse)
+        exit_code, out, _ = self._main(
+            ["-w", str(tmp_path), "plan", "aio-install", "--output", "json", "--projection", "publishable"],
+            monkeypatch, capsys,
+        )
+
+        document = json.loads(out)
+        assert exit_code == 1
+        assert document["diagnostics"] == [published("source.unavailable")]
+
+    @pytest.mark.parametrize("command", ["validate", "plan", "deploy"])
+    @pytest.mark.parametrize("options", [
+        ["--offline-content"],
+        ["--approved-source", "official"],
+    ], ids=["offline-content", "approved-source"])
+    def test_an_option_refusal_writes_no_result_document(
+        self, complete_workspace, monkeypatch, capsys, command, options,
+    ):
+        globals_, after = (options, []) if options[0] == "--approved-source" else ([], options)
+        exit_code, out, err = self._main(
+            ["-w", str(complete_workspace), *globals_, command, "test-manifest", *after,
+             *(["--yes"] if command == "deploy" else []), "--output", "json", "--projection", "publishable"],
+            monkeypatch, capsys,
+        )
+
+        assert (exit_code, out) == (1, "")
+        assert "apply only to a workspace pin" in err or "applies only to a workspace pin" in err
+
+    _KINDS = {"validate": "ValidationResult", "plan": "DeploymentPlan", "deploy": "DeploymentRun"}
+
+    def _json(self, workspace, command, monkeypatch, capsys, *options):
+        return self._main(
+            ["-w", str(workspace), command, "test-manifest", *options, *(["--yes"] if command == "deploy" else []),
+             "--output", "json", "--projection", "publishable"],
+            monkeypatch, capsys,
+        )
+
+    @pytest.mark.parametrize("command", ["validate", "plan", "deploy"])
+    @pytest.mark.parametrize("stage", ["lookup", "context"])
+    def test_a_content_source_failure_publishes_the_source_remedy_in_every_command(
+        self, complete_workspace, monkeypatch, capsys, command, stage,
+    ):
+        from siteops.github_source import _classify_status
+
+        # The error GitHub's read timeout actually becomes.
+        timeout = _classify_status(504)
+        target = "siteops.cli.resolve_manifest_path" if stage == "lookup" else "siteops.cli.open_command_context"
+        monkeypatch.setattr(target, lambda *args, **kwargs: (_ for _ in ()).throw(timeout))
+
+        exit_code, out, err = self._json(complete_workspace, command, monkeypatch, capsys)
+
+        document = json.loads(out)
+        assert exit_code == document.get("exitCode", 1) == 1
+        assert (document["kind"], document["status"]) == (self._KINDS[command], "invalid")
+        entry = public_entry(REGISTRY["source.unavailable"].member, None)
+        assert [(item["code"], item["summary"]) for item in document["diagnostics"]] == [
+            ("source.unavailable", entry.summary),
+        ]
+        assert "GitHub did not respond within the read timeout." in err or stage == "lookup"
+
+    @pytest.mark.parametrize("command", ["validate", "plan", "deploy"])
+    @pytest.mark.parametrize("cause", [
+        "unregistered-inspection-code", "plain-value-error-in-lookup", "plain-value-error-in-site-file",
+        "artifact-outside-the-source-families",
+    ])
+    def test_a_cause_without_a_registered_diagnostic_writes_no_document_in_any_command(
+        self, complete_workspace, tmp_path, monkeypatch, capsys, command, cause,
+    ):
+        from siteops.artifacts import ArtifactError
+        from siteops.browse import BrowseError
+
+        options = []
+        if cause == "plain-value-error-in-site-file":
+            site_file = tmp_path / "site.yaml"
+            site_file.write_text("kind: Site\n", encoding="utf-8")
+            options = ["--site-file", str(site_file)]
+            target, error = "siteops.cli.load_direct_site", ValueError("synthetic Site loader defect")
+        elif cause == "plain-value-error-in-lookup":
+            target, error = "siteops.cli.resolve_manifest_path", ValueError("synthetic lookup defect")
+        elif cause == "unregistered-inspection-code":
+            target, error = "siteops.cli.resolve_manifest_path", BrowseError("inspect.novel", "A novel inspection failure.")
+        else:
+            target = "siteops.cli.open_command_context"
+            error = ArtifactError("A novel artifact failure.", code="widget.broken")
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "0")
+        monkeypatch.setattr(target, lambda *args, **kwargs: (_ for _ in ()).throw(error))
+
+        exit_code, out, err = self._json(complete_workspace, command, monkeypatch, capsys, *options)
+
+        assert (exit_code, out) == (1, "")
+        assert str(error) in err
+
+    def test_a_plain_error_while_validate_loads_the_manifest_writes_no_document(
+        self, complete_workspace, monkeypatch, capsys,
+    ):
+        from siteops.orchestrator import Orchestrator
+
+        def fail(*_args, **_kwargs):
+            raise ValueError("synthetic manifest loader defect")
+
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "0")
+        monkeypatch.setattr(Orchestrator, "load_manifest", fail)
+        exit_code, out, err = self._json(complete_workspace, "validate", monkeypatch, capsys)
+
+        assert (exit_code, out) == (1, "")
+        assert "synthetic manifest loader defect" in err
+
+    @pytest.mark.parametrize(("code", "published_code"), [("widget.broken", None), ("cache.identity", "source.unavailable")])
+    def test_deploy_publishes_a_preparation_artifact_failure_only_with_a_source_diagnostic(
+        self, complete_workspace, monkeypatch, capsys, code, published_code,
+    ):
+        from siteops.artifacts import ArtifactError
+        from siteops.orchestrator import Orchestrator
+
+        def fail(*_args, **_kwargs):
+            raise ArtifactError("The content changed during preparation.", code=code)
+
+        monkeypatch.setattr(Orchestrator, "build_plan", fail)
+        exit_code, out, _ = self._json(complete_workspace, "deploy", monkeypatch, capsys)
+
+        assert exit_code == 1
+        if published_code is None:
+            assert out == ""
+        else:
+            assert [item["code"] for item in json.loads(out)["diagnostics"]] == [published_code]
+
+    def test_an_unclassified_error_before_execution_writes_no_result_document(
+        self, complete_workspace, monkeypatch, capsys,
+    ):
+        from siteops.orchestrator import Orchestrator
+
+        def fail(*_args, **_kwargs):
+            raise ValueError("an unclassified preparation defect")
+
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "0")
+        monkeypatch.setattr(Orchestrator, "build_plan", fail)
+        exit_code, out, err = self._main(
+            ["-w", str(complete_workspace), "plan", "test-manifest", "--output", "json"], monkeypatch, capsys,
+        )
+
+        assert (exit_code, out) == (1, "")
+        assert "an unclassified preparation defect" in err
+
+    def test_a_command_that_wrote_its_result_gets_no_second_document(
+        self, complete_workspace, monkeypatch, capsys,
+    ):
+        from siteops import cli
+
+        def write_then_fail(args, orchestrator):
+            cli._write_validation_result(
+                ValidationResult(), json_output=True, projection=cli.PlanProjection.PUBLISHABLE,
+            )
+            raise ValueError("cleanup failed after the result")
+
+        monkeypatch.setattr(cli, "cmd_validate", write_then_fail)
+        exit_code, out, err = self._main(
+            ["-w", str(complete_workspace), "validate", "test-manifest", "--output", "json"],
+            monkeypatch, capsys,
+        )
+
+        assert exit_code == 1
+        assert json.loads(out)["status"] == "valid"
+        assert "Error: cleanup failed after the result" in err
+
+    def test_an_error_after_deployment_starts_fabricates_no_result(
+        self, complete_workspace, monkeypatch, capsys,
+    ):
+        from siteops.orchestrator import Orchestrator
+
+        def fail_during_execution(*_args, **_kwargs):
+            raise ValueError("run state is inconsistent")
+
+        monkeypatch.setattr(Orchestrator, "build_plan", lambda *_args, **_kwargs: _prepared_plan())
+        monkeypatch.setattr(Orchestrator, "execute_plan", fail_during_execution)
+
+        exit_code, out, err = self._main(
+            ["-w", str(complete_workspace), "deploy", "test-manifest", "--yes", "--output", "json"],
+            monkeypatch, capsys,
+        )
+
+        assert exit_code == 1
+        assert out == ""
+        assert "Error: run state is inconsistent" in err
+
+
 class TestCooperativeInterruption:
     """Ctrl-C asks a run to stop. It does not abandon it or cancel Azure work.
 
@@ -3447,6 +3807,26 @@ def test_trust_options_with_local_content_name_where_they_apply(
     assert capsys.readouterr().err == expected
 
 
+@pytest.mark.parametrize(("global_options", "options", "expected"), [
+    ([], ["--offline-content"], "Error: --offline-content applies only to a workspace pin, not to a local workspace.\n"),
+    (["--approved-source", "official"], [],
+     "Error: --approved-source, --trust-policy and --trusted-root apply only to a workspace pin "
+     "or --source content, not to a local workspace.\n"),
+    (["--trust-policy", "policy.json", "--trusted-root", "root.jsonl"], [],
+     "Error: --approved-source, --trust-policy and --trusted-root apply only to a workspace pin "
+     "or --source content, not to a local workspace.\n"),
+], ids=["offline-content", "approved-source", "trust-files"])
+def test_browse_refuses_package_options_for_local_content_on_stderr(
+    complete_workspace, monkeypatch, capsys, global_options, options, expected,
+):
+    monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "0")
+    with patch.object(sys, "argv", ["siteops", "-w", str(complete_workspace), *global_options, "browse", *options]):
+        with pytest.raises(SystemExit) as stopped:
+            main()
+    output = capsys.readouterr()
+    assert (stopped.value.code, output.out, output.err) == (1, "", expected)
+
+
 def test_offline_content_with_local_content_names_where_it_applies(complete_workspace, monkeypatch, capsys):
     monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "0")
     with patch.object(sys, "argv", [
@@ -3458,3 +3838,31 @@ def test_offline_content_with_local_content_names_where_it_applies(complete_work
     assert capsys.readouterr().err == (
         "Error: --offline-content applies only to a workspace pin, not to a local workspace.\n"
     )
+
+
+def test_validate_reports_the_same_malformed_set_member_under_any_string_hash_seed(tmp_workspace):
+    """String set order follows a per-process hash seed, so the first reported member must not."""
+    names = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")
+    members = ", ".join(
+        [f"'{{{{ site.properties.{name}[x] }}}}'" for name in reversed(names)] + [_UNPRINTABLE_INTEGER, "7"]
+    )
+    (tmp_workspace / "parameters" / "data.yaml").write_text(f"tier: base\nmixed: !!set {{{members}}}\n", encoding="utf-8")
+    _write_arm_template(tmp_workspace / "templates" / "wave.json", [], tier="standard")
+    manifest = _write_manifest(
+        tmp_workspace, "library", parameters=["parameters/data.yaml"],
+        steps=[{"name": "deploy", "template": "templates/wave.json"}],
+    )
+    reported = []
+    for seed in ("0", "1", "2", "3"):
+        completed = subprocess.run(
+            [sys.executable, "-m", "siteops", "-w", str(tmp_workspace), "validate", str(manifest)],
+            env={
+                **os.environ, "PYTHONHASHSEED": seed, "SITEOPS_REDACT_OUTPUT": "0",
+                "SITEOPS_CACHE_DIR": str(tmp_workspace.parent / "cache"),
+                "SITEOPS_TEMP_DIR": str(tmp_workspace.parent / "runtime"),
+            },
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+        )
+        found = re.search(r"site\.properties\.(\w+)\[x\] is not a valid property path", " ".join(completed.stderr.split()))
+        reported.append((completed.returncode, found.group(1) if found else completed.stderr[-300:]))
+    assert reported == [(1, "alpha")] * 4

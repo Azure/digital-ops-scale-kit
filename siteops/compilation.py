@@ -21,6 +21,7 @@ from packaging.version import InvalidVersion, Version
 
 from siteops.process_args import prepare_process_args
 from siteops.runtime import RuntimePathError, RuntimePaths, prepare_root
+from siteops.user_agent import azure_cli_environment
 
 DEFAULT_COMPILATION_TIMEOUT_SECONDS = 300
 # The connectedk8s and azure-iot-ops extensions require this Azure CLI core version too.
@@ -1300,10 +1301,13 @@ class TemplateCompilationSession:
     ) -> subprocess.CompletedProcess[str]:
         if self._command_runner is not None:
             return self._command_runner(argv, self._timeout_seconds)
+        # Every command here is Azure CLI. It gets the Site Ops user agent on
+        # top of the environment it would otherwise get: an explicit isolated
+        # environment exactly as given, or a copy of this process's own.
         return _run_command(
             argv,
             self._timeout_seconds,
-            (
+            azure_cli_environment(
                 None
                 if self._bicep_options.environment is None
                 else dict(self._bicep_options.environment)

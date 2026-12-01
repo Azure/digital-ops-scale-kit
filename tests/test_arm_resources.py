@@ -6,12 +6,13 @@ import json
 import os
 import subprocess
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from siteops import arm_resources, arm_resources_azure_cli
+from siteops import __version__, arm_resources, arm_resources_azure_cli
 from siteops.arm_resources import (
     ArmResourceError,
     ArmResourceObservation,
@@ -335,7 +336,8 @@ def test_cli_reads_fixed_argv_from_absolute_path_without_account_mutation(contro
         assert options["creationflags"] == arm_resources_azure_cli._CREATE_SUSPENDED
     else:
         assert options["start_new_session"] is True
-    assert "login" not in str(calls) and "account" not in str(calls)
+    assert options["env"]["AZURE_HTTP_USER_AGENT"].split()[-1] == f"siteops/{__version__}"
+    assert "login" not in str(calls[0][0]) and "account" not in str(calls[0][0])
     assert result.location == "eastus" and result.name == ref.name
     assert result.facts == {}
     assert ref.resource_id not in repr(result)
@@ -558,6 +560,88 @@ def test_cli_deadline_stops_process_without_returning_live_child(controlled_proc
     with pytest.raises(ArmResourceError) as error:
         arm_resources_azure_cli.AzureCliArmReader().read(reference())
     assert error.value.code == "TIMEOUT"
+    assert process.stopped
+    assert_safe(error, RESOURCE_ID)
+
+
+class SlowAzureCli:
+    """Azure CLI that answers on stderr and exits when a fake clock reaches `answer_at`.
+
+    The read loop's clock advances only when the loop sleeps, and pauses until
+    the answer has been read, so the result never depends on thread timing.
+    """
+
+    def __init__(self, answer_at, answer):
+        self.now = 0.0
+        self.answer_at = answer_at
+        self.answer = answer
+        self.due = threading.Event()
+        self.answered = threading.Event()
+        self.closed = False
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.answer_at is not None and self.now >= self.answer_at and not self.due.is_set():
+            self.due.set()
+            self.answered.wait(timeout=10)
+        time.sleep(0)
+
+    def read(self, _size):
+        self.due.wait()
+        data, self.answer = (b"" if self.closed else self.answer), b""
+        self.answered.set()
+        return data
+
+    def close(self):
+        self.closed = True
+        self.due.set()
+
+
+@pytest.mark.parametrize(
+    ("answer_at", "code"),
+    [pytest.param(30.0, "NOT_LOGGED_IN", id="slow-start"), pytest.param(None, "TIMEOUT", id="hang")],
+)
+def test_a_slow_azure_cli_start_gets_its_answer_while_a_hang_still_stops(
+    controlled_process, monkeypatch, answer_at, code,
+):
+    run, _, _, _ = controlled_process
+    cli = SlowAzureCli(answer_at, b"ERROR: Please run 'az login' to setup account.\n")
+    monkeypatch.setattr(arm_resources_azure_cli, "time", cli)
+
+    class Launched(FakeProcess):
+        def poll(self):
+            return self.returncode if self.stopped or cli.due.is_set() else None
+
+    process = Launched(returncode=1, running=True)
+    process.stderr = cli
+    run(process)
+    with pytest.raises(ArmResourceError) as error:
+        arm_resources_azure_cli.AzureCliArmReader().read(reference())
+    assert error.value.code == code
+    # Azure CLI can take tens of seconds to start and report that no account is
+    # signed in, and a read that never answers still ends within a minute.
+    assert cli.now <= 61
+    assert process.stopped
+
+
+@pytest.mark.parametrize(
+    ("stderr", "code"),
+    [
+        (b"ERROR: Please run 'az login' to setup account.\n", "NOT_LOGGED_IN"),
+        (b"ERROR: (AuthorizationFailed) The client does not have authorization", "FORBIDDEN"),
+        (b"ERROR: The command failed with an unexpected error.", "TIMEOUT"),
+    ],
+)
+def test_an_error_written_before_the_deadline_names_its_cause(controlled_process, monkeypatch, stderr, code):
+    run, _, _, _ = controlled_process
+    monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0.25)
+    process = run(FakeProcess(stderr=stderr + f" {RESOURCE_ID}".encode(), running=True))
+    with pytest.raises(ArmResourceError) as error:
+        arm_resources_azure_cli.AzureCliArmReader().read(reference())
+    assert error.value.code == code
     assert process.stopped
     assert_safe(error, RESOURCE_ID)
 

@@ -12,7 +12,7 @@ import io
 import json
 import logging
 import os
-import re
+import signal
 import socket
 import stat
 import subprocess
@@ -25,6 +25,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from siteops import __version__
+from siteops.diagnostics import (
+    ARC_PROXY_EXIT_UNCONFIRMED,
+    ARC_PROXY_STOP_FORCED,
+    REGISTRY,
+    public_document,
+    recording_warnings,
+)
 from siteops.executor import (
     _ARC_PROXY_PORT_IN_USE_PATTERN,
     _ARC_PROXY_PROBE_READINESS_MIN_BUDGET_S,
@@ -32,6 +40,7 @@ from siteops.executor import (
     ARC_PROXY_MAX_SLOTS,
     ARC_PROXY_PORT_BASE,
     ARC_PROXY_PORT_SPACING,
+    ARC_PROXY_STARTUP_WAIT,
     AZURE_CLI_EXTENSION_PROBE_TIMEOUT_SECONDS,
     DEFAULT_AZ_TIMEOUT_SECONDS,
     DEFAULT_DEPLOYMENT_SUBMIT_TIMEOUT_SECONDS,
@@ -42,6 +51,7 @@ from siteops.executor import (
     AzureCliExtensionProbe,
     AzureCliExtensionStatus,
     DeploymentResult,
+    ExecutionSettingError,
     KubectlResult,
     ToolCallResult,
     UnconfirmedCompletion,
@@ -57,6 +67,8 @@ from siteops.executor import (
     probe_azure_cli_extension,
 )
 from siteops.runtime import TEMP_DIR_ENV, RuntimePathError, RuntimePaths
+from siteops.user_agent import azure_cli_environment
+from tests.process_doubles import StubbornProcess
 
 
 @pytest.fixture(autouse=True)
@@ -1438,7 +1450,6 @@ class TestArcProxyPortInUseRetry:
         # and kubectl calls in this test.
         with patch("siteops.executor.subprocess.Popen", popen), \
              patch("siteops.executor.time.sleep"), \
-             patch("siteops.executor.ARC_PROXY_STARTUP_WAIT", 0), \
              patch("siteops.executor._probe_arc_proxy_ready", side_effect=[False, True]):
             with executor._arc_proxy("cluster", "rg", "sub") as session:
                 kubeconfig = session.kubeconfig
@@ -1456,7 +1467,6 @@ class TestArcProxyPortInUseRetry:
         ])
         with patch("siteops.executor.subprocess.Popen", popen), \
              patch("siteops.executor.time.sleep"), \
-             patch("siteops.executor.ARC_PROXY_STARTUP_WAIT", 0), \
              patch("siteops.executor._probe_arc_proxy_ready", return_value=False):
             with executor._arc_proxy("cluster", "rg", "sub") as session:
                 kubeconfig = session.kubeconfig
@@ -1468,15 +1478,14 @@ class TestArcProxyPortInUseRetry:
         executor = self._executor()
         popen = self._make_popen_factory([
             {"poll": 1, "stderr": "ERROR: Port 47020 is already in use."},
-        ] * ARC_PROXY_MAX_PORT_RETRIES)
+        ] * ARC_PROXY_MAX_PORT_RETRIES.default)
         with patch("siteops.executor.subprocess.Popen", popen), \
              patch("siteops.executor.time.sleep"), \
-             patch("siteops.executor.ARC_PROXY_STARTUP_WAIT", 0), \
              patch("siteops.executor._probe_arc_proxy_ready", return_value=False):
             with executor._arc_proxy("cluster", "rg", "sub") as session:
                 kubeconfig = session.kubeconfig
                 assert kubeconfig is None
-        assert popen.call_count == ARC_PROXY_MAX_PORT_RETRIES
+        assert popen.call_count == ARC_PROXY_MAX_PORT_RETRIES.default
 
     def test_retry_releases_failed_slots(self):
         """Each failed retry must release its slot so subsequent allocations
@@ -1489,7 +1498,6 @@ class TestArcProxyPortInUseRetry:
         ])
         with patch("siteops.executor.subprocess.Popen", popen), \
              patch("siteops.executor.time.sleep"), \
-             patch("siteops.executor.ARC_PROXY_STARTUP_WAIT", 0), \
              patch("siteops.executor._probe_arc_proxy_ready", side_effect=[False, False, True]):
             with executor._arc_proxy("cluster", "rg", "sub") as session:
                 kubeconfig = session.kubeconfig
@@ -1512,7 +1520,6 @@ class TestArcProxyPortInUseRetry:
         # patches are never actually invoked.
         with patch("siteops.executor.subprocess.Popen", popen), \
              patch("siteops.executor.time.sleep"), \
-             patch("siteops.executor.ARC_PROXY_STARTUP_WAIT", 0), \
              patch("siteops.executor._probe_arc_proxy_ready", return_value=False), \
              patch("siteops.executor.os.killpg", create=True) as mock_killpg, \
              patch("siteops.executor.os.getpgid", create=True, return_value=12345):
@@ -1557,7 +1564,6 @@ class TestArcProxyPortInUseRetry:
 
         with patch("siteops.executor.subprocess.Popen", popen), \
              patch("siteops.executor.time.sleep"), \
-             patch("siteops.executor.ARC_PROXY_STARTUP_WAIT", 0), \
              patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
              patch("siteops.executor.os.unlink", side_effect=record_then_remove):
             with executor._arc_proxy("cluster", "rg", "sub") as session:
@@ -1579,7 +1585,7 @@ class TestArcProxyPortInUseRetry:
         captured: dict = {}
 
         def recording_probe(
-            proxy_process, port, *, kubectl_path=None, kubeconfig_path=None,
+            proxy_process, port, *, timeout_s=None, kubectl_path=None, kubeconfig_path=None,
             stop_requested=None,
         ):
             captured["kubeconfig_path"] = kubeconfig_path
@@ -1587,7 +1593,6 @@ class TestArcProxyPortInUseRetry:
 
         with patch("siteops.executor.subprocess.Popen", popen) as mock_popen, \
              patch("siteops.executor.time.sleep"), \
-             patch("siteops.executor.ARC_PROXY_STARTUP_WAIT", 0), \
              patch("siteops.executor._probe_arc_proxy_ready", side_effect=recording_probe):
             with executor._arc_proxy("cluster", "rg", "sub") as session:
                 kubeconfig = session.kubeconfig
@@ -1817,54 +1822,174 @@ class TestComputeProbePhaseBudget:
         assert total == 0.0
 
 
-class TestUserAgentConfiguration:
-    """Tests for Azure CLI User-Agent configuration."""
+class TestAzureCliUserAgent:
+    """Each Azure CLI process names Site Ops without changing this process's environment."""
 
-    def test_user_agent_set_on_import(self):
-        """Verify AZURE_HTTP_USER_AGENT is set when executor module loads."""
-        from siteops import __version__
+    AGENT = f"siteops/{__version__}"
 
-        user_agent = os.environ.get("AZURE_HTTP_USER_AGENT", "")
-        assert f"siteops/{__version__}" in user_agent
-
-    def test_user_agent_not_duplicated(self):
-        """Verify User-Agent isn't duplicated on repeated configuration."""
-        from siteops import __version__
-        from siteops.executor import _configure_user_agent
-
-        # Call configure again (simulates module reload)
-        _configure_user_agent()
-        _configure_user_agent()
-
-        user_agent = os.environ.get("AZURE_HTTP_USER_AGENT", "")
-        # Count occurrences - should only appear once
-        count = user_agent.count(f"siteops/{__version__}")
-        assert count == 1, f"User-Agent duplicated: {user_agent}"
-
-    def test_user_agent_appends_to_existing(self, monkeypatch):
-        """Verify siteops agent is appended when other tools set User-Agent first."""
-        from siteops import __version__
-        from siteops.executor import _configure_user_agent
-
-        # Simulate another tool setting the User-Agent before siteops loads
+    def test_the_child_environment_keeps_another_agent_and_adds_site_ops_once(self, monkeypatch):
         monkeypatch.setenv("AZURE_HTTP_USER_AGENT", "other-tool/2.0")
 
-        # Configure should append siteops agent
-        _configure_user_agent()
+        child = azure_cli_environment()
 
-        user_agent = os.environ.get("AZURE_HTTP_USER_AGENT", "")
-        assert "other-tool/2.0" in user_agent, "Original agent should be preserved"
-        assert f"siteops/{__version__}" in user_agent, "Siteops agent should be appended"
-        # Verify order: existing first, then siteops
-        assert user_agent.index("other-tool/2.0") < user_agent.index("siteops/")
+        assert child["AZURE_HTTP_USER_AGENT"] == f"other-tool/2.0 {self.AGENT}"
+        assert azure_cli_environment(child) == child
+        assert os.environ["AZURE_HTTP_USER_AGENT"] == "other-tool/2.0"
 
-    def test_user_agent_format(self):
-        """Verify User-Agent follows Azure SDK conventions."""
-        from siteops import __version__
+    def test_every_azure_cli_process_names_site_ops(self, tmp_workspace, monkeypatch):
+        monkeypatch.delenv("AZURE_HTTP_USER_AGENT", raising=False)
+        executor = AzCliExecutor(workspace=tmp_workspace)
+        executor._az_path = "/usr/bin/az"
+        completed = subprocess.CompletedProcess([], 0, "{}", "")
+        process = MagicMock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+        process.stdout = io.StringIO("")
+        process.stderr = io.StringIO("")
+        popen = MagicMock(return_value=process)
 
-        user_agent = os.environ.get("AZURE_HTTP_USER_AGENT", "")
-        # Format should be "siteops/X.Y.Z"
-        assert re.search(rf"siteops/{re.escape(__version__)}", user_agent)
+        try:
+            with patch("siteops.executor.subprocess.run", return_value=completed) as run, \
+                 patch("siteops.executor.subprocess.Popen", popen), \
+                 patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
+                 patch("siteops.executor.os.killpg", create=True), \
+                 patch("siteops.executor.os.getpgid", create=True):
+                executor._run_az(["deployment", "group", "show"])
+                probe_azure_cli_extension("/usr/bin/az")
+                with executor._arc_proxy("cluster", "rg", "sub") as session:
+                    assert session.kubeconfig is not None
+        finally:
+            executor.close()
+            with _arc_port_lock:
+                _allocated_arc_port_slots.clear()
+
+        environments = [call.kwargs["env"] for call in (*run.call_args_list, *popen.call_args_list)]
+        assert len(environments) == 3
+        assert all(env["AZURE_HTTP_USER_AGENT"] == self.AGENT for env in environments)
+        assert "AZURE_HTTP_USER_AGENT" not in os.environ
+
+    @pytest.mark.parametrize("isolated", [False, True], ids=["inherited", "isolated"])
+    def test_every_compiler_driver_call_names_site_ops_and_keeps_its_environment(
+        self, tmp_path, monkeypatch, isolated,
+    ):
+        from siteops.compilation import BicepCompilationOptions, TemplateCompilationSession
+
+        monkeypatch.setenv("AZURE_HTTP_USER_AGENT", "pipeline/1.0")
+        monkeypatch.setenv("SITEOPS_CALLER_MARKER", "caller")
+        explicit = {"PATH": os.environ.get("PATH", ""), "AZURE_CONFIG_DIR": str(tmp_path / "isolated")}
+        options = BicepCompilationOptions(environment=tuple(sorted(explicit.items()))) if isolated else None
+        caller = dict(os.environ)
+        answers = {
+            ("version", "--output", "json"): '{"azure-cli": "2.87.0"}',
+            ("bicep", "version"): "Bicep CLI version 0.40.2 (abcdef1234)",
+        }
+
+        def run(argv, **options):
+            return subprocess.CompletedProcess(argv, 0, answers[tuple(argv[1:])], "")
+
+        session = TemplateCompilationSession(
+            tool_resolver=lambda name: str(tmp_path / name), bicep_options=options,
+        )
+        with patch("siteops.compilation.subprocess.run", side_effect=run) as driver:
+            assert session.resolve_bicep_compiler().version is not None
+
+        # An isolated environment gains only the user agent, and an inherited
+        # one keeps the caller's agent ahead of it.
+        base = explicit if isolated else caller
+        agent = " ".join(filter(None, (base.get("AZURE_HTTP_USER_AGENT"), self.AGENT)))
+        assert [call.kwargs["env"] for call in driver.call_args_list] == [
+            {**base, "AZURE_HTTP_USER_AGENT": agent},
+        ] * 2
+        assert dict(os.environ) == caller
+        assert options is None or dict(options.environment) == explicit
+
+
+class TestExecutionSettingsAreReadWhenUsed:
+    """Environment overrides are read by the step that uses them, after import."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_slots(self):
+        with _arc_port_lock:
+            _allocated_arc_port_slots.clear()
+        with patch("siteops.executor.os.killpg", create=True), \
+             patch("siteops.executor.os.getpgid", create=True):
+            yield
+        with _arc_port_lock:
+            _allocated_arc_port_slots.clear()
+
+    # Every positive spelling that Python's `int` read at import before.
+    @pytest.mark.parametrize(("raw", "expected"), [
+        (None, 180), (" 7 ", 7), ("0120", 120), ("+3", 3), ("1_000", 1000), ("\uff17", 7),
+        ("\t42\n", 42), ("999999999", 999999999),
+    ])
+    def test_a_count_is_read_from_the_current_environment(self, monkeypatch, raw, expected):
+        if raw is None:
+            monkeypatch.delenv("SITEOPS_ARC_PROXY_WAIT", raising=False)
+        else:
+            monkeypatch.setenv("SITEOPS_ARC_PROXY_WAIT", raw)
+        assert ARC_PROXY_STARTUP_WAIT.value() == expected
+
+    @pytest.mark.parametrize("raw", [
+        "", "abc", "0", "+0", "-5", "2.5", "1e3", "1__0", "0x10", "1000000000",
+        pytest.param("9" * 5000, id="beyond-int-digit-limit"),
+    ])
+    def test_an_unusable_count_names_the_variable_and_default_without_its_value(self, monkeypatch, raw):
+        monkeypatch.setenv("SITEOPS_ARC_PROXY_WAIT", raw)
+        with pytest.raises(ExecutionSettingError) as error:
+            ARC_PROXY_STARTUP_WAIT.value()
+        assert str(error.value) == (
+            "SITEOPS_ARC_PROXY_WAIT must be a whole number of seconds from 1 to 999999999. "
+            "Correct it, or unset it to use the default of 180."
+        )
+
+    def test_the_arc_proxy_uses_the_configured_wait_and_attempts(self, tmp_workspace, monkeypatch):
+        monkeypatch.setenv("SITEOPS_ARC_PROXY_WAIT", "7")
+        monkeypatch.setenv("SITEOPS_ARC_PROXY_MAX_PORT_RETRIES", "2")
+        executor = AzCliExecutor(workspace=tmp_workspace)
+        executor._az_path = "/usr/bin/az"
+        collisions = []
+        for _ in range(3):
+            process = MagicMock()
+            process.poll.return_value = 1
+            process.stdout = io.StringIO("")
+            process.stderr = io.StringIO("ERROR: Port 47021 is already in use.")
+            collisions.append(process)
+        popen = MagicMock(side_effect=collisions)
+
+        try:
+            with patch("siteops.executor.subprocess.Popen", popen), \
+                 patch("siteops.executor._probe_arc_proxy_ready", return_value=False) as probe:
+                with executor._arc_proxy("cluster", "rg", "sub") as session:
+                    assert session.kubeconfig is None
+        finally:
+            executor.close()
+
+        assert popen.call_count == 2
+        assert {call.kwargs["timeout_s"] for call in probe.call_args_list} == {7}
+
+    @pytest.mark.parametrize("variable", ["SITEOPS_ARC_PROXY_WAIT", "SITEOPS_ARC_PROXY_MAX_PORT_RETRIES"])
+    def test_an_unusable_arc_proxy_setting_fails_before_the_proxy_starts(
+        self, tmp_workspace, monkeypatch, caplog, variable,
+    ):
+        monkeypatch.setenv(variable, "soon")
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "1")
+        executor = AzCliExecutor(workspace=tmp_workspace)
+        executor._az_path = "/usr/bin/az"
+        popen = MagicMock(side_effect=AssertionError("the proxy must not start"))
+
+        try:
+            with patch("siteops.executor.subprocess.Popen", popen), \
+                 caplog.at_level(logging.ERROR, logger="siteops.executor"):
+                with executor._arc_proxy("cluster", "rg", "sub") as session:
+                    assert session.kubeconfig is None
+                    error = session.error
+            assert list(executor.tmp_dir.iterdir()) == []
+        finally:
+            executor.close()
+
+        assert error.startswith(f"{variable} must be a whole number of ")
+        assert error in caplog.text
+        popen.assert_not_called()
 
 
 class TestArcProxyErrorAttribution:
@@ -2149,7 +2274,7 @@ class TestPortRetrySurvivesABoundedTail:
 
     @pytest.mark.parametrize(
         ("trailing", "expected_attempts"),
-        [(0, ARC_PROXY_MAX_PORT_RETRIES), (250, ARC_PROXY_MAX_PORT_RETRIES)],
+        [(0, ARC_PROXY_MAX_PORT_RETRIES.default), (250, ARC_PROXY_MAX_PORT_RETRIES.default)],
         ids=["tail-keeps-the-line", "tail-evicts-the-line"],
     )
     def test_the_proxy_retries_a_port_collision_however_chatty_it_was(
@@ -2288,7 +2413,7 @@ class TestPortRetrySurvivesABoundedTail:
                 with executor._arc_proxy("cluster", "rg", "sub"):
                     pass
 
-            assert len(ports) == ARC_PROXY_MAX_PORT_RETRIES
+            assert len(ports) == ARC_PROXY_MAX_PORT_RETRIES.default
             assert len(set(ports)) == len(ports), f"retried onto the same port: {ports}"
         finally:
             for process in attempts:
@@ -3121,7 +3246,6 @@ class TestTheArcProxyKubeconfigIsEngineOwned:
         try:
             with patch("siteops.executor.subprocess.Popen", self._running_proxy()), \
                  patch("siteops.executor.time.sleep"), \
-                 patch("siteops.executor.ARC_PROXY_STARTUP_WAIT", 0), \
                  patch("siteops.executor._probe_arc_proxy_ready", return_value=True):
                 with executor._arc_proxy("cluster", "rg", "sub") as session:
                     kubeconfig = session.kubeconfig
@@ -3155,7 +3279,6 @@ class TestTheArcProxyKubeconfigIsEngineOwned:
             with patch(
                 "siteops.executor.subprocess.Popen", MagicMock(return_value=failed)
             ), patch("siteops.executor.time.sleep"), \
-                 patch("siteops.executor.ARC_PROXY_STARTUP_WAIT", 0), \
                  patch("siteops.executor._probe_arc_proxy_ready", return_value=False):
                 with executor._arc_proxy("cluster", "rg", "sub") as session:
                     kubeconfig = session.kubeconfig
@@ -3262,6 +3385,396 @@ class TestAzureCliNeverWaitsForInput:
             executor.close()
 
         assert popen.call_args.kwargs["stdin"] is subprocess.DEVNULL
+
+
+class TestKubectlNeverWaitsForInput:
+    """Every kubectl process gets empty stdin, so a prompt fails instead of blocking."""
+
+    def test_run_kubectl_gives_kubectl_empty_stdin(self, tmp_workspace):
+        executor = AzCliExecutor(workspace=tmp_workspace)
+        executor._kubectl_path = "/usr/bin/kubectl"
+        completed = subprocess.CompletedProcess([], 0, "", "")
+
+        with patch("siteops.executor.subprocess.run", return_value=completed) as run:
+            executor._run_kubectl(["apply", "-f", "config.yaml"], kubeconfig="proxy.kubeconfig")
+
+        assert run.call_args.kwargs["stdin"] is subprocess.DEVNULL
+
+    def test_the_readiness_probe_gives_kubectl_empty_stdin(self):
+        proxy = MagicMock()
+        proxy.poll.return_value = None
+        connection = MagicMock()
+        connection.__enter__ = MagicMock(return_value=connection)
+        connection.__exit__ = MagicMock(return_value=False)
+        completed = subprocess.CompletedProcess([], 0, "", "")
+
+        with patch("siteops.executor.socket.create_connection", return_value=connection), \
+             patch("siteops.executor.subprocess.run", return_value=completed) as run:
+            assert _probe_arc_proxy_ready(proxy, 47021, timeout_s=5, kubectl_path="/usr/bin/kubectl")
+
+        assert run.call_args.kwargs["stdin"] is subprocess.DEVNULL
+
+
+class TestArcProxyProcessGroup:
+    """The proxy starts in its own process group, so cleanup stops it as one."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_slots(self):
+        with _arc_port_lock:
+            _allocated_arc_port_slots.clear()
+        yield
+        with _arc_port_lock:
+            _allocated_arc_port_slots.clear()
+
+    @pytest.mark.parametrize("platform", [
+        "posix",
+        pytest.param("nt", marks=pytest.mark.skipif(os.name != "nt", reason="Windows process flags")),
+    ])
+    def test_the_proxy_gets_a_new_group_without_a_child_callback(self, tmp_workspace, platform):
+        # Replaces only the executor's `os` name, never the shared module.
+        platform_os = SimpleNamespace(**{
+            **vars(os), "name": platform, "setsid": MagicMock(),
+            "killpg": MagicMock(), "getpgid": MagicMock(return_value=12345),
+        })
+        executor = AzCliExecutor(workspace=tmp_workspace)
+        executor._az_path = "/usr/bin/az"
+        process = MagicMock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+        process.stdout = io.StringIO("")
+        process.stderr = io.StringIO("")
+        popen = MagicMock(return_value=process)
+
+        try:
+            with patch("siteops.executor.os", platform_os), \
+                 patch("siteops.executor.subprocess.Popen", popen), \
+                 patch("siteops.executor._probe_arc_proxy_ready", return_value=True):
+                with executor._arc_proxy("cluster", "rg", "sub") as session:
+                    assert session.kubeconfig is not None
+        finally:
+            executor.close()
+
+        options = popen.call_args.kwargs
+        assert "preexec_fn" not in options
+        if platform == "nt":
+            assert options["creationflags"] == subprocess.CREATE_NEW_PROCESS_GROUP
+            assert "start_new_session" not in options
+        else:
+            assert options["start_new_session"] is True
+            assert "creationflags" not in options
+            platform_os.killpg.assert_called_once_with(12345, signal.SIGTERM)
+
+
+def _stubborn_proxy(honors):
+    """An Arc proxy launcher that exits only on the stop requests it honors."""
+    # Above the Linux and macOS limits, so a stray signal reaches no real process.
+    return StubbornProcess(honors, pid=2**22 + 7, stdout=io.StringIO(""), stderr=io.StringIO(""))
+
+
+# A launcher that ignores every stop request and starts a process that does the
+# same, so the forced stop ends the launcher while its child keeps running. The
+# child beats into a file until a stop file appears, or for 30 seconds at most.
+_LAUNCHER = r"""
+import os, signal, subprocess, sys, time
+for name in ("SIGTERM", "SIGBREAK"):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), signal.SIG_IGN)
+subprocess.Popen(
+    [sys.executable, "-c", sys.argv[1], sys.argv[2]],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline and not os.path.exists(sys.argv[2] + ".stop"):
+    time.sleep(0.1)
+"""
+_CHILD = r"""
+import os, signal, sys, time
+for name in ("SIGTERM", "SIGBREAK"):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), signal.SIG_IGN)
+beat, deadline = sys.argv[1], time.monotonic() + 30
+while time.monotonic() < deadline and not os.path.exists(beat + ".stop"):
+    with open(beat, "a") as stream:
+        stream.write(".")
+    time.sleep(0.05)
+"""
+
+
+def _beats(path: Path, *, within: float) -> bool:
+    """Whether the heartbeat file grows within the given seconds."""
+    import time
+
+    def size():
+        try:
+            return path.stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    deadline, first = time.monotonic() + within, size()
+    while time.monotonic() < deadline:
+        time.sleep(0.1)
+        if size() > first:
+            return True
+    return False
+
+
+class TestAForcedArcProxyStopIsAWarning:
+    """Stopping the proxy reports a kill, or an unconfirmed exit, as a registered warning."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_slots(self):
+        with _arc_port_lock:
+            _allocated_arc_port_slots.clear()
+        yield
+        with _arc_port_lock:
+            _allocated_arc_port_slots.clear()
+
+    def _stop(self, monkeypatch, tmp_workspace, proxy, body=None):
+        """Run one proxy session around `proxy` and return what its stop left behind."""
+        monkeypatch.setattr("siteops.executor.os.getpgid", lambda pid: pid, raising=False)
+        monkeypatch.setattr(
+            "siteops.executor.os.killpg", lambda group, signum: proxy.send_signal(signum), raising=False,
+        )
+        executor = AzCliExecutor(workspace=tmp_workspace)
+        executor._az_path = "/usr/bin/az"
+        raised = kubeconfig = None
+        try:
+            with patch("siteops.executor.subprocess.Popen", return_value=proxy), \
+                 patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
+                 recording_warnings() as recorder:
+                try:
+                    with executor._arc_proxy("FactoryBlue", "customerA", "sub") as session:
+                        kubeconfig = session.kubeconfig
+                        if body is not None:
+                            body()
+                except Exception as error:
+                    raised = error
+            with _arc_port_lock:
+                held = set(_allocated_arc_port_slots)
+            return SimpleNamespace(
+                codes=[document["code"] for document in recorder.documents()],
+                documents=recorder.documents(), kubeconfig_left=Path(kubeconfig).exists(),
+                held=held, raised=raised,
+            )
+        finally:
+            executor.close()
+
+    @pytest.mark.parametrize(("honors", "requests", "codes"), [
+        pytest.param({"stop", "kill"}, ["stop"], [], id="cooperative"),
+        pytest.param({"kill"}, ["stop", "kill"], [ARC_PROXY_STOP_FORCED], id="ignores-stop"),
+        pytest.param(set(), ["stop", "kill"], [ARC_PROXY_EXIT_UNCONFIRMED], id="ignores-kill"),
+    ])
+    @pytest.mark.parametrize("redacted", [False, True], ids=["local", "redacted"])
+    def test_the_stop_is_reported_only_when_it_needed_force(
+        self, tmp_workspace, monkeypatch, caplog, honors, requests, codes, redacted,
+    ):
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", str(int(redacted)))
+        proxy = _stubborn_proxy(honors)
+        monkeypatch.setattr("siteops.executor.os.getpgid", lambda pid: pid, raising=False)
+        monkeypatch.setattr(
+            "siteops.executor.os.killpg", lambda group, signum: proxy.send_signal(signum), raising=False,
+        )
+        executor = AzCliExecutor(workspace=tmp_workspace)
+        executor._az_path = "/usr/bin/az"
+
+        try:
+            with patch("siteops.executor.subprocess.Popen", return_value=proxy), \
+                 patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
+                 caplog.at_level(logging.WARNING, logger="siteops"), recording_warnings() as recorder:
+                with executor._arc_proxy("FactoryBlue", "customerA", "sub") as session:
+                    kubeconfig = session.kubeconfig
+        finally:
+            executor.close()
+
+        # The bounded stop sequence is unchanged. Only its report is new.
+        assert (proxy.requests, proxy.unbounded_waits) == (requests, 0)
+        assert recorder.documents() == [public_document(REGISTRY[code].member, "warning") for code in codes]
+        messages = [
+            record.getMessage() for record in caplog.records
+            if getattr(record, "siteops_diagnostic", None) in {ARC_PROXY_STOP_FORCED, ARC_PROXY_EXIT_UNCONFIRMED}
+        ]
+        assert len(messages) == len(codes)
+        for message in messages:
+            assert ("cluster 'FactoryBlue'" in message) is not redacted
+            assert kubeconfig not in message and "customerA" not in message
+
+    def test_a_refused_stop_signal_and_an_unconfirmed_kill_is_a_warning(self, tmp_workspace, monkeypatch):
+        class RefusesSignals(StubbornProcess):
+            def send_signal(self, signum):
+                super().send_signal(signum)
+                raise PermissionError(1, "Operation not permitted")
+
+        proxy = RefusesSignals(set(), pid=2**22 + 7, stdout=io.StringIO(""), stderr=io.StringIO(""))
+        stopped = self._stop(monkeypatch, tmp_workspace, proxy)
+
+        assert (proxy.requests, proxy.unbounded_waits) == (["stop", "kill"], 0)
+        assert stopped.documents == [public_document(REGISTRY[ARC_PROXY_EXIT_UNCONFIRMED].member, "warning")]
+
+    @pytest.mark.parametrize(("exited_before_kill", "codes", "requests"), [
+        pytest.param(False, [ARC_PROXY_STOP_FORCED], ["stop", "kill"], id="fallback-kill-confirmed"),
+        pytest.param(True, [], ["stop"], id="already-exited"),
+    ])
+    def test_a_refused_stop_signal_reports_what_the_fallback_observed(
+        self, tmp_workspace, monkeypatch, exited_before_kill, codes, requests,
+    ):
+        class RefusesSignals(StubbornProcess):
+            def send_signal(self, signum):
+                super().send_signal(signum)
+                if exited_before_kill:
+                    self.returncode = 0
+                raise ProcessLookupError(3, "No such process")
+
+        proxy = RefusesSignals({"kill"}, pid=2**22 + 7, stdout=io.StringIO(""), stderr=io.StringIO(""))
+        stopped = self._stop(monkeypatch, tmp_workspace, proxy)
+
+        assert proxy.requests == requests
+        assert stopped.codes == codes
+
+    @pytest.mark.parametrize("failing", ["kill", "wait"])
+    def test_a_failing_forced_stop_still_cleans_up_and_keeps_the_step_error(
+        self, tmp_workspace, monkeypatch, failing,
+    ):
+        class FailsToStop(StubbornProcess):
+            def kill(self):
+                super().kill()
+                if failing == "kill":
+                    raise PermissionError(5, "Access is denied")
+
+            def wait(self, timeout=None):
+                if failing == "wait" and "kill" in self.requests:
+                    raise OSError(10, "No child processes")
+                return super().wait(timeout)
+
+        proxy = FailsToStop(set(), pid=2**22 + 7, stdout=io.StringIO(""), stderr=io.StringIO(""))
+        step_error = RuntimeError("kubectl step error")
+
+        def step_fails():
+            raise step_error
+
+        stopped = self._stop(monkeypatch, tmp_workspace, proxy, body=step_fails)
+
+        assert proxy.requests == ["stop", "kill"]
+        assert stopped.raised is step_error
+        assert stopped.codes == [ARC_PROXY_EXIT_UNCONFIRMED]
+        assert (stopped.kubeconfig_left, stopped.held) == (False, set())
+
+    @pytest.mark.parametrize(("refuses_signal", "kill_fails", "observed"), [
+        pytest.param(False, False, "The Arc proxy for cluster 'FactoryBlue' did not stop when asked, so Site Ops "
+                     "ended the `az connectedk8s proxy` process it started.", id="ignored-then-ended"),
+        pytest.param(False, True, "The Arc proxy for cluster 'FactoryBlue' did not stop when asked, and Site Ops "
+                     "could not end it. The `az connectedk8s proxy` process it started has since exited.",
+                     id="ignored-then-exited-on-its-own"),
+        pytest.param(True, False, "Site Ops could not ask the Arc proxy for cluster 'FactoryBlue' to stop, so it "
+                     "ended the `az connectedk8s proxy` process it started.", id="unreachable-then-ended"),
+        pytest.param(True, True, "Site Ops could not ask the Arc proxy for cluster 'FactoryBlue' to stop or end it. "
+                     "The `az connectedk8s proxy` process it started has since exited.",
+                     id="unreachable-then-exited-on-its-own"),
+    ])
+    def test_the_forced_stop_warning_states_only_what_was_observed(
+        self, tmp_workspace, monkeypatch, caplog, refuses_signal, kill_fails, observed,
+    ):
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "0")
+
+        class Observed(StubbornProcess):
+            def send_signal(self, signum):
+                super().send_signal(signum)
+                if refuses_signal:
+                    raise PermissionError(1, "Operation not permitted")
+
+            def kill(self):
+                super().kill()
+                if kill_fails:
+                    # It exits by itself while Site Ops's own kill is refused.
+                    self.returncode = 0
+                    raise PermissionError(5, "Access is denied")
+
+        proxy = Observed(set() if kill_fails else {"kill"}, pid=2**22 + 7,
+                         stdout=io.StringIO(""), stderr=io.StringIO(""))
+        with caplog.at_level(logging.WARNING, logger="siteops"):
+            stopped = self._stop(monkeypatch, tmp_workspace, proxy)
+
+        assert stopped.codes == [ARC_PROXY_STOP_FORCED]
+        (message,) = [record.getMessage() for record in caplog.records
+                      if getattr(record, "siteops_diagnostic", None) == ARC_PROXY_STOP_FORCED]
+        assert message == f"{observed} A process that the proxy started can still be running."
+
+    def test_a_failing_reader_join_still_releases_the_port_and_removes_the_kubeconfig(
+        self, tmp_workspace, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            "siteops.executor._ProxyOutputDrainer.join",
+            lambda self, timeout=None: (_ for _ in ()).throw(RuntimeError("reader join failed")),
+        )
+        stopped = self._stop(monkeypatch, tmp_workspace, _stubborn_proxy({"stop", "kill"}))
+
+        assert str(stopped.raised) == "reader join failed"
+        assert (stopped.kubeconfig_left, stopped.held) == (False, set())
+
+    def test_an_interrupt_during_the_stop_still_cleans_up(self, tmp_workspace, monkeypatch):
+        class InterruptedWait(StubbornProcess):
+            def wait(self, timeout=None):
+                if "kill" in self.requests:
+                    raise KeyboardInterrupt
+                return super().wait(timeout)
+
+        proxy = InterruptedWait(set(), pid=2**22 + 7, stdout=io.StringIO(""), stderr=io.StringIO(""))
+        monkeypatch.setattr("siteops.executor.os.getpgid", lambda pid: pid, raising=False)
+        monkeypatch.setattr(
+            "siteops.executor.os.killpg", lambda group, signum: proxy.send_signal(signum), raising=False,
+        )
+        executor = AzCliExecutor(workspace=tmp_workspace)
+        executor._az_path = "/usr/bin/az"
+        try:
+            with patch("siteops.executor.subprocess.Popen", return_value=proxy), \
+                 patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
+                 pytest.raises(KeyboardInterrupt):
+                with executor._arc_proxy("FactoryBlue", "customerA", "sub") as session:
+                    kubeconfig = session.kubeconfig
+            with _arc_port_lock:
+                held = set(_allocated_arc_port_slots)
+            assert (Path(kubeconfig).exists(), held) == (False, set())
+        finally:
+            executor.close()
+
+    def test_a_forced_stop_ends_only_the_launcher(self, tmp_workspace, tmp_path, monkeypatch, caplog):
+        """The forced stop confirms the launcher's exit, and a process it started keeps running."""
+        beat = tmp_path / "child.beat"
+        # The base interpreter, because a virtual environment's launcher on
+        # Windows would add a process between Site Ops and this launcher.
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        launch = [python, "-c", _LAUNCHER, _CHILD, str(beat)]
+        executor = AzCliExecutor(workspace=tmp_workspace)
+        executor._az_path = "/usr/bin/az"
+        processes = []
+        real_popen = subprocess.Popen
+
+        def popen(args, **options):
+            process = real_popen(launch, **options)
+            processes.append(process)
+            return process
+
+        try:
+            with patch("siteops.executor.subprocess.Popen", side_effect=popen), \
+                 patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
+                 caplog.at_level(logging.WARNING, logger="siteops"), recording_warnings() as recorder:
+                with executor._arc_proxy("FactoryBlue", "customerA", "sub"):
+                    assert _beats(beat, within=20), "the launcher's child never started"
+            launcher_exited = processes[0].poll() is not None
+            child_running = _beats(beat, within=3)
+        finally:
+            beat.with_name(beat.name + ".stop").write_text("")
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=10)
+            executor.close()
+
+        assert launcher_exited
+        assert child_running
+        assert [document["code"] for document in recorder.documents()] == [ARC_PROXY_STOP_FORCED]
+        assert "A process that the proxy started can still be running." in caplog.text
+        guidance = recorder.documents()[0]["guidance"]
+        assert "can still be running" in guidance and "no longer runs" not in guidance
 
 
 class TestSubscriptionNotVisible:
@@ -3398,8 +3911,8 @@ class TestArcProxyStartupDiagnostics:
             _allocated_arc_port_slots.clear()
 
     def test_message_says_bound_only_when_the_port_opened(self):
-        opened = _arc_proxy_timeout_message(47021, bound=True)
-        unopened = _arc_proxy_timeout_message(47021, bound=False)
+        opened = _arc_proxy_timeout_message(47021, bound=True, wait=180)
+        unopened = _arc_proxy_timeout_message(47021, bound=False, wait=180)
 
         assert "opened local port 47021 but did not become responsive" in opened
         assert "did not open local port 47021" in unopened
@@ -3450,7 +3963,7 @@ class TestArcProxyStartupDiagnostics:
         assert expected in messages
         argv = popen.call_args.args[0]
         port = int(argv[argv.index("--port") + 1])
-        assert _arc_proxy_timeout_message(port, bound=bound) in messages
+        assert _arc_proxy_timeout_message(port, bound=bound, wait=180) in messages
         assert all(value not in messages for value in (
             "FactoryBlue", "customerA", "InvalidTemplateCustomer", "PRIVATE_PROVIDER_STDERR",
         ))

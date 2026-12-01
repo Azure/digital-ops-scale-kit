@@ -32,8 +32,13 @@ from siteops.compilation import VersionProvenance, resolve_tool_from_path
 from siteops.planning import CapabilityProviderIdentity
 from siteops.process_args import prepare_process_args
 from siteops.process_capture import BoundedCapture
+from siteops.user_agent import azure_cli_environment
 
-_CLI_TIMEOUT_SECONDS = 20.0
+# Azure CLI can take tens of seconds on a busy Windows host only to start and
+# report that no account is signed in. One minute leaves room for that, matches
+# the bound on each `az resource show` poll in wait steps, and still stops a
+# read that hangs.
+_CLI_TIMEOUT_SECONDS = 60.0
 _PROCESS_STOP_SECONDS = 2.0
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _MAX_STDERR_BYTES = 32 * 1024
@@ -324,6 +329,7 @@ def _run_az(argv: list[str]) -> tuple[int, bytes, bytes]:
         "stderr": subprocess.PIPE,
         "shell": False,
         "bufsize": 0,
+        "env": azure_cli_environment(),
     }
     if os.name == "nt":
         options["creationflags"] = _CREATE_SUSPENDED
@@ -346,26 +352,29 @@ def _run_az(argv: list[str]) -> tuple[int, bytes, bytes]:
                 reader.start()
                 readers.append(reader)
             deadline = time.monotonic() + _CLI_TIMEOUT_SECONDS
+            timed_out = False
             while True:
                 if stdout.exceeded.is_set() or stderr.exceeded.is_set():
                     raise ArmResourceError("RESPONSE_LIMIT")
                 if stdout.failed.is_set() or stderr.failed.is_set():
                     raise ArmResourceError("FAILED")
                 if time.monotonic() >= deadline:
-                    raise ArmResourceError("TIMEOUT")
+                    timed_out = True
+                    break
                 # A child can outlive the launcher after closing its pipes.
                 # Cleanup stops the supervised group before this read returns.
                 if all(not reader.is_alive() for reader in readers) and process.poll() is not None:
                     break
                 time.sleep(0.01)
-            if stdout.exceeded.is_set() or stderr.exceeded.is_set():
-                raise ArmResourceError("RESPONSE_LIMIT")
-            if stdout.failed.is_set() or stderr.failed.is_set():
-                raise ArmResourceError("FAILED")
-            return_code = process.poll()
-            if return_code is None:
-                raise ArmResourceError("FAILED")
-            return return_code, bytes(stdout.content), bytes(stderr.content)
+            if not timed_out:
+                if stdout.exceeded.is_set() or stderr.exceeded.is_set():
+                    raise ArmResourceError("RESPONSE_LIMIT")
+                if stdout.failed.is_set() or stderr.failed.is_set():
+                    raise ArmResourceError("FAILED")
+                return_code = process.poll()
+                if return_code is None:
+                    raise ArmResourceError("FAILED")
+                return return_code, bytes(stdout.content), bytes(stderr.content)
         finally:
             try:
                 group.stop(process)
@@ -378,6 +387,11 @@ def _run_az(argv: list[str]) -> tuple[int, bytes, bytes]:
                     reader.join(timeout=_PROCESS_STOP_SECONDS)
                 if any(reader.is_alive() for reader in readers):
                     raise ArmResourceError("FAILED")
+        # The deadline passed and the process tree has stopped. Azure CLI can
+        # write its error before it exits, so a recognized error names the
+        # cause more accurately than the deadline does.
+        code = _classify_cli_error(bytes(stderr.content))
+        raise ArmResourceError("TIMEOUT" if code == "FAILED" else code)
     finally:
         group.close()
 

@@ -29,7 +29,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import FrameType
 from typing import Any, Callable
@@ -49,6 +49,7 @@ from siteops.browse import (
 )
 from siteops.browse_output import render_browse_plain, serialize_browse_json
 from siteops.command_context import (
+    CommandOptionError,
     acquire_release,
     open_command_context,
     require_trust_inputs,
@@ -56,13 +57,18 @@ from siteops.command_context import (
 )
 from siteops.composition import CompositionError, report_composition_error
 from siteops.diagnostics import (
+    EXECUTION_SETTING_INVALID,
+    SOURCE_UNAVAILABLE,
     ContentDiagnostic,
+    ContentError,
     ValidationResult,
     WarningRecorder,
     diagnostic_from_error,
+    is_source_code,
     recording_warnings,
     render_diagnostics,
 )
+from siteops.executor import ExecutionSettingError
 from siteops.guided_inputs import (
     GuidedInputError,
     InputContract,
@@ -144,23 +150,41 @@ def setup_logging(verbose: bool = False) -> None:
         logging.getLogger("siteops.executor").setLevel(logging.WARNING)
 
 
-_COMMAND_WARNINGS: ContextVar[WarningRecorder | None] = ContextVar("siteops_command_warnings", default=None)
+@dataclass
+class _CommandOutput:
+    """What the running command has recorded and written, for its JSON result."""
+
+    warnings: WarningRecorder
+    document_written: bool = False
+    execution_started: bool = False
+
+
+_COMMAND_OUTPUT: ContextVar[_CommandOutput | None] = ContextVar("siteops_command_output", default=None)
+# Commands whose JSON output is a typed result document.
+_RESULT_COMMANDS = frozenset({"validate", "plan", "deploy"})
 
 
 @contextmanager
-def _recording_command_warnings() -> Iterator[None]:
-    """Record registered warnings for the JSON result of the running command."""
+def _recording_command_output() -> Iterator[None]:
+    """Record registered warnings and the progress of the running command's JSON result."""
     with recording_warnings() as recorder:
-        token = _COMMAND_WARNINGS.set(recorder)
+        token = _COMMAND_OUTPUT.set(_CommandOutput(recorder))
         try:
             yield
         finally:
-            _COMMAND_WARNINGS.reset(token)
+            _COMMAND_OUTPUT.reset(token)
 
 
 def _command_warnings() -> list[dict[str, Any]]:
-    recorder = _COMMAND_WARNINGS.get()
-    return recorder.documents() if recorder is not None else []
+    output = _COMMAND_OUTPUT.get()
+    return output.warnings.documents() if output is not None else []
+
+
+def _record_command_output(*, document_written: bool = False, execution_started: bool = False) -> None:
+    output = _COMMAND_OUTPUT.get()
+    if output is not None:
+        output.document_written |= document_written
+        output.execution_started |= execution_started
 
 
 def resolve_manifest_path(manifest: str | Path, workspace: Path) -> Path:
@@ -755,6 +779,7 @@ def _write_plan_result(
                 warnings=_command_warnings(),
             )
         )
+        _record_command_output(document_written=True)
         return
     redacted = is_redaction_enabled()
     if not redacted:
@@ -831,12 +856,140 @@ def _explicit_site_failure(
 
 
 def _manifest_failure(error: Exception, intent: PlanIntent) -> PlanBuildResult:
-    code = error.code if isinstance(error, ManifestSelectionError) else "content.other"
-    issue = ContentDiagnostic(code, getattr(error, "private_message", None) or str(error), "manifest")
+    if isinstance(error, ManifestSelectionError):
+        issue = ContentDiagnostic(error.code, getattr(error, "private_message", None) or str(error), "manifest")
+    elif isinstance(error, BrowseError):
+        issue = ContentDiagnostic(_browse_code(error), str(error), "manifest")
+    else:
+        issue = diagnostic_from_error(error, subject="manifest")
     return PlanBuildResult(
         status=PlanStatus.INVALID, executable=False, plan=None, intent=intent,
         diagnostics=(content_plan_diagnostic(issue),),
     )
+
+
+def _no_targeting_plan(intent: PlanIntent) -> PlanBuildResult:
+    return PlanBuildResult(
+        status=PlanStatus.INVALID,
+        executable=False,
+        plan=None,
+        diagnostics=(
+            PlanDiagnostic(
+                code="plan.targeting.required",
+                severity=DiagnosticSeverity.ERROR,
+                summary=(
+                    "Add `sites:` or `selector:` to the manifest, or "
+                    "pass `-l <key>=<value>`."
+                ),
+                detail=(
+                    "The manifest has no `sites:` or `selector:`. Pass "
+                    "`-l <key>=<value>` to build a plan."
+                ),
+            ),
+        ),
+        intent=intent,
+    )
+
+
+# Content inspection failures in the local workspace are content problems. A
+# content source, release or index failure is a source problem.
+_BROWSE_CONTENT_CODES = frozenset({
+    "file.invalid", "file.limit", "file.link", "file.missing", "file.unreadable", "manifest.invalid",
+    "path.alias", "path.invalid", "path.outside", "path.protected", "path.unreadable", "read.limit",
+    "scan.depth", "scan.limit", "workspace.missing",
+})
+_BROWSE_SOURCE_FAMILIES = frozenset({"github", "source", "index"})
+
+
+def _browse_code(error: BrowseError) -> str | None:
+    """Return the registered code for a content inspection failure, or None."""
+    code = error.diagnostic.code
+    if code.partition(".")[0] in _BROWSE_SOURCE_FAMILIES:
+        return SOURCE_UNAVAILABLE
+    return "content.other" if code in _BROWSE_CONTENT_CODES else None
+
+
+def _diagnosed(error: BaseException, *, reading_content: bool = False) -> bool:
+    """Whether an expected error has a registered diagnostic that describes it.
+
+    A JSON command writes its result document only for such an error. A usage
+    refusal, and any error without one, goes to stderr alone, as an unexpected
+    error does. `reading_content` admits the file, encoding and syntax errors
+    of a command reading its own Manifest, Site file or answers.
+    """
+    if isinstance(error, CommandOptionError):
+        return False
+    if isinstance(error, BrowseError):
+        return _browse_code(error) is not None
+    if isinstance(error, ArtifactError):
+        return is_source_code(error.code)
+    if isinstance(error, (
+        ManifestSelectionError, ContentError, NoTargetingError, MultipleSubscriptionSitesError,
+        ExecutionSettingError,
+    )):
+        return True
+    return reading_content and isinstance(error, (OSError, yaml.YAMLError, UnicodeError, json.JSONDecodeError))
+
+
+def _failure_plan(error: Exception, intent: PlanIntent) -> PlanBuildResult:
+    """Describe an expected error that stopped preparation as an invalid plan."""
+    for kind, code, summary, subject in (
+        (CompositionError, "composition.invalid", "Resource composition failed.", "composition"),
+        (ParameterSelectionError, "parameter-selection.invalid", "Parameter file selection failed.", "parameters"),
+    ):
+        if isinstance(error, kind):
+            result = _validation_failure_result([str(error)], intent=intent, code=code, summary=summary)
+            cause = content_plan_diagnostic(diagnostic_from_error(error, subject=subject))
+            return replace(result, diagnostics=(*result.diagnostics, cause))
+    if isinstance(error, MultipleSubscriptionSitesError):
+        return _validation_failure_result([str(error)], intent=intent)
+    if isinstance(error, NoTargetingError):
+        return _no_targeting_plan(intent)
+    if isinstance(error, (ExecutionSettingError, ArtifactError)):
+        code = EXECUTION_SETTING_INVALID if isinstance(error, ExecutionSettingError) else error.code
+        return PlanBuildResult(
+            status=PlanStatus.INVALID, executable=False, plan=None, intent=intent,
+            diagnostics=(PlanDiagnostic(
+                code=code, severity=DiagnosticSeverity.ERROR, summary=str(error), detail=_error_text(error),
+            ),),
+        )
+    return _manifest_failure(error, intent)
+
+
+def _write_failure_document(args: argparse.Namespace, error: Exception) -> None:
+    """Write the result document of a JSON command that an expected error stopped.
+
+    Writes nothing for other commands or plain output, for a usage refusal or
+    an error without a registered diagnostic, after the command wrote its
+    document, or once deployment started, because only the run result reports
+    what execution did.
+    """
+    output = _COMMAND_OUTPUT.get()
+    if (
+        args.command not in _RESULT_COMMANDS
+        or getattr(args, "output", "plain") != "json"
+        or not _diagnosed(error)
+        or (output is not None and (output.document_written or output.execution_started))
+    ):
+        return
+    _, projection = _output_settings(args)
+    if args.command == "validate":
+        if isinstance(error, ManifestSelectionError):
+            issue = ContentDiagnostic(error.code, _error_text(error), "manifest")
+        elif isinstance(error, BrowseError):
+            issue = ContentDiagnostic(_browse_code(error), _error_text(error), "manifest")
+        elif isinstance(error, ArtifactError):
+            issue = ContentDiagnostic(error.code, _error_text(error), "workspace")
+        else:
+            issue = diagnostic_from_error(error, subject="manifest")
+        _write_validation_result(ValidationResult((issue,), "incomplete"), json_output=True, projection=projection)
+        return
+    intent = PlanIntent.DESCRIBE if getattr(args, "describe", False) else PlanIntent.EXECUTABLE
+    failed = _failure_plan(error, intent)
+    if args.command == "plan":
+        _write_plan_result(failed, json_output=True, projection=projection)
+    else:
+        _write_run_result(preparation_failure_result(failed), json_output=True, projection=projection)
 
 
 def _explicit_site(
@@ -1241,6 +1394,11 @@ def cmd_inputs(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
 
 def cmd_plan(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
     """Validate and prepare a deployment plan without executing it."""
+    intent = (
+        PlanIntent.DESCRIBE
+        if getattr(args, "describe", False)
+        else PlanIntent.EXECUTABLE
+    )
     try:
         json_output, projection = _output_settings(args)
     except ValueError as error:
@@ -1252,19 +1410,18 @@ def cmd_plan(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         if not json_output:
             _write_manifest_error(error)
             return 1
-        result = _manifest_failure(error, PlanIntent.EXECUTABLE)
+        if not _diagnosed(error):
+            raise
+        result = _manifest_failure(error, intent)
         _write_plan_result(result, json_output=json_output, projection=projection)
         return 1
 
     selector = getattr(args, "selector", None)
-    intent = (
-        PlanIntent.DESCRIBE
-        if getattr(args, "describe", False)
-        else PlanIntent.EXECUTABLE
-    )
     try:
         explicit_site = _explicit_site(args, manifest_path, orchestrator)
     except (OSError, ValueError, yaml.YAMLError) as error:
+        if json_output and not _diagnosed(error, reading_content=True):
+            raise
         result = _explicit_site_failure(args, error, intent=intent)
         _write_plan_result(result, json_output=json_output, projection=projection)
         return 130 if _is_cancelled_read(error) else 1
@@ -1289,28 +1446,11 @@ def cmd_plan(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
             else report_parameter_selection_error(error)
         )
         print(f"\nError: {_multiline_text(detail)}\n", file=sys.stderr)
-        return 1
+        if not json_output:
+            return 1
+        result = _failure_plan(error, intent)
     except NoTargetingError:
-        result = PlanBuildResult(
-            status=PlanStatus.INVALID,
-            executable=False,
-            plan=None,
-            diagnostics=(
-                PlanDiagnostic(
-                    code="plan.targeting.required",
-                    severity=DiagnosticSeverity.ERROR,
-                    summary=(
-                        "Add `sites:` or `selector:` to the manifest, or "
-                        "pass `-l <key>=<value>`."
-                    ),
-                    detail=(
-                        "The manifest has no `sites:` or `selector:`. Pass "
-                        "`-l <key>=<value>` to build a plan."
-                    ),
-                ),
-            ),
-            intent=intent,
-        )
+        result = _no_targeting_plan(intent)
     except MultipleSubscriptionSitesError as error:
         result = _validation_failure_result(
             [str(error)],
@@ -1397,6 +1537,8 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         if not json_output:
             _write_manifest_error(error)
             return 1
+        if not _diagnosed(error):
+            raise
         result = preparation_failure_result(_manifest_failure(error, PlanIntent.EXECUTABLE))
         _write_run_result(result, json_output=json_output, projection=projection)
         return result.exit_code
@@ -1404,6 +1546,8 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
     try:
         explicit_site = _explicit_site(args, manifest_path, orchestrator)
     except (OSError, ValueError, yaml.YAMLError) as error:
+        if json_output and not _diagnosed(error, reading_content=True):
+            raise
         if _is_cancelled_read(error):
             failed = _explicit_site_failure(args, error, intent=PlanIntent.EXECUTABLE)
             result = RunResult.from_sites(
@@ -1420,8 +1564,8 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         print(f"Error: {_multiline_text(_guided_error_detail(error))}", file=sys.stderr)
         return 1
 
-    restore_signal_handler: Callable[[], None] | None = None
-    execution_started = False
+    # Preparation: everything that can refuse the deployment before anything
+    # is submitted. Its expected errors produce an invalid result.
     try:
         _progress(args)(ProgressEvent(
             kind=ProgressEventKind.PHASE_STARTED, phase=ProgressPhase.PREPARATION,
@@ -1437,6 +1581,7 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
             )
         if not prepared.executable:
             raise PlanNotExecutableError(prepared)
+        orchestrator.check_execution(prepared)
         if not getattr(args, "yes", False) and prepared.plan.targets:
             _require_interactive_deployment(args)
             rendered = render_plain_plan(
@@ -1455,29 +1600,30 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         revalidate = getattr(args, "revalidate_content", None)
         if revalidate is not None:
             revalidate()
-        stop_requested = threading.Event()
-        restore_signal_handler = _install_stop_handler(stop_requested)
-        execution_started = True
-        result = orchestrator.execute_plan(
-            prepared,
-            progress=_progress(args),
-            stop_requested=stop_requested,
-        )
     except KeyboardInterrupt:
-        print(
-            "Execution was interrupted. Inspect the Sites before retrying."
-            if execution_started else "Deployment cancelled. No operations were submitted.",
-            file=sys.stderr,
-        )
+        print("Deployment cancelled. No operations were submitted.", file=sys.stderr)
         return 130
-    except (CompositionError, ParameterSelectionError) as e:
-        detail = (
-            report_composition_error(e)
-            if isinstance(e, CompositionError)
-            else report_parameter_selection_error(e)
-        )
+    except (
+        CompositionError, ParameterSelectionError, MultipleSubscriptionSitesError, ExecutionSettingError,
+    ) as e:
+        if isinstance(e, MultipleSubscriptionSitesError):
+            detail = (
+                "Only one Site without a resource group is allowed per subscription."
+                if is_redaction_enabled()
+                else str(e)
+            )
+        elif isinstance(e, CompositionError):
+            detail = report_composition_error(e)
+        elif isinstance(e, ParameterSelectionError):
+            detail = report_parameter_selection_error(e)
+        else:
+            detail = str(e)
         print(f"\nError: {_multiline_text(detail)}\n", file=sys.stderr)
-        return 1
+        if not json_output:
+            return 1
+        result = preparation_failure_result(_failure_plan(e, PlanIntent.EXECUTABLE))
+        _write_run_result(result, json_output=True, projection=projection)
+        return result.exit_code
     except PlanNotExecutableError as e:
         if json_output:
             result = preparation_failure_result(e.result)
@@ -1490,27 +1636,28 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         )
         return 1
     except ArtifactError as error:
-        failed = PlanBuildResult(
-            status=PlanStatus.INVALID, executable=False, plan=None,
-            diagnostics=(PlanDiagnostic(
-                code=error.code, severity=DiagnosticSeverity.ERROR, summary=str(error),
-            ),),
-            intent=PlanIntent.EXECUTABLE,
-        )
-        result = preparation_failure_result(failed)
+        if json_output and not _diagnosed(error):
+            raise
+        result = preparation_failure_result(_failure_plan(error, PlanIntent.EXECUTABLE))
         _write_run_result(result, json_output=json_output, projection=projection)
         return result.exit_code
-    except MultipleSubscriptionSitesError as e:
-        detail = (
-            "Only one Site without a resource group is allowed per subscription."
-            if is_redaction_enabled()
-            else str(e)
+
+    # Execution: from here only the run result reports what happened. An error
+    # that escapes it writes no result, because work may have been submitted.
+    stop_requested = threading.Event()
+    restore_signal_handler = _install_stop_handler(stop_requested)
+    _record_command_output(execution_started=True)
+    try:
+        result = orchestrator.execute_plan(
+            prepared,
+            progress=_progress(args),
+            stop_requested=stop_requested,
         )
-        print(f"\nError: {_multiline_text(detail)}\n", file=sys.stderr)
-        return 1
+    except KeyboardInterrupt:
+        print("Execution was interrupted. Inspect the Sites before retrying.", file=sys.stderr)
+        return 130
     finally:
-        if restore_signal_handler is not None:
-            restore_signal_handler()
+        restore_signal_handler()
 
     _write_run_result(result, json_output=json_output, projection=projection)
     return result.exit_code
@@ -1527,11 +1674,28 @@ def _write_run_result(
             serialize_run_json(result, projection, engine_version=__version__, warnings=_command_warnings()),
             end="",
         )
+        _record_command_output(document_written=True)
     else:
         print(
             render_plain_run(result, redacted=is_redaction_enabled()),
             end="",
         )
+
+
+def _write_validation_result(
+    result: ValidationResult,
+    *,
+    json_output: bool,
+    projection: PlanProjection,
+) -> None:
+    if json_output:
+        print(serialize_validation_json(
+            result, projection, engine_version=__version__, warnings=_command_warnings(),
+        ), end="")
+        _record_command_output(document_written=True)
+    else:
+        print(render_plain_validation(result, redacted=is_redaction_enabled()),
+              file=sys.stderr if result.exit_code else sys.stdout, end="")
 
 
 def _note_superseded_verbose(
@@ -1572,13 +1736,19 @@ def cmd_validate(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         if not json_output:
             _write_manifest_error(error)
             return 1
-        code = error.code if isinstance(error, ManifestSelectionError) else "content.other"
+        if not _diagnosed(error):
+            raise
+        code = error.code if isinstance(error, ManifestSelectionError) else _browse_code(error)
         result = ValidationResult((ContentDiagnostic(code, str(error), "manifest"),), "incomplete")
     except (ValueError, OSError, yaml.YAMLError) as error:
+        if json_output and not _diagnosed(error, reading_content=True):
+            raise
         issue = diagnostic_from_error(
             error, subject="site" if getattr(args, "site_file", None) else "manifest", source=manifest_path,
         )
-        if isinstance(error, (ResourceReadError, ResourceInputError)):
+        if isinstance(error, ArtifactError):
+            issue = ContentDiagnostic(error.code, _error_text(error), "workspace")
+        elif isinstance(error, (ResourceReadError, ResourceInputError)):
             issue = replace(issue, code=error.code)
         elif isinstance(error, ExplicitSiteConflict):
             issue = replace(issue, code="plan.targeting.conflict")
@@ -1590,13 +1760,7 @@ def cmd_validate(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
     else:
         site_options = {"sites": [explicit_site]} if explicit_site is not None else {}
         result = orchestrator.validate(manifest_path, selector=selector, manifest=manifest, **site_options)
-    if json_output:
-        print(serialize_validation_json(
-            result, projection, engine_version=__version__, warnings=_command_warnings(),
-        ), end="")
-    else:
-        print(render_plain_validation(result, redacted=is_redaction_enabled()),
-              file=sys.stderr if result.exit_code else sys.stdout, end="")
+    _write_validation_result(result, json_output=json_output, projection=projection)
     if not json_output and not result.exit_code and result.target_resolution == "not-requested":
         print(
             "  Note: library manifest (no `sites:` or `selector:`). "
@@ -2709,53 +2873,55 @@ def main() -> None:
             print(f"Error: {error}", file=sys.stderr)
             sys.exit(1)
     command_invoked = False
-    try:
-        with _recording_command_warnings(), open_command_context(**_context_options(args)) as context:
-            args.workspace = context.workspace
-            binding = context.package.bind(args.manifest) if context.package is not None else None
-            args.package_binding = binding
-            args.revalidate_content = context.revalidate
-            if (context.project is not None or context.source is not None) and args.command != "sites":
-                selected = context.source or (context.pin.selection if context.pin is not None else None)
-                if selected is not None:
-                    if is_redaction_enabled():
-                        print("Source: verified workspace.", file=sys.stderr)
+    with _recording_command_output():
+        try:
+            with open_command_context(**_context_options(args)) as context:
+                args.workspace = context.workspace
+                binding = context.package.bind(args.manifest) if context.package is not None else None
+                args.package_binding = binding
+                args.revalidate_content = context.revalidate
+                if (context.project is not None or context.source is not None) and args.command != "sites":
+                    selected = context.source or (context.pin.selection if context.pin is not None else None)
+                    if selected is not None:
+                        if is_redaction_enabled():
+                            print("Source: verified workspace.", file=sys.stderr)
+                        else:
+                            print(
+                                f"Source: {_content_text(selected.source.reference)} "
+                                f"@ {_content_text(selected.source.release)}, "
+                                f"workspace {_content_text(selected.entry.workspace)} (verified package)",
+                                file=sys.stderr,
+                            )
                     else:
-                        print(
-                            f"Source: {_content_text(selected.source.reference)} "
-                            f"@ {_content_text(selected.source.release)}, "
-                            f"workspace {_content_text(selected.entry.workspace)} (verified package)",
-                            file=sys.stderr,
-                        )
-                else:
-                    print("Source: local workspace override. Operator configuration comes from the project.",
-                          file=sys.stderr)
-            options: dict[str, Any] = {}
-            if context.project is not None or context.package is not None:
-                options["site_config_root"] = context.site_root
-            if binding is not None:
-                options["materialized_package"] = binding
-            orchestrator = Orchestrator(
-                workspace=context.workspace,
-                extra_trusted_sites_dirs=extra_sites_dirs, **options,
+                        print("Source: local workspace override. Operator configuration comes from the project.",
+                              file=sys.stderr)
+                options: dict[str, Any] = {}
+                if context.project is not None or context.package is not None:
+                    options["site_config_root"] = context.site_root
+                if binding is not None:
+                    options["materialized_package"] = binding
+                orchestrator = Orchestrator(
+                    workspace=context.workspace,
+                    extra_trusted_sites_dirs=extra_sites_dirs, **options,
+                )
+                command_invoked = True
+                exit_code = commands[args.command](args, orchestrator)
+        except KeyboardInterrupt:
+            print(
+                "Deployment cancelled. No operations were submitted."
+                if args.command == "deploy" and not command_invoked
+                else "Command interrupted. Inspect any changes before retrying.",
+                file=sys.stderr,
             )
-            command_invoked = True
-            exit_code = commands[args.command](args, orchestrator)
-    except KeyboardInterrupt:
-        print(
-            "Deployment cancelled. No operations were submitted."
-            if args.command == "deploy" and not command_invoked
-            else "Command interrupted. Inspect any changes before retrying.",
-            file=sys.stderr,
-        )
-        exit_code = 130
-    except (FileNotFoundError, ValueError) as error:
-        detail = _error_text(error) if isinstance(error, ArtifactError) or not is_redaction_enabled() else "Command preparation failed."
-        print(f"Error: {_multiline_text(detail)}", file=sys.stderr)
-        if isinstance(error, ManifestSelectionError) and not is_redaction_enabled():
-            for choice in error.paths:
-                print(f"Explicit path: {_content_text(explicit_manifest_reference(choice))}", file=sys.stderr)
-        exit_code = 1
+            exit_code = 130
+        except (FileNotFoundError, ValueError) as error:
+            detail = _error_text(error) if isinstance(error, ArtifactError) or not is_redaction_enabled() else "Command preparation failed."
+            print(f"Error: {_multiline_text(detail)}", file=sys.stderr)
+            if isinstance(error, ManifestSelectionError) and not is_redaction_enabled():
+                for choice in error.paths:
+                    print(f"Explicit path: {_content_text(explicit_manifest_reference(choice))}", file=sys.stderr)
+            _write_failure_document(args, error)
+            exit_code = 1
     sys.exit(exit_code)
 
 

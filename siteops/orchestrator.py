@@ -58,18 +58,24 @@ from siteops.diagnostics import (
     warn,
 )
 from siteops.executor import (
+    ARC_PROXY_MAX_PORT_RETRIES,
+    ARC_PROXY_STARTUP_WAIT,
     AZURE_CLI_INSTALL_URL,
     CONNECTEDK8S_INSTALL_COMMAND,
     HTTPS_URL_PATTERN,
+    WAIT_MAX_CONSECUTIVE_ERRORS,
     AzCliExecutor,
     AzureCliExtensionStatus,
     DeploymentResult,
+    ExecutionSettingError,
     KubectlResult,
     WaitResult,
     probe_azure_cli_extension,
 )
 from siteops.models import (
     CONDITION_PATTERN,
+    SITE_PARAMETERS_PATTERN,
+    SITE_PROPERTIES_PATTERN,
     AnyCondition,
     ArmTagCondition,
     DeploymentStep,
@@ -87,8 +93,11 @@ from siteops.models import (
     _normalize_site_identifier,
     _read_manifest_spec,
     _validate_resource,
+    check_site_references,
     format_when_condition,
     parse_selector,
+    property_path_segments,
+    read_property_path,
 )
 from siteops.planning import (
     STEP_OUTPUT_PATTERN,
@@ -223,20 +232,87 @@ def _cache_state_digest(value: Any) -> str:
 # template reads as a mistyped one.
 _MALFORMED_TEMPLATE_PATTERN = re.compile(r"(?<!\{)\{\s*(?:site|steps)\.[^{}]*\}\}")
 
-# Pattern for {{ site.properties.<path> }}
-# Supports nested paths and array indices like: site.properties.endpoints[0].host
-SITE_PROPERTIES_PATTERN = re.compile(r"\{\{\s*site\.properties\.([a-zA-Z0-9_.\[\]]+)\s*\}\}")
-
-# Pattern for {{ site.parameters.<path> }}
-# Supports nested paths like: site.parameters.brokerConfig.memoryProfile
-SITE_PARAMETERS_PATTERN = re.compile(r"\{\{\s*site\.parameters\.([a-zA-Z0-9_.\[\]]+)\s*\}\}")
 UNRESOLVED_SITE_TEMPLATE_PATTERN = re.compile(r"\{\{\s*site\.")
 OPTIONAL_LABEL_VALUE_PATTERN = re.compile(
     r"\{\{\s*site\.labels\.([A-Za-z_][A-Za-z0-9_-]*)\?\s*\}\}"
 )
-FOR_EACH_SITE_PROPERTY_PATTERN = re.compile(
-    r"^\{\{\s*site\.properties\.([a-zA-Z0-9_.\[\]-]+)\s*\}\}$"
-)
+
+# Bounds on the data a parameter file may hold. Plan resolves it recursively, and shipped files
+# nest about a dozen levels with fewer than a hundred values.
+_PARAMETER_MAX_DEPTH = 100
+_PARAMETER_MAX_VALUES = 1_000_000
+_WALK_END = object()
+# Every container the YAML loader builds: mappings, sequences, and the tuples and sets that the
+# `!!pairs`, `!!omap` and `!!set` tags produce.
+_PARAMETER_CONTAINERS = (dict, list, tuple, set, frozenset)
+
+
+def _parameter_data_problem(value: Any, *, references: bool = False) -> str | None:
+    """Describe why parameter file data cannot be planned, or with `references`, its first
+    unreadable Site reference.
+
+    The walk is iterative and scans each distinct container once, so an alias cycle, deep
+    nesting or an alias expansion that multiplies the data is reported rather than exhausting
+    the stack or the plan.
+    """
+    def children(container: Any) -> Iterator[Any]:
+        if isinstance(container, dict):
+            return iter([*container.keys(), *container.values()])
+        if isinstance(container, (set, frozenset)):
+            # Strings are the only members a reference check reports on, so visit them in sorted
+            # order to report the same one every run. Other members are never formatted.
+            strings = sorted(member for member in container if isinstance(member, str))
+            return iter([*strings, *(member for member in container if not isinstance(member, str))])
+        return iter(container)
+
+    if not isinstance(value, _PARAMETER_CONTAINERS):
+        value = [value]
+    # Each frame is [container, remaining children, values in its expanded subtree so far, levels of
+    # containers below it so far]. A finished container keeps its expanded size and its height, the
+    # levels of containers in its subtree counting itself, so a reused alias is counted in full.
+    finished: dict[int, tuple[int, int]] = {}
+    active = {id(value)}
+    stack: list[list[Any]] = [[value, children(value), 1, 0]]
+    total = 1
+    while stack:
+        frame = stack[-1]
+        item = next(frame[1], _WALK_END)
+        if item is _WALK_END:
+            stack.pop()
+            active.discard(id(frame[0]))
+            finished[id(frame[0])] = (frame[2], frame[3] + 1)
+            if stack:
+                stack[-1][2] += frame[2]
+                stack[-1][3] = max(stack[-1][3], frame[3] + 1)
+            continue
+        if isinstance(item, _PARAMETER_CONTAINERS):
+            if id(item) in active:
+                return "it refers to itself through a YAML alias."
+            if id(item) in finished:
+                size, height = finished[id(item)]
+                if len(stack) + height > _PARAMETER_MAX_DEPTH:
+                    return f"it nests deeper than {_PARAMETER_MAX_DEPTH} levels."
+                frame[2] += size
+                frame[3] = max(frame[3], height)
+                total += size
+            elif len(stack) >= _PARAMETER_MAX_DEPTH:
+                return f"it nests deeper than {_PARAMETER_MAX_DEPTH} levels."
+            else:
+                active.add(id(item))
+                stack.append([item, children(item), 1, 0])
+                total += 1
+        else:
+            if references and isinstance(item, str):
+                try:
+                    check_site_references(item)
+                except ValueError as error:
+                    return str(error)
+            frame[2] += 1
+            total += 1
+        if total > _PARAMETER_MAX_VALUES:
+            return f"it holds more than {_PARAMETER_MAX_VALUES:,} values once YAML aliases are expanded."
+    return None
+
 
 # Result type that can be a deployment, kubectl, or wait result
 StepResult = DeploymentResult | KubectlResult | WaitResult
@@ -440,6 +516,58 @@ def _reportable_subscription(sub_id: str) -> str:
     placeholder would not.
     """
     return scrub_for_output(f"{sub_id[:8]}...") or ""
+
+
+# The environment settings each kind of operation reads when it runs, in the
+# order a refusal names them.
+_EXECUTION_SETTINGS = (
+    (OperationKind.KUBECTL, ARC_PROXY_STARTUP_WAIT),
+    (OperationKind.KUBECTL, ARC_PROXY_MAX_PORT_RETRIES),
+    (OperationKind.WAIT, WAIT_MAX_CONSECUTIVE_ERRORS),
+)
+
+
+def _check_execution(plan: DeploymentPlan, *, read_settings: bool) -> None:
+    """Refuse a prepared plan that would fail only after work was submitted.
+
+    Raises `MultipleSubscriptionSitesError` when two subscription-level Sites
+    share a subscription, and `ExecutionSettingError` when an environment
+    setting that an operation to execute reads is unusable. Either is raised
+    before any provider is called, so a deployment that would otherwise fail
+    part way changes nothing.
+    """
+    subscription_targets: dict[str, PreparedTarget] = {}
+    for target in plan.targets:
+        if target.kind is not TargetKind.SUBSCRIPTION:
+            continue
+        existing = subscription_targets.get(target.subscription)
+        if existing is not None:
+            names = f"{existing.name}, {target.name}"
+            raise MultipleSubscriptionSitesError(
+                f"Subscription "
+                f"'{_reportable_subscription(target.subscription)}' "
+                f"has multiple subscription-level Sites: {names}. "
+                "Only one subscription-level Site per subscription "
+                "is allowed."
+            )
+        subscription_targets[target.subscription] = target
+    if not read_settings:
+        return
+    kinds = {
+        operation.kind
+        for target in plan.targets
+        for operation in target.operations
+        if operation.disposition is PlanDisposition.EXECUTE
+    }
+    problems = []
+    for kind, setting in _EXECUTION_SETTINGS:
+        if kind in kinds:
+            try:
+                setting.value()
+            except ExecutionSettingError as error:
+                problems.append(str(error))
+    if problems:
+        raise ExecutionSettingError(" ".join(problems))
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -2102,11 +2230,17 @@ class Orchestrator:
             logger.warning("Parameter file not found." if is_redaction_enabled() else f"Parameter file not found: {path}")
             return {}
 
-        with open(path, "r", encoding="utf-8") as f:
-            if path.suffix == ".json":
-                result = json.load(f, object_pairs_hook=_reject_duplicate_json_keys)
-            else:
-                result = yamlio.load(f)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                if path.suffix == ".json":
+                    result = json.load(f, object_pairs_hook=_reject_duplicate_json_keys)
+                else:
+                    result = yamlio.load(f)
+        except RecursionError:
+            raise ContentError(
+                f"Parameter file '{path}' cannot be read: it nests deeper than {_PARAMETER_MAX_DEPTH} levels.",
+                subject="parameters", source=path,
+            ) from None
         if result is None:
             result = {}
         if not isinstance(result, dict):
@@ -2114,6 +2248,9 @@ class Orchestrator:
                 f"Parameter file '{path}' must contain a mapping.",
                 code="content.invalid-type", subject="parameters", source=path,
             )
+        problem = _parameter_data_problem(result)
+        if problem is not None:
+            raise ContentError(f"Parameter file '{path}' cannot be read: {problem}", subject="parameters", source=path)
 
         with self._params_cache_lock:
             self._params_cache[path] = result
@@ -2271,38 +2408,13 @@ class Orchestrator:
             path: Dotted path with optional [N] indices
 
         Returns:
-            Resolved value or None if path doesn't exist
+            Resolved value, or None if the path is malformed or does not exist
         """
-
-        # Split path into segments, handling array notation
-        # e.g., "endpoints[0].host" -> ["endpoints", "[0]", "host"]
-        segments = re.split(r"\.(?![^\[]*\])", path)
-
-        current = obj
-        for segment in segments:
-            if current is None:
-                return None
-
-            # Check for array index notation: "name[0]" or just "[0]"
-            array_match = re.match(r"^([a-zA-Z0-9_]*)\[(\d+)\]$", segment)
-            if array_match:
-                key = array_match.group(1)
-                index = int(array_match.group(2))
-
-                if key:
-                    if not isinstance(current, dict) or key not in current:
-                        return None
-                    current = current[key]
-
-                if not isinstance(current, list) or index >= len(current):
-                    return None
-                current = current[index]
-            else:
-                if not isinstance(current, dict) or segment not in current:
-                    return None
-                current = current[segment]
-
-        return current
+        try:
+            segments = property_path_segments(path)
+        except ValueError:
+            return None
+        return read_property_path(obj, segments)
 
     @staticmethod
     def _require_selected_parameter_file(
@@ -2447,35 +2559,13 @@ class Orchestrator:
         path: str,
     ) -> tuple[bool, Any]:
         """Resolve a property path while distinguishing absent from null."""
-        segments = re.split(r"\.(?![^\[]*\])", path)
+        try:
+            segments = property_path_segments(path)
+        except ValueError as error:
+            raise ParameterSelectionError(str(error)) from None
         current = obj
         traversed: list[str] = []
-        for segment in segments:
-            array_match = re.match(r"^([a-zA-Z0-9_-]*)\[(\d+)\]$", segment)
-            if array_match:
-                key = array_match.group(1)
-                index = int(array_match.group(2))
-                if key:
-                    if not isinstance(current, dict):
-                        parent = ".".join(traversed) or "properties"
-                        raise ParameterSelectionError(
-                            f"site.properties.{parent} must be a mapping to "
-                            f"resolve site.properties.{path}, got "
-                            f"{type(current).__name__}."
-                        )
-                    if key not in current:
-                        return False, None
-                    current = current[key]
-                    traversed.append(key)
-                if not isinstance(current, list) or index >= len(current):
-                    parent = ".".join(traversed) or "properties"
-                    raise ParameterSelectionError(
-                        f"site.properties.{parent} must be a list containing "
-                        f"index {index} to resolve site.properties.{path}."
-                    )
-                current = current[index]
-                traversed.append(f"[{index}]")
-                continue
+        for key, index in segments:
             if not isinstance(current, dict):
                 parent = ".".join(traversed) or "properties"
                 raise ParameterSelectionError(
@@ -2483,10 +2573,19 @@ class Orchestrator:
                     f"site.properties.{path}, got "
                     f"{type(current).__name__}."
                 )
-            if segment not in current:
+            if key not in current:
                 return False, None
-            current = current[segment]
-            traversed.append(segment)
+            current = current[key]
+            traversed.append(key)
+            if index is None:
+                continue
+            if not isinstance(current, list) or index >= len(current):
+                raise ParameterSelectionError(
+                    f"site.properties.{'.'.join(traversed)} must be a list containing "
+                    f"index {index} to resolve site.properties.{path}."
+                )
+            current = current[index]
+            traversed[-1] = f"{key}[{index}]"
         return True, current
 
     def _expand_manifest_parameter_source(
@@ -2518,7 +2617,7 @@ class Orchestrator:
             )
             return [(resolved, source.collections)]
 
-        match = FOR_EACH_SITE_PROPERTY_PATTERN.fullmatch(source.for_each)
+        match = SITE_PROPERTIES_PATTERN.fullmatch(source.for_each)
         if not match:
             raise ParameterSelectionError(
                 f"Manifest parameter source '{source.path}' declares forEach "
@@ -3553,13 +3652,20 @@ class Orchestrator:
                             source_error = True
                             continue
                         try:
-                            self.load_parameters(full_path)
+                            params = self.load_parameters(full_path)
                         except (ValueError, OSError, yaml.YAMLError) as e:
                             errors = errors.error(
                                 e, source=full_path, subject="parameters", detail=(
                                 f"Invalid manifest parameter file "
                                 f"{resolved}: {e}"
                                 ),
+                            )
+                            source_error = True
+                            continue
+                        malformed = _parameter_data_problem(params, references=True)
+                        if malformed is not None:
+                            errors = errors.add(
+                                f"Invalid manifest parameter file {resolved}: {malformed}", subject="parameters",
                             )
                             source_error = True
                 if source_error:
@@ -3599,11 +3705,17 @@ class Orchestrator:
                     )
                 else:
                     try:
-                        self.load_parameters(full_path)
+                        params = self.load_parameters(full_path)
                     except (ValueError, OSError, yaml.YAMLError) as e:
                         errors = errors.error(
                             e, source=full_path, subject="parameters",
                             detail=f"Invalid manifest parameter file {raw_path}: {e}",
+                        )
+                        continue
+                    malformed = _parameter_data_problem(params, references=True)
+                    if malformed is not None:
+                        errors = errors.add(
+                            f"Invalid manifest parameter file {raw_path}: {malformed}", subject="parameters",
                         )
 
         # Build step name lookup for output reference validation
@@ -3740,6 +3852,12 @@ class Orchestrator:
                                         label="Step parameter file",
                                     )
                                 )
+                                malformed = _parameter_data_problem(params, references=True)
+                                if malformed is not None:
+                                    errors = errors.add(
+                                        f"Invalid parameter file {resolved}: {malformed}", subject="parameters",
+                                    )
+                                    continue
                                 errors = errors.extend(
                                     self._validate_output_references(
                                         params,
@@ -3773,6 +3891,12 @@ class Orchestrator:
                     else:
                         try:
                             params = self.load_parameters(full_path)
+                            malformed = _parameter_data_problem(params, references=True)
+                            if malformed is not None:
+                                errors = errors.add(
+                                    f"Invalid parameter file {param_path}: {malformed}", subject="parameters",
+                                )
+                                continue
 
                             # Validate step output references with auto-filter awareness
                             errors = errors.extend(
@@ -3889,7 +4013,7 @@ class Orchestrator:
                     else "manifest"
                 )
             else:
-                match = FOR_EACH_SITE_PROPERTY_PATTERN.fullmatch(
+                match = SITE_PROPERTIES_PATTERN.fullmatch(
                     source.for_each
                 )
                 property_path = match.group(1) if match else ""
@@ -6340,6 +6464,23 @@ class Orchestrator:
                         "package artifact."
                     )
 
+    def check_execution(self, result: PlanBuildResult) -> None:
+        """Refuse a prepared plan before anything is submitted.
+
+        `execute_plan` runs the same checks first. A caller that asks for
+        consent calls this before asking, so a refusal never follows consent.
+
+        Raises:
+            PlanNotExecutableError: The plan cannot execute.
+            MultipleSubscriptionSitesError: Two subscription-level Sites share
+                a subscription.
+            ExecutionSettingError: An environment setting that an operation
+                to execute reads is unusable. A preview reads none.
+        """
+        if not result.executable or result.plan is None:
+            raise PlanNotExecutableError(result)
+        _check_execution(result.plan, read_settings=not self.dry_run)
+
     def execute_plan(
         self,
         result: PlanBuildResult,
@@ -6355,6 +6496,7 @@ class Orchestrator:
         progress_owner = _ProgressOwner(progress)
         stop_requested = stop_requested if stop_requested is not None else threading.Event()
         try:
+            self.check_execution(result)
             self._validate_materialized_plan(plan)
             self._bind_plan_capabilities(plan)
             if not plan.targets:
@@ -6378,16 +6520,6 @@ class Orchestrator:
             resource_group_targets: list[PreparedTarget] = []
             for target in plan.targets:
                 if target.kind is TargetKind.SUBSCRIPTION:
-                    existing = subscription_targets.get(target.subscription)
-                    if existing is not None:
-                        names = f"{existing.name}, {target.name}"
-                        raise MultipleSubscriptionSitesError(
-                            f"Subscription "
-                            f"'{_reportable_subscription(target.subscription)}' "
-                            f"has multiple subscription-level Sites: {names}. "
-                            "Only one subscription-level Site per subscription "
-                            "is allowed."
-                        )
                     subscription_targets[target.subscription] = target
                 else:
                     resource_group_targets.append(target)

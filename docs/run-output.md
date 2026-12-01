@@ -159,12 +159,17 @@ Choose a compact JSON result suitable for publication:
 siteops -w <workspace> deploy <manifest> --yes --output json --projection publishable
 ```
 
-For execution results and expected preparation failures, JSON mode writes
-one JSON document to stdout. Progress, diagnostics, and logging use stderr,
-so a caller can parse stdout directly. Usage errors, such as omitting the
-Manifest argument, are reported on stderr without a result document.
-An expected lookup or content error after the command's content context is
-admitted produces an invalid result instead.
+For execution results and expected failures, JSON mode writes one JSON
+document to stdout. Progress, diagnostics, and logging use stderr, so a caller
+can parse stdout directly. Usage errors, such as omitting the Manifest
+argument, and option refusals are reported on stderr without a result
+document. An expected failure before execution, including a source, project
+pin, lookup, content or execution setting error, produces an invalid result
+instead, with a registered code such as `project.pin-missing` or
+`run.execution-setting-invalid`. A failure that no registered diagnostic
+describes writes no document, as an unexpected internal error does. Once
+execution starts, only the run result reports what it did. An error that
+escapes execution writes no document, because work may have been submitted.
 
 ```json
 {
@@ -441,7 +446,7 @@ default. A reusable Manifest without requested targeting is valid and reports
 Completed validation exits `0` for valid content and `1` for invalid content.
 Warnings alone do not invalidate it. `summary.diagnosticCount` counts records
 of all severities. Requested targeting reports `complete` or `incomplete`.
-Expected lookup and content failures after content admission produce an invalid
+Expected source, project pin, lookup and content failures produce an invalid
 document with diagnostic codes and registry guidance.
 
 JSON defaults to `local-private` for a private destination and `publishable`
@@ -451,7 +456,7 @@ excerpts. Privacy and option refusals exit `1` before content access, with
 stderr only. `--projection` requires `--output json`, and private JSON is
 refused while redaction is enabled.
 
-Usage errors exit `2` without a result. Failures before content admission,
-unexpected internal errors and interruption do not fabricate a completed
-`ValidationResult`. Interruption exits `130`. JSON stdout is separate from
-stderr logging and plain error guidance.
+Usage errors exit `2` without a result. Unexpected internal errors and
+interruption do not fabricate a completed `ValidationResult`. Interruption
+exits `130`. JSON stdout is separate from stderr logging and plain error
+guidance.

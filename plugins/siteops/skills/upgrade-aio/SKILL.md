@@ -1,25 +1,28 @@
 ---
 name: upgrade-aio
-description: Upgrade an existing Azure IoT Operations (AIO) installation to a newer AIO release with Site Ops, on one cluster or a fleet of saved Sites, by changing each Site's AIO release and running the aio-upgrade manifest. Use when the user asks to upgrade AIO or move it to a newer AIO release such as 2609. Do not use it for a new installation (use deploy-aio), to change AIO settings, or to update Site Ops itself (use install-siteops).
+description: Upgrade an existing Azure IoT Operations (AIO) installation to a newer AIO release with Site Ops and the aio-upgrade manifest, either one instance from its resource ID or saved Sites in a project. Use when the user asks to upgrade AIO or move it to a newer AIO release such as 2609. Do not use it for a new installation (use deploy-aio), to change AIO settings without an upgrade, or to update Site Ops itself (use install-siteops).
 ---
 
 # Upgrade Azure IoT Operations with Site Ops
 
-The `aio-upgrade` manifest updates the AIO Arc extensions to the AIO release
-that each Site selects with `properties.aioRelease`. It keeps their existing
-configuration, then deploys the resources that the new release requires. It
-does not reinstall AIO or migrate brokers, dataflow profiles or other
-instance children.
+The `aio-upgrade` manifest updates the AIO Arc extensions to the selected
+AIO release. It keeps their existing configuration, then deploys the
+resources that the new release requires. It does not reinstall AIO or
+migrate brokers, dataflow profiles or other instance children. It takes
+the target from each saved Site's `properties.aioRelease`, or from typed
+inputs for one existing instance.
 
 ## Stay on this path
 
 - Use `aio-upgrade` through Site Ops. Never run `aio-install` again to
   upgrade, and do not upgrade with other tools.
-- This skill changes the AIO release only. If the user wants to change AIO
-  settings, stop and explain that.
-- Upgrade only Sites the user names. Never select by a shared label.
-- Ask the user for their project directory. Never guess it or search the
-  disk for Site files.
+- This skill upgrades the AIO release. Add Arc extension settings only when
+  the user asks for them with the upgrade. For any other AIO change, stop
+  and explain that.
+- Upgrade only Sites or instances the user names. Never select by a shared
+  label.
+- When the user saved Sites in a project, ask for its directory. Never
+  guess it or search the disk for Site files.
 - Never run `plan` and `deploy` in the same turn. The user confirms the
   upgrade by replying in a new message after seeing the plan from step 4.
   Ask for that reply in plain text at the end of your reply, never through
@@ -45,14 +48,15 @@ gh --version
 siteops source list
 ```
 
-Use the approved source and release the Sites were installed from, or a
-newer release of the same source if the user wants a newer AIO release. The
+Use the approved source and release the installation came from, or a newer
+release of the same source if the user wants a newer AIO release. The
 deploy-aio skill describes how to choose them.
 
-## 2. Find the Sites
+## 2. Find the Sites or the instance
 
-Upgrades use saved Sites, because the AIO release is a Site setting. Ask
-whether the user saved a Site in a project.
+Ask whether the user saved the installation's Site in a project. Prefer a
+saved Site, because it keeps the installation's choices, such as a custom
+Site name.
 
 If they did, ask for the project directory if they have not named it, then
 list its Sites:
@@ -63,10 +67,12 @@ siteops --project "<project>" sites <site-name> --output yaml
 ```
 
 The `aioRelease` line under `properties` shows the AIO release the Site
-selects today.
+selects today. Show the user any extension settings the Site sets, including
+ones it inherits, such as `aioConfigurationOverrides` under `parameters`,
+because the upgrade applies them again.
 
-If they installed with a single command and saved no Site, there is no
-project to list yet. Find the cluster, then its AIO instance in the
+If they saved no Site, find the instance. Use the instance resource ID if
+the user gave it. Otherwise find the cluster, then its AIO instance in the
 cluster's resource group. Take the subscription ID and resource group from
 the cluster's resource ID:
 
@@ -76,13 +82,59 @@ az resource list --resource-type Microsoft.IoTOperations/instances --subscriptio
 ```
 
 Add `--subscription <subscription-ID>` to the cluster lookup when the user
-names a subscription. With several matches or none, ask the user. Site Ops
-names the instance after its Site with `-aio` added, so the Site
-name is the instance name without `-aio`. If the name does not end in
-`-aio`, Site Ops did not install it. Stop and explain that. Ask which AIO
-release the instance runs, and which optional inputs were used at
-installation, such as Secret Sync or cert-manager disabled. Step 3 saves a
-Site that describes this installation.
+names a subscription. With several matches or none, ask the user. Show the
+instance resource ID and ask the user to confirm it. Ask which AIO release
+the instance runs. Never guess it.
+
+Then check whether the release you chose in step 1 can upgrade an instance
+from typed inputs:
+
+```text
+siteops inputs aio-upgrade --source "<source>@<release>"
+```
+
+If it lists an `instance` input, use the typed route below. If it reports
+that the manifest has no typed input contract and the release is v1.0.0b7,
+use the saved Site route below with that release. For any other release
+without an `instance` input, stop and explain that this skill has not been
+checked against it: releases before v1.0.0b7 have no typed `aio-install`
+inputs to describe the installation with. Never choose a newer release only
+to get typed inputs.
+
+### Typed route
+
+The instance, its custom location and its Arc cluster must be in the same
+subscription and resource group. Planning reads all three and stops if they
+are not. Ask whether Scale Kit installed cert-manager on that cluster and
+manages it, as an installation with the default `enableCertManager` does.
+Never guess the answer.
+
+### Saved Site route
+
+This route saves a Site that describes the installation, then upgrades it
+like any saved Site. It needs the Arc cluster the instance runs on. Read it
+through the instance's custom location, even when you found the instance
+from a cluster, because one resource group can hold several clusters:
+
+```text
+az resource show --ids <instance-resource-ID> --query extendedLocation.name --output tsv
+az resource show --ids <custom-location-resource-ID> --query properties.hostResourceId --output tsv
+```
+
+The first command prints the custom location resource ID. Run the second
+with it to print the cluster resource ID. If you found the instance from a
+cluster and this is a different one, stop and explain that. Show the
+cluster resource ID and ask the user to confirm it. The cluster must be in
+the instance's subscription and resource group, because the saved Site
+places the instance in the cluster's resource group. If it is not, stop and
+explain that.
+
+Site Ops names the instance after its Site with `-aio` added, so the Site
+name is the instance name, the last part of the instance resource ID,
+without `-aio`. If the name does not end in `-aio`, Site Ops did not install
+it. Stop and explain that. Ask which optional inputs were used at
+installation, such as Secret Sync or cert-manager disabled. Step 3 saves
+the Site.
 
 ## 3. Choose the target AIO release
 
@@ -95,26 +147,39 @@ reinstall. AIO releases 2512 and 2602 are 1.2, 2603 to 2606 are 1.3, and
 user. If the move is not clearly supported, stop and point the user to
 [Upgrade Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-iot-ops/howto-upgrade).
 
-With the user's agreement, set the target in each Site file:
+For saved Sites, and with the user's agreement, set the target in each Site
+file:
 
 ```yaml
 properties:
   aioRelease: "2609"
 ```
 
-For an installation without a saved Site, ask before creating any
-directory. Site Ops creates neither the project directory nor its `sites`
-directory, for example `./factory/sites`. Then save the Site with the
-installation's optional inputs and the target AIO release:
+Do not deploy resource sets between this change and the end of the upgrade,
+because the Site now writes at the new release's API version.
+
+On the saved Site route, ask before creating any directory. Site Ops creates
+neither the project directory nor its `sites` directory, for example
+`./factory/sites`. Then save the Site with the installation's optional
+inputs and the target AIO release, and continue as for saved Sites:
 
 ```text
 siteops --project "<project>" inputs aio-install --source "<source>@<release>" --input "cluster=<cluster-resource-ID>" --input siteName=<site-name> --input aioRelease=<aio-release> --read-resources --save-site "<project>/sites/<site-name>.yaml"
 ```
 
-Do not deploy resource sets between this change and the end of the upgrade,
-because the Site now writes at the new release's API version.
+On the typed route, no file changes. The target and the cert-manager answer
+become typed inputs in step 4: `aioRelease`, and `enableCertManager=true`
+when Scale Kit manages cert-manager, or `false` when another owner does, so
+the upgrade leaves that extension alone. If the user asks for Arc extension
+settings with the upgrade, add each one as
+`--input "aioExtensionSettings=<key>=<value>"`, or with
+`secretStoreExtensionSettings`, or `certManagerExtensionSettings` when
+`enableCertManager=true`. Each key replaces the existing value. The
+contract check in step 2 lists every input.
 
 ## 4. Prepare and show the plan
+
+For saved Sites:
 
 ```text
 siteops --project "<project>" plan aio-upgrade --source "<source>@<release>" -l name=<site-name>
@@ -122,6 +187,18 @@ siteops --project "<project>" plan aio-upgrade --source "<source>@<release>" -l 
 
 For several Sites, list each name, such as
 `-l name=<site-name>,name=<other-site-name>`.
+
+On the typed route:
+
+```text
+siteops plan aio-upgrade --source "<source>@<release>" --input "instance=<instance-resource-ID>" --input aioRelease=<aio-release> --input enableCertManager=<true-or-false>
+```
+
+Add each extension setting from step 3 to that command. Planning reads the
+instance, its custom location and its cluster with the user's Azure CLI
+identity but changes nothing. The plan's Site name is the cluster's name in
+lowercase. When you found the instance from a cluster, check that this is
+the cluster the user named, and stop if it is not.
 
 Continue only when the plan prints `Executable: yes`. Summarize the plan
 with one line for each Site (name, resource group, region, current and
@@ -133,10 +210,15 @@ turn.
 ## 5. Upgrade after confirmation
 
 When the user's next message agrees to this plan, such as `deploy` or
-`yes`:
+`yes`, run the confirmed plan's command again with `deploy` in place of
+`plan`, keeping every option, and add `--yes`:
 
 ```text
 siteops --project "<project>" deploy aio-upgrade --source "<source>@<release>" -l name=<site-name> --yes
+```
+
+```text
+siteops deploy aio-upgrade --source "<source>@<release>" --input "instance=<instance-resource-ID>" --input aioRelease=<aio-release> --input enableCertManager=<true-or-false> --yes
 ```
 
 `--yes` carries the user's confirmation. If your shell tool returns before
@@ -153,8 +235,8 @@ cluster:
 az iot ops check --context "<kubeconfig-context>"
 ```
 
-If a Site selects resource sets, reapply them now that the upgrade is done.
-Prepare and show the plan:
+If a saved Site selects resource sets, reapply them now that the upgrade is
+done. Prepare and show the plan:
 
 ```text
 siteops --project "<project>" plan aio-resources --source "<source>@<release>" -l name=<site-name>
@@ -172,4 +254,5 @@ siteops --project "<project>" deploy aio-resources --source "<source>@<release>"
 
 - [AIO releases and upgrades](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/aio-releases.md#upgrading-an-existing-site)
 - [Upgrade operation guide](https://github.com/Azure/digital-ops-scale-kit/blob/main/workspaces/iot-operations/manifests/aio-upgrade/README.md)
+- [Upgrade an existing instance](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/guided-inputs.md#upgrade-an-existing-instance)
 - [Keep a Site for later](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/guided-inputs.md#keep-a-site-for-later)

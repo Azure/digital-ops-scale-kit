@@ -408,10 +408,31 @@ class TestWaitForCondition:
         assert result.success is False
         assert "consecutive" in result.error
 
+    def test_circuit_breaker_reads_its_limit_when_the_step_runs(self, tmp_workspace, monkeypatch):
+        monkeypatch.setenv("SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS", "2")
+        ex = self._executor(tmp_workspace)
+        with patch.object(ex, "_run_az", return_value=ToolCallResult(False, "", "status code: 503")) as poll:
+            with patch("siteops.executor.time.sleep"):
+                result = ex.wait_for_condition(_condition(), 600, 1, "sub", "step", "site")
+        assert result.success is False
+        assert "2 consecutive polling errors" in result.error
+        assert poll.call_count == 2
+
+    def test_an_unusable_breaker_limit_fails_the_step_before_polling(self, tmp_workspace, monkeypatch):
+        monkeypatch.setenv("SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS", "ten")
+        ex = self._executor(tmp_workspace)
+        with patch.object(ex, "_run_az", side_effect=AssertionError("must not poll")):
+            result = ex.wait_for_condition(_condition(), 600, 1, "sub", "step", "site")
+        assert result.success is False
+        assert result.error == (
+            "SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS must be a whole number of polling errors "
+            "from 1 to 999999999. Correct it, or unset it to use the default of 10."
+        )
+
     def test_transient_errors_reset_on_success(self, tmp_workspace):
         # A run of transient errors shorter than the breaker, then satisfied.
         ex = self._executor(tmp_workspace)
-        responses = [ToolCallResult(False, "", "status code: 503")] * (WAIT_MAX_CONSECUTIVE_ERRORS - 1)
+        responses = [ToolCallResult(False, "", "status code: 503")] * (WAIT_MAX_CONSECUTIVE_ERRORS.default - 1)
         responses.append(ToolCallResult(True, _tags_json("succeeded"), ""))
         with patch.object(ex, "_run_az", side_effect=responses):
             with patch("siteops.executor.time.sleep"):

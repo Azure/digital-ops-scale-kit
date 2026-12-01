@@ -2,11 +2,25 @@
 
 Use a diagnostic code to identify the next action without publishing Site values,
 paths or provider messages. Validate the same Manifest locally for file and line
-details:
+details of a content diagnostic:
 
 ```bash
-siteops -w <workspace> validate <manifest>
+siteops -w <workspace> validate <manifest> -l <key>=<value>
 ```
+
+Validation reads no Azure resources and prepares no operations, so the guidance
+of a targeting, resource read or preparation diagnostic names the `plan` command
+that repeats its stage instead.
+
+The command a guidance names reaches the same content and Sites only with the
+options that chose them. Keep `-w`, `--project`, `--extra-sites-dir`,
+`--approved-source`, `--trust-policy` and `--trusted-root` before the command,
+and `--source`, `--offline-content`, `-l`, `--site-file`, `--input` and
+`--input-file` after it. Leave out the options the named command does not
+accept: `--yes`, which only `deploy` accepts, and for `validate` also `-p` and
+`--describe`. For example, after
+`siteops --project ops deploy aio-install -l site=munich --yes` reports a
+preparation diagnostic, run `siteops --project ops plan aio-install -l site=munich`.
 
 In CI, request `--output json --projection publishable`. Validation emits a
 `ValidationResult`. Planning and deployment retain their own document kinds and
@@ -150,6 +164,29 @@ folder that redaction withholds, run the same command locally with
 when no Site Ops command is running, because temporary deployment files can
 hold resolved parameter values.
 
+## warning.arc-proxy-stop-forced
+
+A kubectl step's Arc proxy did not stop on request as the step ended, so Site
+Ops tried to end the `az connectedk8s proxy` process it started, then observed
+that this process exited. The message on stderr says what Site Ops observed:
+whether its request to stop reached the proxy, and whether Site Ops ended the
+process or the process exited after Site Ops could not end it. Site Ops
+observes only that process. A process the proxy started, such as the one that
+holds the connection, can still be running, holding a local port and a
+connection to the cluster. When no Site Ops command is running, look for one
+and stop it. The step's outcome is unchanged. A local run names the cluster on
+stderr. Redacted output names no cluster.
+
+## warning.arc-proxy-exit-unconfirmed
+
+Site Ops could not confirm that a kubectl step's Arc proxy exited. Either the
+`az connectedk8s proxy` process it started outlived the forced stop, or the
+request to stop it failed.
+That process may still be running, holding a local port and a connection to
+the cluster. When no Site Ops command is running, find it and stop it, with any
+process it started. A local run names the cluster on stderr. The step's
+outcome is unchanged.
+
 ## Existing preparation diagnostics
 
 Existing `plan.*`, `run.*`, `site.invalid`, `inputs.invalid`,
@@ -160,15 +197,24 @@ requirements, `siteops browse` for Manifest selection, and
 
 ## plan.diagnostic
 ## run.diagnostic
+
+Inspect the detailed error locally and correct the reported problem.
+
+## plan.validation-failed
+## run.validation-failed
+
+Validate the Manifest locally for the file and line, correct the content, and
+plan again.
+
 ## plan.composition-invalid
 ## plan.operation-preparation-failed
 ## plan.parameter-selection-invalid
-## plan.validation-failed
-## run.validation-failed
 ## run.preparation-invalid
 
-Inspect the detailed preparation error locally. Correct the content and validate
-again.
+Run `siteops plan <manifest>` locally for the detailed preparation error, with
+the options that chose the content and Sites and without `--yes`. Executable
+planning repeats composition, parameter file selection and operation
+preparation without deploying.
 
 ## plan.target-set-incomplete
 ## run.targeting-incomplete
@@ -180,12 +226,16 @@ again.
 ## plan.targeting.conflict
 
 Correct rejected Sites or selection requirements. An incomplete inventory is not
-a usable partial plan.
+a usable partial plan. Run `siteops plan <manifest> --describe` locally, with
+the options that chose the content and Sites and without `--yes`, to see which
+Sites match.
 
 ## plan.dependency-blocked
 ## run.dependency-unavailable
 
 A required prior operation is unavailable. Review its outcome and the reference.
+For a plan, run `siteops plan <manifest>` locally with the options that chose
+the content and Sites for the detailed error.
 
 ## plan.compilation-failed
 ## run.compilation-failed
@@ -200,7 +250,13 @@ Install the tools needed by the selected steps, then plan again.
 ## site.invalid
 ## inputs.invalid
 
-Check the Site structure or use `siteops inputs` for the typed input contract.
+Check the Site structure, then run `siteops validate <manifest> --site-file <file>`
+for the file and line, keeping the options that chose the content, such as `-w`
+or `--project`. For typed answers, run `siteops inputs <manifest>` with the same
+`--input` and `--input-file` answers to see the problem and the declared input
+contract. Add `--read-resources` when an answer is an Azure resource ID, because
+`inputs` reads declared resources only then. `inputs` does not accept `-l`,
+`--site-file` or `--yes`.
 
 ## lookup.missing
 ## lookup.incomplete
@@ -272,7 +328,89 @@ local codes retain their spelling and fixed recovery guidance.
 ## inputs.resource.provider-unavailable
 
 Check the declared input and required read access. Resource input admission is
-not a deployment outcome. Validation does not read Azure resources.
+not a deployment outcome. Run `siteops plan <manifest> --describe` locally, with
+the options that chose the content and Sites and without `--yes`, to repeat the
+read. Validation does not read Azure resources, so
+`inputs.resource.read-required` names that command, or
+`siteops inputs <manifest> --read-resources` to preview the Site.
+
+## Content source diagnostics
+
+These codes report a project, approved source or content cache problem that
+stopped `validate`, `plan` or `deploy` before it read any content. JSON output
+publishes them in an invalid result. Plain output prints the detailed error on
+stderr. Any other project, source or cache failure publishes
+`source.unavailable`. A local-private document keeps the original code.
+
+## project.missing
+
+The project directory was not found. Pass an existing operator project
+directory with `--project`, or run the command from that directory.
+
+## project.io
+
+The project directory or its `siteops.pin` file could not be read. Check local
+access to both, then rerun the command.
+
+## project.pin-missing
+
+The project has no workspace pin. Pin a verified release with
+`siteops project pin`, or put `-w <workspace>` before the command to use local
+content instead.
+
+## project.pin-invalid
+
+The project's workspace pin is invalid. Record it again with
+`siteops project pin` rather than editing `siteops.pin` by hand.
+
+## project.trust-required
+
+Verified content needs an approved source or independent trust files. Put
+`--approved-source NAME` before the command, or supply both `--trust-policy`
+and `--trusted-root`. Enroll a source first with `siteops source enroll NAME`.
+A local run names an enrolled source for the publisher on stderr. See
+[troubleshooting](troubleshooting.md#verified-content-requires-an-approved-source).
+
+## project.cache-overlap
+
+The project directory and the content cache overlap. Choose them in separate
+directory trees. `SITEOPS_CACHE_DIR` selects the cache.
+
+## source.profile-missing
+
+The approved source is not enrolled. Run `siteops source list` to see the
+enrolled names, or enroll one with `siteops source enroll NAME`.
+
+## source.profile-expired
+
+The approved source's enrollment has expired. Renew it with
+`siteops source enroll NAME`. For a custom policy, remove the name and enroll it
+again with reviewed trust files.
+
+## cache.missing
+## cache.proof-missing
+
+`--offline-content` needs the pinned package and its proof in the cache, and
+one of them is missing. Run the command once without `--offline-content` where
+the source is reachable, so Site Ops restores the verified package, then work
+offline again.
+
+## source.unavailable
+
+Site Ops could not obtain or verify the selected content, for a reason without
+its own code here. Run the command locally for the detailed error. Check the
+project's pin with `siteops project show`, the approved source with
+`siteops source show NAME` and the cache with `siteops cache list`.
+
+## run.execution-setting-invalid
+
+`SITEOPS_ARC_PROXY_WAIT`, `SITEOPS_ARC_PROXY_MAX_PORT_RETRIES` or
+`SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS` is set to a value that is not a whole
+number from 1 to 999999999, and an operation in the deployment reads it.
+`deploy` checks these settings before it submits anything, so nothing was
+submitted. The error on stderr names the variable and its default. Correct the
+value, or unset it to use the default. See
+[execution settings](migrating.md#execution-settings).
 
 ## provider.subscription-not-visible
 

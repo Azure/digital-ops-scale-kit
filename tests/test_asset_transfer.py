@@ -25,6 +25,7 @@ from siteops import asset_transfer as transfer
 from siteops.artifacts import ArtifactError
 from siteops.cache_filesystem import check_private_node, make_private_directory
 from siteops.workspace_source import MAX_SOURCE_ARTIFACT_BYTES, ArtifactIdentity
+from tests.process_doubles import StubbornProcess
 from tests.shell_helpers import required_openssl
 
 BODY = b"raise AssertionError('Downloaded content is data, not a local script.')\n"
@@ -687,6 +688,21 @@ def test_unconfirmed_worker_exit_retains_only_its_operation(private_parent, monk
     assert len(remaining) == 1
     assert remaining[0].name.startswith("transfer-")
     assert "worker exit could not be confirmed" in caplog.text
+
+
+@pytest.mark.parametrize(("honors", "retained"), [({"kill"}, False), (set(), True)], ids=["killed", "survives-kill"])
+def test_worker_that_ignores_termination_is_killed_before_staging_is_removed(
+    private_parent, monkeypatch, caplog, honors, retained,
+):
+    worker_process = StubbornProcess(honors, stdout=io.BytesIO(), stderr=io.BytesIO())
+    monkeypatch.setattr(transfer.subprocess, "Popen", lambda *args, **kwargs: worker_process)
+    with pytest.raises(transfer.AssetTransferError) as caught:
+        with download(private_parent, timeout=0.05):
+            pytest.fail("An unfinished transfer was yielded.")
+    assert (worker_process.requests, worker_process.unbounded_waits) == (["stop", "kill"], 0)
+    assert caught.value.code == ("source.worker" if retained else "source.timeout")
+    assert [path.name[:9] for path in private_parent.iterdir()] == (["transfer-"] if retained else [])
+    assert ("worker exit could not be confirmed" in caplog.text) is retained
 
 
 def test_caller_failure_keeps_its_meaning_and_cleans_staging(https_source, private_parent):

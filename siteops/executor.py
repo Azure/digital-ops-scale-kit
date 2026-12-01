@@ -7,9 +7,9 @@ This module handles the low-level execution of:
 - Azure deployment commands (az deployment group/sub create)
 - kubectl commands via Arc-connected cluster proxy
 
-The module automatically configures Azure CLI User-Agent tracking
-(AZURE_HTTP_USER_AGENT) to include "siteops/{version}" for usage
-telemetry in Azure Activity Logs.
+Each Azure CLI process it starts receives `AZURE_HTTP_USER_AGENT` with
+"siteops/{version}" for usage telemetry in Azure Activity Logs, without
+changing the environment of the calling process.
 """
 
 import json
@@ -31,8 +31,9 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, TextIO
 
-from siteops import __version__
 from siteops.diagnostics import (
+    ARC_PROXY_EXIT_UNCONFIRMED,
+    ARC_PROXY_STOP_FORCED,
     CLEANUP_INCOMPLETE,
     OTHER_FAILURE,
     ProviderFailure,
@@ -56,50 +57,9 @@ from siteops.sanitize import (
     scrub_for_output,
     scrub_site_for_output,
 )
+from siteops.user_agent import azure_cli_environment
 
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# User-Agent Configuration
-# ---------------------------------------------------------------------------
-# Azure CLI reads AZURE_HTTP_USER_AGENT and appends it to outgoing requests.
-# This allows tracking Site Ops usage in Azure telemetry and activity logs.
-# Format follows Azure SDK conventions: "tool-name/version"
-# ---------------------------------------------------------------------------
-
-
-def _configure_user_agent() -> None:
-    """Configure Azure CLI User-Agent to include Site Ops identifier.
-
-    Sets the AZURE_HTTP_USER_AGENT environment variable, which Azure CLI
-    appends to all ARM requests. This enables usage tracking in:
-    - Azure Activity Logs
-    - Azure Telemetry
-
-    The User-Agent follows Azure SDK conventions: "siteops/{version}"
-
-    If AZURE_HTTP_USER_AGENT is already set, the Site Ops identifier is
-    appended (if not already present) to preserve existing values.
-    """
-    siteops_agent = f"siteops/{__version__}"
-    existing_agent = os.environ.get("AZURE_HTTP_USER_AGENT", "")
-
-    # Avoid duplicate entries if module is reloaded
-    if siteops_agent in existing_agent:
-        logger.debug("User-Agent already configured: %s", existing_agent)
-        return
-
-    if existing_agent:
-        new_agent = f"{existing_agent} {siteops_agent}"
-    else:
-        new_agent = siteops_agent
-
-    os.environ["AZURE_HTTP_USER_AGENT"] = new_agent
-    logger.debug("Configured AZURE_HTTP_USER_AGENT: %s", new_agent)
-
-
-# Configure User-Agent on module import
-_configure_user_agent()
 
 # ---------------------------------------------------------------------------
 # Thread Safety Locks
@@ -115,11 +75,52 @@ _allocated_arc_port_slots: set[int] = set()
 # URL pattern - only HTTPS allowed for security
 HTTPS_URL_PATTERN = re.compile(r"^https://", re.IGNORECASE)
 
+
+class ExecutionSettingError(ValueError):
+    """An execution setting in the environment cannot be used."""
+
+
+_SETTING_MAXIMUM = 999_999_999
+
+
+@dataclass(frozen=True)
+class EnvironmentCount:
+    """A positive whole number that an environment variable may override.
+
+    Read when a deployment checks the settings its operations need before it
+    submits anything, and again by the step that uses it, never at import, so
+    every other command runs whatever the value. Any spelling Python's `int`
+    reads is accepted, as before, such as ` 7 `, `+7` or `1_000`. The error
+    names the variable and its default and carries no value, so it is safe on
+    every output destination.
+    """
+
+    variable: str
+    default: int
+    unit: str
+
+    def value(self) -> int:
+        """Return the configured count, or raise `ExecutionSettingError`."""
+        raw = os.environ.get(self.variable)
+        if raw is None:
+            return self.default
+        try:
+            count = int(raw)
+        except ValueError:
+            count = 0
+        if 0 < count <= _SETTING_MAXIMUM:
+            return count
+        raise ExecutionSettingError(
+            f"{self.variable} must be a whole number of {self.unit} from 1 to "
+            f"{_SETTING_MAXIMUM}. Correct it, or unset it to use the default of "
+            f"{self.default}."
+        )
+
+
 # Upper bound for `_probe_arc_proxy_ready`. Default 180s covers
 # observed worst-case proxy startup of ~120s on constrained infra,
-# with headroom. Fast environments return in 3-10s. Override via
-# `SITEOPS_ARC_PROXY_WAIT`.
-ARC_PROXY_STARTUP_WAIT = int(os.environ.get("SITEOPS_ARC_PROXY_WAIT", "180"))
+# with headroom. Fast environments return in 3-10s.
+ARC_PROXY_STARTUP_WAIT = EnvironmentCount("SITEOPS_ARC_PROXY_WAIT", 180, "seconds")
 
 # TCP bind happens microseconds after the proxy is usable, so poll
 # fast. Kubectl readiness is gated on API server response time, so
@@ -132,9 +133,11 @@ _ARC_PROXY_PROBE_READINESS_INTERVAL_S = 0.5
 # budget so very short timeouts allocate to both phases.
 _ARC_PROXY_PROBE_READINESS_MIN_BUDGET_S = 10.0
 
-# Retries when `az connectedk8s proxy` exits with port-in-use. Slots may
+# Attempts when `az connectedk8s proxy` exits with port-in-use. Slots may
 # collide with processes outside the in-process allocator.
-ARC_PROXY_MAX_PORT_RETRIES = int(os.environ.get("SITEOPS_ARC_PROXY_MAX_PORT_RETRIES", "3"))
+ARC_PROXY_MAX_PORT_RETRIES = EnvironmentCount(
+    "SITEOPS_ARC_PROXY_MAX_PORT_RETRIES", 3, "attempts"
+)
 
 # Matches `az connectedk8s proxy` port-in-use stderr (e.g. "ERROR: Port 47020
 # is already in use.").
@@ -185,7 +188,9 @@ DEFAULT_WAIT_POLL_AZ_TIMEOUT_SECONDS = 60
 # Circuit breaker for wait steps: abort after this many consecutive transient or
 # unknown polling errors so a broken `az`/network does not burn the full timeout.
 # A single successful observation resets the counter.
-WAIT_MAX_CONSECUTIVE_ERRORS = int(os.environ.get("SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS", "10"))
+WAIT_MAX_CONSECUTIVE_ERRORS = EnvironmentCount(
+    "SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS", 10, "polling errors"
+)
 
 # Submit with `--no-wait`, then observe with fresh `deployment ... show` processes.
 # A blocking create can retain an expired federated assertion (AADSTS700024)
@@ -702,7 +707,7 @@ def _probe_arc_proxy_ready(
         proxy_process: Running `az connectedk8s proxy` subprocess.
         port: Local port the proxy is bound to (`--port` argument).
         timeout_s: Upper bound for the probe in seconds.
-            Defaults to `ARC_PROXY_STARTUP_WAIT`.
+            Defaults to the configured `SITEOPS_ARC_PROXY_WAIT`.
         kubectl_path: Path to the kubectl binary. When None, resolved via
             `shutil.which("kubectl")`. Pass an explicit path from the
             caller to avoid a second PATH lookup.
@@ -717,7 +722,7 @@ def _probe_arc_proxy_ready(
         False if the deadline elapsed, or the proxy died, or kubectl was
         not available.
     """
-    total_budget = timeout_s if timeout_s is not None else ARC_PROXY_STARTUP_WAIT
+    total_budget = timeout_s if timeout_s is not None else ARC_PROXY_STARTUP_WAIT.value()
     start = time.monotonic()
     tcp_budget, readiness_total = _compute_probe_phase_budget(total_budget)
     tcp_deadline = start + tcp_budget
@@ -769,6 +774,7 @@ def _probe_arc_proxy_ready(
         try:
             result = subprocess.run(
                 prepare_process_args(cmd),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -812,21 +818,122 @@ def _arc_proxy_port_open(port: int) -> bool:
         return False
 
 
-def _arc_proxy_timeout_message(port: int, *, bound: bool) -> str:
+def _arc_proxy_timeout_message(port: int, *, bound: bool, wait: int) -> str:
     """Describe an Arc proxy that is still running but never became usable."""
     if bound:
         return (
             f"Arc proxy opened local port {port} but did not become responsive "
-            f"within {ARC_PROXY_STARTUP_WAIT}s. Check that the cluster is "
+            f"within {wait}s. Check that the cluster is "
             "reachable and that the account signed in to Azure CLI can use "
             "cluster connect."
         )
     return (
         f"Arc proxy did not open local port {port} within "
-        f"{ARC_PROXY_STARTUP_WAIT}s. Check network access to Azure, that the "
+        f"{wait}s. Check network access to Azure, that the "
         "cluster has cluster connect enabled, and that the account signed in "
         "to Azure CLI can reach it."
     )
+
+
+# A stop that needed a kill, or whose end Site Ops cannot confirm, is an
+# operator-visible warning. The text names the cluster only when output is
+# not redacted, and never a kubeconfig path. It states only what Site Ops
+# observed of the `az connectedk8s proxy` process it started, and nothing
+# about the processes that one started.
+def _warn_arc_proxy_stop_forced(cluster_name: str, *, asked: bool, ended: bool) -> None:
+    """Report a launcher that exited only after Site Ops tried to end it.
+
+    `asked` is whether the stop request reached it, and `ended` whether Site
+    Ops's own kill succeeded before the exit was observed.
+    """
+    redacted = is_redaction_enabled()
+    proxy = "an Arc proxy" if redacted else f"the Arc proxy for cluster '{cluster_name}'"
+    launcher = "the `az connectedk8s proxy` process it started"
+
+    def sentence(text: str) -> str:
+        return text[:1].upper() + text[1:]
+
+    if asked and ended:
+        observed = f"{sentence(proxy)} did not stop when asked, so Site Ops ended {launcher}."
+    elif asked:
+        observed = (
+            f"{sentence(proxy)} did not stop when asked, and Site Ops could not end it. "
+            f"{sentence(launcher)} has since exited."
+        )
+    elif ended:
+        observed = f"Site Ops could not ask {proxy} to stop, so it ended {launcher}."
+    else:
+        observed = f"Site Ops could not ask {proxy} to stop or end it. {sentence(launcher)} has since exited."
+    message = f"{observed} A process that the proxy started can still be running."
+    warn(logger, ARC_PROXY_STOP_FORCED, message if redacted else scrub_for_output(message))
+
+
+def _warn_arc_proxy_exit_unconfirmed(cluster_name: str) -> None:
+    warn(
+        logger, ARC_PROXY_EXIT_UNCONFIRMED,
+        "Site Ops could not confirm that an Arc proxy exited. Stop any `az connectedk8s proxy` "
+        "process it left running, and any process that one started." if is_redaction_enabled()
+        else scrub_for_output(
+            f"Site Ops could not confirm that the Arc proxy for cluster '{cluster_name}' exited. "
+            "Stop any `az connectedk8s proxy` process it left running, and any process that one started."
+        ),
+    )
+
+
+def _launcher_exited(process: subprocess.Popen) -> bool:
+    try:
+        return process.poll() is not None
+    except Exception:
+        return False
+
+
+def _stop_arc_proxy(process: subprocess.Popen, cluster_name: str) -> None:
+    """Ask the proxy's process group to stop, then end the launcher if it does not.
+
+    Ordinary failures of the stop request, the kill and the wait are handled
+    here, so the caller's cleanup and the step's outcome survive them. An
+    interrupt still propagates. A launcher that exits only after Site Ops
+    tried to end it is reported with what Site Ops observed, and one whose
+    exit is not observed is reported as unconfirmed. Both observe the launcher
+    only: `Popen.kill` and `Popen.wait` cover the process Site Ops started,
+    not the processes it started in turn.
+    """
+    logger.debug("Terminating Arc proxy...")
+    asked = True
+    try:
+        if os.name == "nt":
+            # CTRL+BREAK reaches every process in the proxy's console group.
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            # SIGTERM reaches every process in the proxy's session group.
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        process.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except Exception as error:
+        logger.debug("Arc proxy stop request failed." if is_redaction_enabled()
+                     else f"Arc proxy stop request failed: {error}")
+        if _launcher_exited(process):
+            return
+        asked = False
+    try:
+        process.kill()
+    except Exception as error:
+        ended = False
+        logger.debug("Arc proxy termination failed." if is_redaction_enabled()
+                     else f"Failed to kill proxy process: {error}")
+    else:
+        ended = True
+        try:
+            process.wait(timeout=5)
+        except Exception as error:
+            logger.debug("Arc proxy exit not observed." if is_redaction_enabled()
+                         else f"Arc proxy exit not observed: {error}")
+    if not _launcher_exited(process):
+        _warn_arc_proxy_exit_unconfirmed(cluster_name)
+        return
+    _warn_arc_proxy_stop_forced(cluster_name, asked=asked, ended=ended)
 
 
 class UnconfirmedCompletion(str, Enum):
@@ -962,6 +1069,7 @@ def _run_local_az(
             errors="replace",
             check=False,
             timeout=timeout,
+            env=azure_cli_environment(),
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
@@ -1237,6 +1345,7 @@ class AzCliExecutor:
                 errors="replace",
                 check=False,
                 timeout=timeout,
+                env=azure_cli_environment(),
             )
             stdout, stderr = result.stdout or "", result.stderr or ""
             return ToolCallResult(result.returncode == 0, stdout, stderr,
@@ -1284,8 +1393,11 @@ class AzCliExecutor:
         logger.debug(f"Executing: {cmd_display}")
 
         try:
+            # Empty stdin: kubectl never waits on input, such as an exec
+            # credential prompt, that nobody can answer.
             result = subprocess.run(
                 prepare_process_args(cmd),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1355,6 +1467,16 @@ class AzCliExecutor:
             yield ProxySession(diagnostic=ProviderFailure("tool-unavailable"), error=_AZURE_CLI_NOT_FOUND)
             return
 
+        try:
+            startup_wait = ARC_PROXY_STARTUP_WAIT.value()
+            attempts = ARC_PROXY_MAX_PORT_RETRIES.value()
+        except ExecutionSettingError as error:
+            # Fixed text without values, so every destination can show it.
+            # Nothing has started yet.
+            logger.error(str(error))
+            yield ProxySession(diagnostic=OTHER_FAILURE, error=str(error))
+            return
+
         proxy_process: subprocess.Popen | None = None
         drainer: _ProxyOutputDrainer | None = None
         allocated_port: int | None = None
@@ -1388,7 +1510,7 @@ class AzCliExecutor:
         kubeconfig_path = str(kubeconfig_file)
 
         try:
-            for attempt in range(ARC_PROXY_MAX_PORT_RETRIES):
+            for attempt in range(attempts):
                 if _stopping(stop_requested):
                     break
                 # Allocate a unique port slot for this proxy instance
@@ -1416,32 +1538,28 @@ class AzCliExecutor:
 
                 # Empty stdin: without it, a missing connectedk8s extension
                 # makes az ask to install it and wait for an answer that never
-                # comes, until the readiness deadline expires.
-                # Start process with its own process group for clean termination
-                if os.name == "nt":
-                    # Windows: use CREATE_NEW_PROCESS_GROUP for signal handling
-                    proxy_process = subprocess.Popen(
-                        prepare_process_args(cmd),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-                    )
-                else:
-                    # Unix: use setsid to create new process group
-                    proxy_process = subprocess.Popen(
-                        prepare_process_args(cmd),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        preexec_fn=os.setsid,
-                    )
+                # comes, until the readiness deadline expires. The proxy gets
+                # its own process group so it can be stopped as one: a new
+                # group on Windows for CTRL_BREAK_EVENT, and a new session on
+                # other platforms. `start_new_session` runs setsid in the child
+                # without the Python callback that `preexec_fn` runs between
+                # fork and exec, which is unsafe while Sites run on threads.
+                process_group = (
+                    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                    if os.name == "nt"
+                    else {"start_new_session": True}
+                )
+                proxy_process = subprocess.Popen(
+                    prepare_process_args(cmd),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=azure_cli_environment(),
+                    **process_group,
+                )
 
                 # Drain from the moment the process exists, so it can never
                 # block on a full pipe.
@@ -1450,11 +1568,12 @@ class AzCliExecutor:
                 # Active readiness probe. Bails early if the proxy process dies.
                 logger.debug(
                     f"Probing Arc proxy readiness on port {allocated_port} "
-                    f"(deadline {ARC_PROXY_STARTUP_WAIT}s)..."
+                    f"(deadline {startup_wait}s)..."
                 )
                 ready = _probe_arc_proxy_ready(
                     proxy_process,
                     allocated_port,
+                    timeout_s=startup_wait,
                     kubectl_path=self.kubectl_path,
                     kubeconfig_path=kubeconfig_path,
                     stop_requested=stop_requested,
@@ -1475,6 +1594,7 @@ class AzCliExecutor:
                     detail = _arc_proxy_timeout_message(
                         allocated_port,
                         bound=_arc_proxy_port_open(allocated_port),
+                        wait=startup_wait,
                     )
                     logger.error(detail)
                     try:
@@ -1497,13 +1617,13 @@ class AzCliExecutor:
                 drainer.join(timeout=5)
                 stderr = drainer.stderr
                 is_port_in_use = drainer.port_in_use
-                is_last_attempt = attempt == ARC_PROXY_MAX_PORT_RETRIES - 1
+                is_last_attempt = attempt == attempts - 1
 
                 if is_port_in_use and not is_last_attempt:
                     logger.warning(
                         f"Arc proxy port {allocated_port} (internal {allocated_port - 1}) "
                         f"in use, retrying with next slot "
-                        f"(attempt {attempt + 1}/{ARC_PROXY_MAX_PORT_RETRIES})"
+                        f"(attempt {attempt + 1}/{attempts})"
                     )
                     allocated_port = None
                     proxy_process = None
@@ -1542,63 +1662,41 @@ class AzCliExecutor:
                 yield ProxySession(diagnostic=failure, error=detail)
 
         finally:
-            if proxy_process is not None and proxy_process.poll() is None:
-                logger.debug("Terminating Arc proxy...")
-                try:
-                    if os.name == "nt":
-                        # Windows: send CTRL+BREAK to process group
-                        proxy_process.send_signal(signal.CTRL_BREAK_EVENT)
-                    else:
-                        # Unix: send SIGTERM to process group
-                        os.killpg(os.getpgid(proxy_process.pid), signal.SIGTERM)
-
-                    proxy_process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    logger.debug("Proxy did not terminate gracefully, forcing...")
-                    proxy_process.kill()
-                    try:
-                        proxy_process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        logger.debug(
-                            "Proxy did not exit after kill. Reap will defer."
-                        )
-                except Exception as e:
-                    logger.debug("Arc proxy cleanup failed." if is_redaction_enabled()
-                                 else f"Error during proxy cleanup: {e}")
-                    try:
-                        proxy_process.kill()
-                        proxy_process.wait(timeout=5)
-                    except Exception as e:
-                        logger.debug("Arc proxy termination failed." if is_redaction_enabled()
-                                     else f"Failed to kill proxy process: {e}")
-
-            # Join briefly to retire the readers. The proxy being down does not
-            # guarantee end of stream, since a descendant it started can still
-            # hold the write end, so this is best effort. They are daemons
-            # bounded by their buffers, so one that survives cannot block exit
-            # or grow without limit.
-            if drainer is not None:
-                drainer.join(timeout=2)
-
-            # Release every slot this call took, including those a retry left
-            # held.
-            for port in held_ports:
-                _release_arc_port_slot(port)
-
-            # Best-effort remove the per-proxy kubeconfig. The file may
-            # already be gone (test teardown, manual cleanup), so swallow
-            # FileNotFoundError. Other errors are logged at debug because the
-            # file is inside this executor's private scratch, so `close()`
-            # sweeps whatever survives here.
             try:
-                os.unlink(kubeconfig_path)
-            except FileNotFoundError:
-                pass
-            except OSError as e:
-                logger.debug(
-                    "Failed to remove per-proxy kubeconfig "
-                    f"{bounded_runtime_path(kubeconfig_path)}: {describe_os_error(e)}"
-                )
+                if proxy_process is not None and not _launcher_exited(proxy_process):
+                    _stop_arc_proxy(proxy_process, cluster_name)
+            finally:
+                # Each cleanup stage runs even when an earlier one raises,
+                # including an interrupt, which still propagates afterwards.
+                try:
+                    # Join briefly to retire the readers. The proxy being down
+                    # does not guarantee end of stream, since a descendant it
+                    # started can still hold the write end, so this is best
+                    # effort. They are daemons bounded by their buffers, so one
+                    # that survives cannot block exit or grow without limit.
+                    if drainer is not None:
+                        drainer.join(timeout=2)
+                finally:
+                    try:
+                        # Release every slot this call took, including those a
+                        # retry left held.
+                        for port in held_ports:
+                            _release_arc_port_slot(port)
+                    finally:
+                        # Best-effort remove the per-proxy kubeconfig. The file
+                        # may already be gone (test teardown, manual cleanup),
+                        # so swallow FileNotFoundError. Other errors are logged
+                        # at debug because the file is inside this executor's
+                        # private scratch, so `close()` sweeps whatever survives.
+                        try:
+                            os.unlink(kubeconfig_path)
+                        except FileNotFoundError:
+                            pass
+                        except OSError as e:
+                            logger.debug(
+                                "Failed to remove per-proxy kubeconfig "
+                                f"{bounded_runtime_path(kubeconfig_path)}: {describe_os_error(e)}"
+                            )
 
     def _write_params_file(self, parameters: dict[str, Any], step_name: str, site_name: str) -> Path:
         """Write parameters to a private temp file in ARM parameter format.
@@ -2578,6 +2676,13 @@ class AzCliExecutor:
             )
             return WaitResult(success=True, step_name=step_name, site_name=site_name)
 
+        try:
+            max_consecutive_errors = WAIT_MAX_CONSECUTIVE_ERRORS.value()
+        except ExecutionSettingError as error:
+            # Fixed text without values, reported before the first poll.
+            logger.error(str(error))
+            return WaitResult(False, step_name, site_name, error=str(error))
+
         start = time.monotonic()
         deadline = start + timeout_minutes * 60
         last_value: str | None = None
@@ -2633,7 +2738,7 @@ class AzCliExecutor:
                 # PENDING. Track consecutive polling errors for the breaker.
                 if error is not None:
                     consecutive_errors += 1
-                    if consecutive_errors >= WAIT_MAX_CONSECUTIVE_ERRORS:
+                    if consecutive_errors >= max_consecutive_errors:
                         return WaitResult(
                             success=False,
                             step_name=step_name,

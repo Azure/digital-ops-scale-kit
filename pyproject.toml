@@ -65,6 +65,7 @@ filterwarnings = [
 [tool.coverage.run]
 source = ["siteops"]
 omit = ["siteops/__main__.py"]
+branch = true
 
 [tool.coverage.report]
 exclude_lines = [

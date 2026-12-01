@@ -13,6 +13,7 @@ deployment.
 | Task | Guide |
 |---|---|
 | Install an identified Site Ops release | [Install Site Ops](install-siteops.md) |
+| Install and run Site Ops where GitHub is blocked | [Restricted networks](install-siteops.md#restricted-networks) |
 | Deploy AIO to one existing cluster | [Guided inputs](guided-inputs.md) |
 | Ask GitHub Copilot to install Site Ops and deploy AIO | [Site Ops plugin](../plugins/siteops/README.md) |
 | Install AIO and enable Secret Sync together | [Combined installation](guided-inputs.md#install-aio-with-secret-sync) |

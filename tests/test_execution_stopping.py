@@ -2,6 +2,7 @@
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -405,3 +406,51 @@ def test_parallel_stop_joins_provider_workers_before_cleanup(
         OperationStatus.UNKNOWN, OperationStatus.UNKNOWN, OperationStatus.CANCELLED,
     ]
     assert closed == [True]
+
+
+def test_a_second_interrupt_while_joining_still_waits_for_live_workers(
+    executor, monkeypatch, tmp_path,
+):
+    """Without the CLI handler, a second Ctrl+C raises while the run joins its workers.
+
+    The join resumes, so scratch is released only after every worker returns,
+    and each accepted deployment keeps its unknown outcome.
+    """
+    orchestrator = Orchestrator(tmp_path)
+    orchestrator.executor = executor
+    stop, resumed = threading.Event(), threading.Event()
+    polling = threading.Barrier(2, action=stop.set, timeout=30)
+    interrupts, returned, close = [], [], executor.close
+
+    class InterruptedJoin(ThreadPoolExecutor):
+        def shutdown(self, *args, **kwargs):
+            if not interrupts:
+                interrupts.append(True)
+                raise KeyboardInterrupt
+            resumed.set()
+            return super().shutdown(*args, **kwargs)
+
+    def command(args, **kwargs):
+        if "create" in args:
+            return ToolCallResult(True, "", "")
+        polling.wait()
+        resumed.wait(timeout=10)
+        returned.append(True)
+        return ToolCallResult(True, '{"properties":{"provisioningState":"Running"}}', "")
+
+    def safe_close():
+        assert len(returned) == 2, "scratch was released while a provider call was running"
+        close()
+
+    monkeypatch.setattr(executor, "_run_az", command)
+    monkeypatch.setattr(executor, "close", safe_close)
+    monkeypatch.setattr("siteops.orchestrator.ThreadPoolExecutor", InterruptedJoin)
+    result = orchestrator.execute_plan(
+        _plan_result(step_count=1, target_count=2, parallel_sites=2), stop_requested=stop,
+    )
+
+    assert interrupts == [True] and result.exit_code == 130
+    assert [site.operations[0].status for site in result.sites] == [
+        OperationStatus.UNKNOWN, OperationStatus.UNKNOWN,
+    ]
+    assert all(site.operations[0].deployment_name for site in result.sites)

@@ -54,6 +54,11 @@ These changes affect how you install or run Site Ops after v1.0.0b7.
 | Write the YAML key `=` twice in one mapping, quoted or bare | Keep one. Review [repeated equals keys](#repeated-equals-keys). |
 | Match the text of a missing typed input error | Review [missing input messages](#missing-input-messages). |
 | Match the text of a template error from `plan` or `deploy` | Review [template error messages](#template-error-messages). |
+| Write `-` or brackets in a Site property or parameter path in `forEach`, `when`, a parameter file path or a `{{ site.properties }}` or `{{ site.parameters }}` reference | Review [Site property path indexes](#site-property-path-indexes). |
+| Enroll an approved source with `--trusted-root` | Review [trusted root files](#trusted-root-files). |
+| Set `SITEOPS_ARC_PROXY_WAIT`, `SITEOPS_ARC_PROXY_MAX_PORT_RETRIES` or `SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS` | Use a whole number from 1. Review [execution settings](#execution-settings). |
+| Read `intent` from a failed `plan --describe --output json` | Review [plan intent after a lookup failure](#plan-intent-after-a-lookup-failure). |
+| Treat empty stdout from `validate`, `plan` or `deploy` with `--output json` as a failure | Read the exit code and `status`. Review [results for failed commands](#results-for-failed-commands). |
 
 ### Windows user PATH
 
@@ -72,8 +77,10 @@ unchanged, and says why, when the saved PATH is plain text that contains
 
 If another `siteops` would run first in a new terminal, such as an older
 pip installation or a `siteops.ps1` script, the bootstrap prints a line that
-starts with `Warning: new terminals run`. Remove that command with the tool
-that installed it. A saved PATH that cannot be read never stops the
+starts with `Warning: new terminals run`. PowerShell 7.7 and later also
+search a PATH entry with spaces after it, so the warning can name a command
+that only those releases run first. Remove that command with the tool that
+installed it. A saved PATH that cannot be read never stops the
 installation.
 
 ### Python runtime
@@ -158,6 +165,14 @@ answers, the extension settings maps and optional labels. Runs with
 configured Sites and `--site-file` are unchanged. See
 [upgrade an existing instance](guided-inputs.md#upgrade-an-existing-instance).
 
+The Copilot plugin's upgrade skill uses these inputs only when the release
+you select offers them. Releases up to v1.0.0b7 do not. For v1.0.0b7, the
+skill reads the instance's Arc cluster through its custom location, saves a
+Site with that release's `aio-install` inputs and upgrades through the saved
+Site. The cluster must be in the instance's subscription and resource group.
+For earlier releases, which have no typed `aio-install` inputs, the skill
+stops and explains that it does not support them.
+
 ### Typed map feature
 
 The typed maps are additive for existing Sites and answers, and they need a
@@ -207,6 +222,162 @@ Plan value at 'munich-dev.aio-instance.parameters.aioConfigurationOverrides.obse
 
 The error code stays `operation-preparation.invalid`, so match the code
 rather than the text.
+
+### Site property path indexes
+
+`forEach`, `when`, parameter file paths, and `{{ site.properties }}` and
+`{{ site.parameters }}` references now read one path grammar: names joined by
+dots, where a name may contain `-` and may be followed by one decimal index,
+written as `0` or without leading zeros, such as `waves[1]`. `validate`, `plan`
+and `deploy` check the Manifest's paths
+when it loads, with or without targets, and the paths in each parameter file
+that validation reads, before anything runs. A spelling that earlier releases
+read differently now stops with an error rather than deploying something else:
+
+- **Brackets other than one index after a name**, such as `waves[-1]`,
+  `waves[x]`, `waves[]` or `waves[1][0]`. Earlier releases read a Site key with
+  that literal name or treated the path as missing, so such a `forEach` loaded
+  no files and such a `when` skipped its step. Write the index after the name,
+  and rename any Site key that contains brackets.
+
+  ```text
+  site.properties.waves[-1] is not a valid property path. Write each segment as a name or a name with one decimal index, such as waves[1].
+  ```
+
+- **An index after a dot**, such as `waves.[1]`. Earlier releases read the
+  element in `forEach`, `when` and value references. Write `waves[1]`.
+
+  ```text
+  site.properties.waves.[1] is not a valid property path. Write the index after its name, as in site.properties.waves[1].
+  ```
+
+- **An index with leading zeros**, such as `tiers[01]`. Earlier releases read
+  the element in `forEach`, `when` and value references, and a Site key named
+  `tiers[01]` in a parameter file path. Write `tiers[1]`.
+
+  ```text
+  site.properties.tiers[01] is not a valid property path. Write the index without leading zeros, as in site.properties.tiers[1].
+  ```
+
+- **A `when` index on a name with `-`**, such as `rollout-flags[1]`. Earlier
+  releases read it as a literal key, which is normally missing, and so skipped
+  the step. Reading the element would start work that never ran. Rename the
+  property without `-`, such as `rolloutFlags[1]`, in the condition and in each
+  Site that sets it.
+
+  ```text
+  Invalid 'when' condition on step 'deploy': site.properties.rollout-flags[1] indexes a name that contains '-', which earlier releases read as a literal key, normally missing. Rename the property without '-' in the condition and in each Site that sets it, such as rolloutFlags[1].
+  ```
+
+- **An index in a parameter file path**, such as
+  `parameters/{{ site.properties.tiers[1] }}.yaml`. Earlier releases read each
+  segment of a parameter file path, as written, as a Site key, so this read a
+  key named `tiers[1]` and failed without one. The path now reads the element.
+  A Site that also has a key named `tiers[1]` stops with
+  `... has the property key 'tiers[1]', which earlier releases read instead. Rename that key without brackets.`
+
+The error code is `parameter-selection.invalid` for `forEach` and parameter
+file paths, `content.condition-invalid` for `when`, and `content.other` for
+parameter file values and other step fields. A `-` in a `{{ site.properties }}`
+or `{{ site.parameters }}` value reference, such as
+`{{ site.properties.release-train }}`, now reads the value, where earlier
+releases failed preparation. A reference to a value the Site does not set
+still fails when `plan` or `deploy` resolves it.
+
+Some references that earlier releases left in place until the plan failed now
+stop validation. A reference that is not one complete path, such as
+`{{ site.properties. }}` or `{{ site.parameters.zone name }}`, reports
+`is not a valid reference`. A parameter file path reads Site properties, not
+Site parameters, and reports
+`A parameter file path cannot read '{{ site.parameters.zone }}'. Select the file with a Site property, such as {{ site.properties.X }}.`
+
+Every command that reads a parameter file now refuses one that refers to
+itself through a YAML alias, where earlier releases stopped with an internal
+error. It also refuses one that nests deeper than 100 levels, or that holds
+more than 1,000,000 values once aliases are expanded, with
+`Parameter file '<path>' cannot be read:` and the reason.
+
+### Trusted root files
+
+`siteops source enroll` now records a trusted root only when it is JSON Lines
+of Sigstore trusted roots, as `gh attestation trusted-root` prints them. Each
+nonempty line must be a JSON object whose `mediaType` names a Sigstore trusted
+root. Otherwise enrollment stops, creates nothing and leaves an existing
+approval unchanged:
+
+```text
+The trusted-root snapshot must be JSON Lines of Sigstore trusted roots.
+```
+
+Earlier releases recorded such a file, and every verification with it then
+failed. Existing approvals are read unchanged. Enrolling again with such a
+file is refused, so run `siteops source remove NAME`, then enroll with the
+output of `gh attestation trusted-root` and its SHA-256 in the policy's
+`trustedRootSha256`, or without trust files for the publisher's standard
+policy.
+
+### Execution settings
+
+`SITEOPS_ARC_PROXY_WAIT`, `SITEOPS_ARC_PROXY_MAX_PORT_RETRIES` and
+`SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS` take a whole number from 1 to
+999999999, in any spelling that earlier releases read, such as `7`, ` 7 `,
+`+7` or `1_000`. `deploy` reads the ones its operations need before it
+submits anything: the first two for a kubectl step, the third for a wait
+step. An unusable value stops the deployment with
+`run.execution-setting-invalid` and nothing submitted, for example with:
+
+```text
+SITEOPS_ARC_PROXY_WAIT must be a whole number of seconds from 1 to 999999999. Correct it, or unset it to use the default of 180.
+```
+
+Other commands, including `validate` and `plan`, run whatever the value.
+Earlier releases stopped every command when a value was not a number. They
+accepted zero, negative numbers and numbers above 999999999, which gave an
+Arc proxy that could not start, a wait step that stopped at its first
+polling error, or a wait of decades. For the old meaning of a zero or
+negative `SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS`, use `1`.
+
+### Plan intent after a lookup failure
+
+When `plan --describe --output json` cannot select the Manifest, for example
+with `lookup.missing`, the invalid plan now records the intent you requested:
+
+```text
+Before: "status": "invalid", "executable": false, "intent": "executable"
+After:  "status": "invalid", "executable": false, "intent": "describe"
+```
+
+This corrects a wrong value, so it applies at once without a deprecation.
+The status, exit code `1`, diagnostic codes and document fields are
+unchanged. If your automation read `intent` from these failures, expect
+`describe` for a describe request.
+
+### Results for failed commands
+
+With `--output json`, `validate`, `plan` and `deploy` now write their result
+document when an expected error stops them before anything is submitted.
+Earlier releases wrote nothing to stdout for some of these errors, such as a
+missing workspace pin, an approved source that is not enrolled, a
+composition or parameter file selection error, or an unusable execution
+setting:
+
+```text
+Before: stdout empty, exit code 1
+After:  "kind": "DeploymentRun", "status": "invalid", "exitCode": 1, "diagnostics": [{"code": "project.pin-missing", ...}]
+```
+
+Each document has `status` `invalid`, exit code `1` and a registered
+diagnostic code with its remedy. A project, source, cache or GitHub content
+failure without its own code publishes `source.unavailable`. Redacted output
+keeps the code and registry text and withholds the error message. For the
+detail, run the same command locally without `--output json`.
+
+These still write no document: a usage error such as a missing Manifest
+argument, which exits `2`, an option refusal such as `--offline-content`
+with a local workspace, an interruption, an unexpected error, a failure that
+no registered diagnostic describes, and any error after `deploy` starts
+execution, because only a run result can report what was submitted. Read the exit code and `status` rather than whether stdout is
+empty.
 
 ## To v1.0.0b7
 

@@ -14,7 +14,7 @@ Deploy AIO to my Arc cluster plant-one.
 |---|---|---|
 | `install-siteops` | Install, update or repair Site Ops from a verified release and enroll the official content source | "Install Site Ops." |
 | `deploy-aio` | Install AIO on one cluster or a fleet, with or without Secret Sync, or enable Secret Sync on an existing instance | "Install AIO with Secret Sync on plant-one." |
-| `upgrade-aio` | Upgrade saved Sites to a newer AIO release | "Upgrade plant-one and plant-two to AIO 2609." |
+| `upgrade-aio` | Upgrade saved Sites, or one existing instance from its resource ID, to a newer AIO release | "Upgrade plant-one and plant-two to AIO 2609." |
 | `explore-content` | See what a release can deploy, what a manifest needs and what its plan would change | "What can Site Ops deploy from the latest release?" |
 | `troubleshoot-siteops` | Diagnose a Site Ops error or a failed deployment | "Site Ops says the approved source policy has expired." |
 

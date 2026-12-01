@@ -387,7 +387,7 @@ after `inputs.resource.` names the reason, and the message ends with its fix.
 | `subscription-missing` | Run `az account list`, or sign in with an account that can access the subscription. |
 | `forbidden` | Ask for a role that grants read access to the resource, such as Reader. |
 | `not-found` | Check the resource ID. |
-| `timeout` | Check network access to Azure. |
+| `timeout` | Azure CLI did not answer within one minute. Check network access to Azure. |
 
 **Solution**: Nothing was planned or deployed. Apply the fix, then rerun the
 same command.
