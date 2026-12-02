@@ -280,6 +280,16 @@ def test_producer_reads_no_parameter_file_that_is_not_a_manifest_sidecar(snapsho
     assert "workspace/parameters/inputs.yaml" in {entry.path for entry in built.metadata.files}
 
 
+def test_producer_admits_a_manifest_feature_that_every_package_declares(snapshot, tmp_path):
+    manifest = snapshot / "workspace" / "manifests" / "storage" / "manifest.yaml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8") + f"requiredFeatures:\n  - {package.COMPILED_TEMPLATE_FEATURE}\n",
+        encoding="utf-8",
+    )
+    built = _build(snapshot, tmp_path / "package.zip")
+    assert built.metadata.required_features == (package.COMPILED_TEMPLATE_FEATURE, "manifest/v1")
+
+
 def test_producer_fails_closed_on_an_unreadable_contract_sidecar(snapshot, tmp_path):
     (snapshot / "workspace" / "manifests" / "storage" / "inputs.yaml").write_text(
         "kind: SiteInputContract\nkind: SiteInputContract\n", encoding="utf-8",
@@ -661,7 +671,7 @@ def test_real_aio_entries_produce_mapped_template_roots(tmp_path):
         version="preview-1",
         source_revision="fixture",
         siteops_range=">=1.0.0b1,<2",
-        required_features=("manifest/v1", package.TYPED_INPUT_MAPS_FEATURE),
+        required_features=("manifest/v1", package.TYPED_INPUT_MAPS_FEATURE, package.STEP_REPORTS_FEATURE),
         compilation_session_factory=_controlled_factory(
             control_root,
             snapshot,

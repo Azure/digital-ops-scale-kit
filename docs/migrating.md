@@ -51,6 +51,10 @@ These changes affect how you install or run Site Ops after v1.0.0b7.
 | Want Arc extension settings without a saved Site | Nothing changes for existing use. Review [typed extension settings](#typed-extension-settings). |
 | Upgrade an existing AIO instance that has no configured Site | Nothing changes for existing use. Review the [typed AIO upgrade](#typed-aio-upgrade). |
 | Run v1.0.0b8 content with an earlier Site Ops engine, or produce your own packages | Install the matching engine. Review the [typed map feature](#typed-map-feature). |
+| Run `aio-install` with a condition that limits the roles your deployment identity can assign, or on an instance whose AIO extension already has Azure Device Registry Administrator on its schema registry | `aio-install` assigns the narrower Azure Device Registry Administrator role. Allow it, or manage the role yourself. Review the [schema registry role](#schema-registry-role). |
+| Set `brokerConfig.backendRedundancyFactor` to 1, or run an instance whose default broker has a factor of 1 | `aio-install` requires 2 or more, and `aio-upgrade` checks the factor before any change. Reinstall an existing instance with 2 or more before you upgrade it. Review [broker redundancy](#broker-redundancy). |
+| Upgrade AIO with `aio-upgrade` | `aio-upgrade` checks that the upgrade is supported before it changes anything. Supported upgrades and reruns are unchanged. Move an AIO target set on `update-extensions` to the Site or `check-upgrade-path`. Review the [upgrade path check](#upgrade-path-check). |
+| Enable Secret Sync on a cluster without the OIDC issuer or workload identity | Secret Sync checks both before any Secret Sync write. Enable them on the Arc cluster. Review [Secret Sync prerequisites](#secret-sync-prerequisites). |
 | Write the YAML key `=` twice in one mapping, quoted or bare | Keep one. Review [repeated equals keys](#repeated-equals-keys). |
 | Match the text of a missing typed input error | Review [missing input messages](#missing-input-messages). |
 | Match the text of a template error from `plan` or `deploy` | Review [template error messages](#template-error-messages). |
@@ -182,12 +186,127 @@ earlier engine refuses a package that declares it, on every route, with
 engine that the content release names. With a local checkout, typed routes on
 an earlier engine fail with `type must be string, boolean or azureResourceId`,
 while configured Sites and `--site-file` runs read no input contract.
+`aio-upgrade` also lists the feature `step-reports/v1` in its Manifest's
+`requiredFeatures`, so it needs the matching engine too.
 
 If you produce your own packages, add `typed-input-maps/v1` to
 `requiredFeatures`, or `--require-feature typed-input-maps/v1`, for a
 workspace whose input contract declares a `stringMap` input. The producer
-rejects such a workspace without it. See
+rejects such a workspace without it. Add `step-reports/v1` the same way for
+a workspace that contains `aio-upgrade`. See
 [workspace packages](workspace-packages.md#build-workspaces-declared-by-a-release).
+
+### Schema registry role
+
+`aio-install` assigns the AIO extension the narrower Azure Device Registry
+Administrator role (`12675fd7-7f59-493f-9201-f7944860a2f1`) on the schema
+registry instead of Contributor. If a condition limits the roles your
+deployment identity can assign, allow this role. To manage the role
+yourself, set `parameters.skipSchemaRegistryRoleAssignment: true` on the
+Site or pass `--input skipSchemaRegistryRoleAssignment=true`. The option
+skips only this role, not the Storage Blob Data Contributor grant on the
+registry's storage account. `RoleAssignmentExists` from `aio-install` means
+the extension already has this role there under another assignment, so set
+the option to keep it.
+
+An existing instance keeps Contributor, and `aio-upgrade` changes neither
+role. Without the option, running `aio-install` again adds the narrower
+role. To remove Contributor, an administrator first confirms that the
+extension has Azure Device Registry Administrator, or another grant with the
+same access, at the schema registry, and that a new assignment has had time
+to take effect:
+
+```bash
+az k8s-extension show --cluster-type connectedClusters --cluster-name "<cluster>" --resource-group "<resource-group>" --name "<AIO-extension-name>" --query identity.principalId -o tsv
+az role assignment list --assignee "<AIO-extension-principal-ID>" --scope "<schema-registry-resource-ID>" --role "12675fd7-7f59-493f-9201-f7944860a2f1" --query "[].id" -o tsv
+az role assignment list --assignee "<AIO-extension-principal-ID>" --scope "<schema-registry-resource-ID>" --role "b24988ac-6180-42a0-ab88-20f7382dd24c" --query "[].id" -o tsv
+az role assignment delete --ids "<Contributor-role-assignment-ID>"
+```
+
+### Broker redundancy
+
+`aio-install` requires a backend redundancy factor of 2 or more, so the
+broker can upgrade, and `aio-upgrade` checks the default broker's factor
+before any change. A Site that sets
+`parameters.brokerConfig.backendRedundancyFactor` to 1 fails at the
+`aio-instance` step. Set it to 2 or more, or remove it to use the default
+of 2.
+
+For an existing instance whose default broker has a factor of 1,
+`aio-upgrade` stops a version change before any write. Every run is a
+version change except a settled rerun at the installed version and train
+with no other pending version request:
+
+```text
+The default broker runs with a backend redundancy factor of 1, and Azure IoT Operations does not support broker upgrades for a single replica. The default broker cannot change after deployment, so uninstall Azure IoT Operations, then install the target AIO release with a backend redundancy factor of 2 or more.
+```
+
+Uninstall Azure IoT Operations from the cluster, then run `aio-install` for
+the target AIO release with a factor of 2 or more. Replaying `aio-install`
+on the existing instance does not change its broker. See
+[the default broker](https://learn.microsoft.com/azure/iot-operations/manage-mqtt-broker/overview-broker#default-broker-resource)
+and [Upgrade Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-iot-ops/howto-upgrade).
+
+### Upgrade path check
+
+`aio-upgrade` checks that an upgrade is supported before it changes
+anything. Supported upgrades and reruns at the same AIO release are
+unchanged. It stops when the target AIO release's supported upgrade list
+does not include the installed AIO version, or when the version change is a
+downgrade or a switch between preview and GA, for example:
+
+```text
+Microsoft's supported upgrade list for AIO release 2609 (1.4.112) does not include AIO 1.1.69. Upgrade to AIO release 2606 first.
+```
+
+Upgrade to the AIO release that the message names, then to your target.
+
+If custom content sets `aioVersion` or `aioTrain` in a parameter file of
+`update-extensions`, move it to `check-upgrade-path`, or set it on the Site.
+`update-extensions` stops before any write when it would apply a target
+other than the checked one, for example:
+
+```text
+update-extensions would apply AIO 1.4.73 on the stable train, but check-upgrade-path checked AIO 1.4.112 on the stable train. Set the AIO target on the Site, or on the check-upgrade-path step in custom content, not on update-extensions.
+```
+
+`aio-upgrade` also checks that the custom location, host cluster and AIO
+extension it reads are the instance's own in the Site's subscription and
+resource group, and that the custom location's `clusterExtensionIds` lists
+the AIO extension. If a working installation's custom location omits the
+AIO extension, or lists an earlier one, add the AIO extension's ID to its
+cluster extensions, or reinstall.
+
+The check also reads the default broker, so the deployment identity needs
+`Microsoft.IoTOperations/instances/brokers/read`, which Contributor
+includes. A failed broker read, such as a missing broker or denied access,
+fails the Site before any change, even for a rerun.
+
+### Secret Sync prerequisites
+
+Secret Sync, integrated in `aio-install` or standalone with the `secretsync`
+manifest, checks that the Arc cluster has the OIDC issuer and workload
+identity enabled, and that the issuer URL it federates with is set and
+starts with `https://`, before any Secret Sync write. On a cluster without
+them, it stops at `check-secretsync-prerequisites` with a message that names
+the missing prerequisite, for example:
+
+```text
+Secret Sync needs the OIDC issuer on the Arc cluster, and oidcIssuerProfile.enabled is not true. Enable the OIDC issuer and workload identity on the cluster, and configure its API server to issue tokens with that issuer, then run Secret Sync again. See https://learn.microsoft.com/azure/iot-operations/secure-iot-ops/howto-enable-secure-settings.
+```
+
+Enable both on the Arc cluster:
+
+```bash
+az connectedk8s update --name <cluster> --resource-group <resource-group> --enable-oidc-issuer --enable-workload-identity
+```
+
+Then configure the cluster's API server to issue tokens with its issuer URL,
+and run Secret Sync again. See
+[the AIO guide](https://learn.microsoft.com/azure/iot-operations/secure-iot-ops/howto-enable-secure-settings).
+To recover a federated credential whose issuer no longer matches the
+cluster, see
+[secrets stop syncing after a cluster change](secret-sync.md#secrets-stop-syncing-after-a-cluster-change).
 
 ### Repeated equals keys
 

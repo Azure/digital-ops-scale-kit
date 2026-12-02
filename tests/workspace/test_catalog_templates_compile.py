@@ -15,14 +15,22 @@ Warnings are failures here, matching `validate-bicep.ps1`. `az bicep build`
 exits zero on warnings, and BCP081 (no types available for a resource type and
 API version) is warning severity, so warnings are failures here
 by.
+
+ARM also refuses, at deployment validation, a template with more than 64
+user-defined functions, a limit that neither `az bicep build` nor
+`az bicep snapshot` enforces. The last test compiles each template that a
+shipped manifest step deploys and counts them.
 """
 
+import json
 import re
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.workspace import catalog_harness as harness
 from tests.workspace.conftest import az_path
@@ -117,3 +125,60 @@ def test_family_entry_point_compiles(entry_point: Path):
         f"A diagnostic reported against another file is from a template this "
         f"family composes as a module.\n  " + "\n  ".join(diagnostics)
     )
+
+
+# ARM counts the members of a template's `functions` namespaces, imported Bicep
+# functions included, and fails validation above this, before any deployment
+# record exists.
+_ARM_FUNCTION_LIMIT = 64
+
+
+def _step_templates(workspace: Path) -> list[Path]:
+    """Every template that a step of a shipped manifest, partial or sample deploys."""
+    from tests.workspace.test_manifest_validation import _all_manifest_files
+
+    templates = set()
+    for manifest in _all_manifest_files(workspace):
+        for step in (yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}).get("steps") or []:
+            if isinstance(step, dict) and "template" in step:
+                templates.add(workspace / step["template"])
+    return sorted(templates)
+
+
+def _compiled(template: Path) -> dict:
+    if template.suffix == ".json":
+        return json.loads(template.read_text(encoding="utf-8"))
+    result = subprocess.run(
+        [az_path(), "bicep", "build", "--file", str(template), "--stdout"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    assert result.returncode == 0, f"{template.name} does not compile: {result.stderr[:2000]}"
+    return json.loads(result.stdout)
+
+
+def _function_counts(template: dict, label: str):
+    """The user-defined function count of a template and of each nested deployment's template,
+    which ARM validates on its own."""
+    yield label, sum(len(namespace.get("members", {})) for namespace in template.get("functions", []))
+    resources = template.get("resources", [])
+    for key, resource in resources.items() if isinstance(resources, dict) else enumerate(resources):
+        properties = resource.get("properties")
+        inner = properties.get("template") if isinstance(properties, dict) else None
+        if resource.get("type") == "Microsoft.Resources/deployments" and isinstance(inner, dict):
+            yield from _function_counts(inner, f"{label} > {key}")
+
+
+def test_no_deployed_template_exceeds_the_arm_function_limit(workspace):
+    templates = _step_templates(workspace)
+    assert templates and all(template.is_file() for template in templates), templates
+    with ThreadPoolExecutor(max_workers=min(8, len(templates))) as pool:
+        compiled = dict(zip(templates, pool.map(_compiled, templates)))
+    over = [
+        f"{label}: {count} user-defined functions. ARM refuses a template with more than "
+        f"{_ARM_FUNCTION_LIMIT} at deployment validation, observed live as InvalidTemplate, "
+        f"'The number of template functions exceeded limit'."
+        for template, document in compiled.items()
+        for label, count in _function_counts(document, template.relative_to(workspace).as_posix())
+        if count > _ARM_FUNCTION_LIMIT
+    ]
+    assert not over, "\n".join(over)

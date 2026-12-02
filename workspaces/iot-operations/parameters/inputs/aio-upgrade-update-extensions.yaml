@@ -3,12 +3,28 @@
 # Consumed by: update-extensions (in manifests/aio-upgrade/manifest.yaml)
 
 # Cluster identity for the extension PUTs (each extension is scoped at the
-# connected cluster).
-connectedClusterName: "{{ steps.resolve-aio.outputs.connectedClusterName }}"
+# connected cluster), and the AIO extension snapshot that check-upgrade-path
+# decided on, both from resolve-aio-extension.
+connectedClusterName: "{{ steps.resolve-aio-extension.outputs.connectedClusterName }}"
+aio: "{{ steps.resolve-aio-extension.outputs.aio }}"
 
-# Resolved extension snapshots. cert-manager ownership is driven by Site
+# Dependency extension snapshots. cert-manager ownership is driven by Site
 # config (deployOptions.enableCertManager), not a runtime probe.
-aio: "{{ steps.resolve-extensions.outputs.aio }}"
 secretStore: "{{ steps.resolve-extensions.outputs.secretStore }}"
 certManager: "{{ steps.resolve-extensions.outputs.certManager }}"
 enableCertManager: "{{ site.properties.deployOptions.enableCertManager }}"
+
+# The AIO target that check-upgrade-path decided on, so this step applies the
+# checked target and decides on it again before it writes.
+aioVersion: "{{ steps.check-upgrade-path.outputs.targetVersion }}"
+aioTrain: "{{ steps.check-upgrade-path.outputs.targetTrain }}"
+
+# The same target, as the record of what was checked. A parameter file on this
+# step that sets aioVersion or aioTrain to anything else stops it before any
+# write. Set a target override on the Site, or on check-upgrade-path.
+checkedAioVersion: "{{ steps.check-upgrade-path.outputs.targetVersion }}"
+checkedAioTrain: "{{ steps.check-upgrade-path.outputs.targetTrain }}"
+
+# Upgrade path warnings that check-upgrade-path already reported, so this step
+# reports only what its own decision adds.
+pathCheckWarnings: "{{ steps.check-upgrade-path.outputs.warnings }}"

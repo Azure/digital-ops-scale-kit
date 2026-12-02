@@ -19,9 +19,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from siteops import __version__, cli, yamlio
+from siteops import __version__, cli, models, yamlio
 from siteops.cli import cmd_deploy, cmd_plan, cmd_validate
 from siteops.diagnostics import (
+    _MODEL_FIELDS,
     LOCAL_REPRODUCTION,
     REGISTRY,
     ContentDiagnostic,
@@ -616,6 +617,23 @@ def test_unknown_authored_identifiers_are_not_schema_fields(name):
     assert "customerA" + name not in json.dumps(item)
     assert Site.from_data({"subscription": "private", "location": "eastus", "properties": {name: "private"},
                           "parameters": {name: "private"}}, source="private", default_name="private")
+
+
+# Top-level model fields that a field diagnostic must never name, each with the
+# reason. The allowlist publishes every other one.
+_UNPUBLISHED_MODEL_FIELDS: dict[str, dict[str, str]] = {"site": {}, "manifest": {}}
+
+
+@pytest.mark.parametrize(("subject", "accepted"), [
+    pytest.param("site", models._SITE_FLAT_KNOWN_KEYS | models._SITE_NESTED_TOP_KEYS
+                 | models._SITE_NESTED_SPEC_KEYS, id="site"),
+    pytest.param("manifest", models._MANIFEST_FLAT_KNOWN_KEYS | models._MANIFEST_NESTED_TOP_KEYS
+                 | models._MANIFEST_NESTED_SPEC_KEYS, id="manifest"),
+])
+def test_the_schema_field_allowlist_follows_the_models(subject, accepted):
+    """Each field a Site or Manifest accepts at the top level of either shape, or in the
+    nested spec, can be named as `schemaField`, and the allowlist names nothing else."""
+    assert _MODEL_FIELDS[subject] == accepted - set(_UNPUBLISHED_MODEL_FIELDS[subject])
 
 
 @pytest.mark.parametrize("command", [cmd_validate, cmd_plan, cmd_deploy])

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 import pytest
+import yaml
 
 from siteops.models import Manifest
 from siteops.results import OperationStatus, RunStatus, SiteStatus
@@ -113,10 +114,12 @@ class TestAioUpgradeDeployment:
             assert sum(
                 operation.status is OperationStatus.SUCCEEDED
                 for operation in site.operations
-            ) == 4
+            ) == 6
 
     def test_all_phases_run(self, aio_upgrade_result):
         expected = (
+            "resolve-aio-extension",
+            "check-upgrade-path",
             "resolve-aio",
             "resolve-extensions",
             "update-extensions",
@@ -166,7 +169,7 @@ class TestAioUpgradeResolveExtensions:
         for name in site_names(aio_upgrade_result):
             step = assert_step_succeeded(aio_upgrade_result, name, "resolve-extensions")
             aio = assert_output_exists(step, "aio")
-            for key in ("id", "name", "extensionType", "version", "releaseTrain",
+            for key in ("id", "name", "extensionType", "version", "currentVersion", "releaseTrain",
                         "configurationSettings", "identity", "releaseNamespace"):
                 assert key in aio, f"Site '{name}': aio snapshot missing '{key}': {aio}"
             assert aio["id"].startswith("/subscriptions/"), aio["id"]
@@ -434,6 +437,117 @@ class TestAioUpgradeTargetVersion:
                 f"AIO version at {resolved!r}. The instance was re-PUT at the "
                 f"version it already carried."
             )
+
+
+def _release_version(release: str) -> str:
+    path = WORKSPACE_PATH / "parameters" / "aio-releases" / f"{release}.yaml"
+    return str(yaml.safe_load(path.read_text(encoding="utf-8"))["aioVersion"])
+
+
+def _refused_check(site):
+    """The failed path check, after the identity read and before any read at the target's API
+    version, which did not run."""
+    steps = [operation.identity.step for operation in site.operations]
+    assert "check-upgrade-path" in steps, f"Site '{site.target}': no path check ran."
+    index = steps.index("check-upgrade-path")
+    earlier, check, later = site.operations[:index], site.operations[index], site.operations[index + 1:]
+    assert [operation.identity.step for operation in earlier] == ["resolve-aio-extension"]
+    assert all(operation.status is OperationStatus.SUCCEEDED for operation in earlier), (
+        f"Site '{site.target}': a read before the path check did not succeed."
+    )
+    assert check.status is OperationStatus.FAILED
+    assert later and all(operation.status is OperationStatus.NOT_RUN for operation in later), (
+        f"Site '{site.target}': operations after the refused path check ran."
+    )
+    return check
+
+
+class TestAioUpgradePathCheck:
+    """The path check reads the installed AIO version and lets the selected path through."""
+
+    def test_check_passes_the_selected_path(self, aio_upgrade_result):
+        release_from = os.environ.get("AIO_RELEASE_FROM", "").strip()
+        release_to = os.environ.get("AIO_RELEASE_TO", "").strip()
+        expected = "supported" if release_from and release_to and release_from != release_to else "unchanged"
+        for name in site_names(aio_upgrade_result):
+            check = assert_step_succeeded(aio_upgrade_result, name, "check-upgrade-path")
+            identity = assert_output_exists(find_step(aio_upgrade_result, name, "resolve-aio-extension"), "aio")
+            resolved = assert_output_exists(find_step(aio_upgrade_result, name, "resolve-extensions"), "aio")
+            assert assert_output_exists(check, "installedVersion") == identity["currentVersion"]
+            assert identity["id"].lower() == resolved["id"].lower(), (
+                f"Site '{name}': the identity read at the newest API version found another AIO extension "
+                "than the read through resolve-aio."
+            )
+            assert identity["currentVersion"] == resolved["currentVersion"], (
+                f"Site '{name}': the path check read a different AIO version than resolve-extensions."
+            )
+            broker = assert_output_exists(find_step(aio_upgrade_result, name, "resolve-aio-extension"), "broker")
+            assert isinstance(broker["redundancyFactor"], int) and broker["redundancyFactor"] >= 2, (
+                f"Site '{name}': the identity read did not return the default broker's redundancy factor."
+            )
+            assert assert_output_exists(check, "status") == expected
+            assert assert_output_exists(check, "warnings") == [], (
+                f"Site '{name}': the path check reported a warning."
+            )
+            update = assert_step_succeeded(aio_upgrade_result, name, "update-extensions")
+            assert assert_output_exists(update, "warnings") == [], (
+                f"Site '{name}': the extension update reported a path warning that the check did not."
+            )
+
+
+class TestAioUpgradeDowngradeRefused:
+    """After an upgrade, selecting the source release again stops at the path check.
+
+    Runs only in a cross-release upgrade phase. The rerun at the target then
+    finds the instance unchanged, which shows the refusal wrote nothing.
+    """
+
+    def test_downgrade_stops_before_any_change(self, aio_upgrade_downgrade_result, record_property):
+        release_from = os.environ["AIO_RELEASE_FROM"].strip()
+        release_to = os.environ["AIO_RELEASE_TO"].strip()
+        refusal = (
+            f"AIO release {release_from} ({_release_version(release_from)}) is older than the "
+            f"installed AIO {_release_version(release_to)}."
+        )
+        assert aio_upgrade_downgrade_result.status is RunStatus.FAILED
+        for site in site_results(aio_upgrade_downgrade_result):
+            assert site.status is SiteStatus.FAILED
+            check = _refused_check(site)
+            category = check.failure.category if check.failure is not None else "none"
+            found = refusal in (check.reason.local_message() if check.reason is not None else "")
+            record_property("downgrade_failure_category", category)
+            record_property("downgrade_refusal_message_found", found)
+            assert found, (
+                f"Site '{site.target}': the refused deployment did not carry the downgrade message."
+            )
+
+    def test_rerun_at_the_target_finds_the_upgrade_unchanged(self, aio_upgrade_rerun_result):
+        release_to = os.environ["AIO_RELEASE_TO"].strip()
+        for name in site_names(aio_upgrade_rerun_result):
+            check = assert_step_succeeded(aio_upgrade_rerun_result, name, "check-upgrade-path")
+            assert assert_output_exists(check, "status") == "unchanged"
+            assert assert_output_exists(check, "installedVersion") == _release_version(release_to), (
+                f"Site '{name}': the AIO extension version changed during the refused downgrade."
+            )
+
+
+class TestAioUpgradeRefusedPath:
+    """A dispatch that expects a refusal: the path check names the first hop and nothing after it runs.
+
+    Runs only when the upgrade phase sets AIO_UPGRADE_FIRST_HOP. Every AIO release
+    in this content lists the versions of the earlier ones, so a live refusal
+    needs an installed AIO version outside the target's list.
+    """
+
+    def test_refusal_names_the_first_hop(self, aio_upgrade_refused_result, record_property):
+        expected = f"Upgrade to AIO release {os.environ['AIO_UPGRADE_FIRST_HOP'].strip()} first."
+        assert aio_upgrade_refused_result.status is RunStatus.FAILED
+        for site in site_results(aio_upgrade_refused_result):
+            check = _refused_check(site)
+            found = expected in (check.reason.local_message() if check.reason is not None else "")
+            record_property("refusal_failure_category", check.failure.category if check.failure else "none")
+            record_property("refusal_first_hop_found", found)
+            assert found, f"Site '{site.target}': the refusal did not name the expected first hop."
 
 
 class TestAioExtensionInvariants:

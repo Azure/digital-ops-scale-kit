@@ -7,8 +7,22 @@ standard input rather than the argument vector.
 
 import shutil
 import subprocess
+import time
+from collections.abc import Callable
+from typing import TypeVar
 
 from siteops.sanitize import scrub
+
+T = TypeVar("T")
+
+# Text in a `run_az` failure that a later attempt can clear: a timeout,
+# throttling, or a server or connection error. Any other failure, such as an
+# authorization or not found error, is permanent for a read.
+_TRANSIENT_FAILURES = (
+    "Timed out waiting", "Too Many Requests", "TooManyRequests", "Internal Server Error", "InternalServerError",
+    "Bad Gateway", "BadGateway", "Service Unavailable", "ServiceUnavailable", "Gateway Timeout", "GatewayTimeout",
+    "Request Timeout", "RequestTimeout", "Connection aborted", "Connection reset", "ConnectionError",
+)
 
 
 def _azure_cli_path() -> str:
@@ -21,7 +35,7 @@ def _azure_cli_path() -> str:
 
 
 def run_az(
-    args: list[str], *, timeout: int = 120, redact: tuple[str, ...] = ()
+    args: list[str], *, timeout: float = 120, redact: tuple[str, ...] = ()
 ) -> subprocess.CompletedProcess[str]:
     """Run Azure CLI without exposing arguments or unsanitized errors.
 
@@ -76,6 +90,49 @@ def run_az(
             f"az {operation} failed (exit {proc.returncode}){detail}"
         ) from None
     return proc
+
+
+def is_transient_az_failure(error: RuntimeError) -> bool:
+    """Whether a `run_az` failure can clear on a later attempt."""
+    return any(marker in str(error) for marker in _TRANSIENT_FAILURES)
+
+
+def poll_az_observation(
+    read: Callable[[float], T],
+    *,
+    budget_seconds: float,
+    interval_seconds: float,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[T | None, str | None]:
+    """Read until an observation is not empty or the budget ends.
+
+    Each read receives the remaining budget, in seconds and unrounded, as its
+    timeout, so no single read outlasts the budget. An empty observation or a
+    transient failure is read again after the interval. Any other failure is
+    raised at once, since repeating it only delays the report.
+
+    Returns:
+        The last observation, None when no read succeeded, and the text of the
+        last transient failure when the final read failed.
+    """
+    deadline = clock() + budget_seconds
+    observation: T | None = None
+    last_error: str | None = None
+    while (remaining := deadline - clock()) > 0:
+        try:
+            observation, last_error = read(remaining), None
+        except RuntimeError as error:
+            if not is_transient_az_failure(error):
+                raise
+            last_error = str(error)
+        if observation:
+            return observation, None
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleep(min(interval_seconds, remaining))
+    return observation, last_error
 
 
 def delete_arm_resource(

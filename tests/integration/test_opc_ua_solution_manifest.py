@@ -14,6 +14,7 @@ from tests.integration.helpers.assertions import (
     site_names,
     site_results,
 )
+from tests.integration.helpers.azure import poll_az_observation, run_az
 from tests.integration.helpers.kube import (
     KubectlError,
     apply_manifest,
@@ -53,11 +54,44 @@ EXPECTED_OVEN_DATA_KEYS = {"Temperature", "EnergyUse", "Weight"}
 # connector statically, which is the path the telemetry assertion covers.
 TEMPLATE_MANAGED_API_VERSION = "2026-07-01"
 
+# The schema registry API version that templates/deps/schema-registry.bicep deploys.
+SCHEMA_REGISTRY_API_VERSION = "2025-10-01"
+
+# Releases whose oven telemetry does not reach the broker, so the telemetry test
+# skips them. The schema registry check still runs on them.
+TELEMETRY_EXCLUDED_RELEASES = {
+    "2603": (
+        "AIO release 2603 leaves the oven asset and its inbound endpoint without "
+        "health, and its telemetry does not reach the broker, while the connector "
+        "still registers its schema. Release 2604 fixes connector health "
+        "retransmission and a connector startup timeout."
+    ),
+}
+
+# Releases whose schema registry lists no connector schema, so the schema
+# registry check skips them.
+_AIO_1_2_SCHEMA_REASON = (
+    "AIO 1.2 releases 2512 and 2602 list no schemas in the schema registry "
+    "after the solution deploys. Release 2602 lists none with the Contributor "
+    "role either, so the narrower role is not the cause. Releases 2603 and "
+    "2609 list a schema."
+)
+SCHEMA_EXCLUDED_RELEASES = {
+    "2512": _AIO_1_2_SCHEMA_REASON,
+    "2602": _AIO_1_2_SCHEMA_REASON,
+}
+
 
 def _release_config(orchestrator, site_name: str) -> dict:
     """The release configuration the deployment reads for one site."""
     _, data = load_aio_release(orchestrator, site_name, WORKSPACE_PATH)
     return data
+
+
+def _aio_release(orchestrator, site_name: str) -> str:
+    """The AIO release the site selects."""
+    release, _ = load_aio_release(orchestrator, site_name, WORKSPACE_PATH)
+    return str(release)
 
 
 def _aio_api_version(orchestrator, site_name: str) -> str:
@@ -86,6 +120,37 @@ def _opcua_connector_version(orchestrator, site_name: str) -> str:
         .get("opcUaConnector", {})
     )
     return str(connector_configuration.get("version") or "")
+
+
+def _schema_count(registry_id: str, timeout: float) -> int:
+    """The number of schemas on the first page of one registry's listing.
+
+    Reads with core Azure CLI, so the runner needs no CLI extension. The
+    registry ID is redacted from any error, and the raw response is never
+    reported.
+    """
+    proc = run_az(
+        [
+            "az",
+            "rest",
+            "--method",
+            "get",
+            "--url",
+            f"{registry_id}/schemas?api-version={SCHEMA_REGISTRY_API_VERSION}",
+            "-o",
+            "json",
+        ],
+        timeout=timeout,
+        redact=(registry_id,),
+    )
+    try:
+        listing = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        raise AssertionError("The schema registry listing was not valid JSON.") from None
+    schemas = listing.get("value") if isinstance(listing, dict) else None
+    if not isinstance(schemas, list):
+        raise AssertionError("The schema registry listing has no `value` list.")
+    return len(schemas)
 
 
 class TestOpcUaSolutionDeployment:
@@ -394,13 +459,16 @@ class TestOpcUaSolutionDataFlowing:
     asserts at least one message arrives with the expected oven schema.
     Proves the full upstream half of the data path: simulator → OPC UA
     connector → broker. The dataflow → Event Hub egress is not asserted
-    here. That is the cloud-side scope deferred to a follow-up.
+    here. That is the cloud-side scope deferred to a follow-up. The
+    connector's schema is also checked in the Site's schema registry.
 
     Earlier releases deploy the connector statically. Template-managed
     releases run when their release configuration declares the connector
     version. `samples/opc-ua-solution/README.md` links the Microsoft issue
     explaining why release 2607 has neither path, so that site is skipped
-    without spending the subscribe budget.
+    without spending the subscribe budget. The telemetry test also skips the
+    releases in `TELEMETRY_EXCLUDED_RELEASES`, and the schema check still runs
+    on them. The schema check skips the releases in `SCHEMA_EXCLUDED_RELEASES`.
     """
 
     SA_NAME = "scalekit-mqtt-test-client"
@@ -414,15 +482,29 @@ class TestOpcUaSolutionDataFlowing:
     # room for apk install plus pod scheduling.
     SUBSCRIBE_WAIT_SECONDS = 360
     POD_TIMEOUT_SECONDS = 600
+    # The connector writes its schema asynchronously. The telemetry test runs
+    # first, so the connector is already sampling when the schema read starts.
+    SCHEMA_WAIT_SECONDS = 180
+    SCHEMA_POLL_SECONDS = 10
 
     def test_oven_telemetry_observed_on_mqtt(
         self, opc_ua_solution_result, aio_namespace, kubectl_available, orchestrator
     ):
         checked = 0
+        skip_reasons: list[str] = []
         for name in site_names(opc_ua_solution_result):
+            release = _aio_release(orchestrator, name)
+            if release in TELEMETRY_EXCLUDED_RELEASES:
+                skip_reasons.append(TELEMETRY_EXCLUDED_RELEASES[release])
+                continue
             api_version = _aio_api_version(orchestrator, name)
             connector_version = _opcua_connector_version(orchestrator, name)
             if api_version >= TEMPLATE_MANAGED_API_VERSION and not connector_version:
+                skip_reasons.append(
+                    "Release 2607 uses the template-managed connector without a "
+                    "release-provided ConnectorTemplate, a documented limitation, "
+                    "so no telemetry is expected."
+                )
                 continue
             manifest = mqtt_subscriber_pod_manifest(
                 sa_name=self.SA_NAME,
@@ -493,8 +575,64 @@ class TestOpcUaSolutionDataFlowing:
             checked += 1
 
         if checked == 0:
-            pytest.skip(
-                "Every site under test uses the template-managed connector "
-                "without a release-provided ConnectorTemplate. Release 2607 "
-                "has this documented limitation, so no telemetry is expected."
+            pytest.skip(" ".join(dict.fromkeys(skip_reasons)))
+
+    def test_the_schema_registry_accepts_a_write_after_deployment(
+        self, aio_install_result, opc_ua_solution_result, orchestrator
+    ):
+        """Smoke evidence that a schema reaches the Site's schema registry.
+
+        The connector for OPC UA creates a schema for each asset source, and
+        AIO stores it through the AIO extension's identity. Each run creates a
+        new registry, so a listed schema shows that a write to it succeeded.
+        It does not identify the connector's schema, and it does not prove
+        which role assignment authorized the write. Sites without a running
+        connector are skipped, as above, and so are the releases in
+        `SCHEMA_EXCLUDED_RELEASES`.
+        """
+        checked = 0
+        skip_reasons: list[str] = []
+        for name in site_names(opc_ua_solution_result):
+            release = _aio_release(orchestrator, name)
+            if release in SCHEMA_EXCLUDED_RELEASES:
+                skip_reasons.append(SCHEMA_EXCLUDED_RELEASES[release])
+                continue
+            api_version = _aio_api_version(orchestrator, name)
+            connector_version = _opcua_connector_version(orchestrator, name)
+            if api_version >= TEMPLATE_MANAGED_API_VERSION and not connector_version:
+                skip_reasons.append(
+                    "A release without an OPC UA connector version runs no "
+                    "connector, so no connector schema is expected."
+                )
+                continue
+            install_step = find_step(aio_install_result, name, "schema-registry")
+            registry = assert_output_exists(install_step, "schemaRegistry")
+            registry_id = registry.get("id") if isinstance(registry, dict) else None
+            assert registry_id, (
+                f"Site '{name}': aio-install schema-registry.schemaRegistry has "
+                "no `id` field."
             )
+
+            try:
+                count, last_error = poll_az_observation(
+                    lambda timeout: _schema_count(registry_id, timeout),
+                    budget_seconds=self.SCHEMA_WAIT_SECONDS,
+                    interval_seconds=self.SCHEMA_POLL_SECONDS,
+                )
+            except RuntimeError as error:
+                pytest.fail(f"Site '{name}': the schema registry could not be read: {str(error).rstrip('.')}.")
+
+            if not count:
+                observation = (
+                    "could not be read" if count is None else f"listed {count} schemas"
+                )
+                detail = f" Last read error: {last_error.rstrip('.')}." if last_error else ""
+                pytest.fail(
+                    f"Site '{name}': after {self.SCHEMA_WAIT_SECONDS}s the schema "
+                    f"registry {observation}.{detail} Check the connector's status "
+                    "and the AIO extension's role on the registry."
+                )
+            checked += 1
+
+        if checked == 0:
+            pytest.skip(" ".join(dict.fromkeys(skip_reasons)))

@@ -97,6 +97,29 @@ properties:
 
 If not specified, the Site inherits the value from its parent template. Every committed Site in this workspace inherits `base-site.yaml`, directly or through a shared template, and `base-site.yaml` declares `"2609"`. A manifest that loads the release file fails preparation for a Site that carries no `aioRelease` at all, reporting that the Site does not carry the property the path selects on.
 
+## Pin an extension version or train
+
+Each AIO release file sets the version and release train of the AIO, secret store and cert-manager Arc extensions. For an advanced case, such as a build that Microsoft support asks you to run, a Site or SiteTemplate can set them under `parameters`. Set only the keys you need:
+
+```yaml
+# sites/munich-prod.yaml
+properties:
+  aioRelease: "2609"
+parameters:
+  aioVersion: "<AIO version>"
+  aioTrain: stable
+  secretStoreVersion: "<secret store version>"
+  secretStoreTrain: stable
+  certManagerVersion: "<cert-manager version>"
+  certManagerTrain: stable
+```
+
+These Site values outrank the release file, which `aio-install` and `aio-upgrade` attach at manifest level. A SiteTemplate value applies to each Site that inherits it, and a Site value replaces it. The IoT Operations API version and the release's other settings still come from the release file. See [parameter resolution](parameter-resolution.md#merge-order).
+
+Scale Kit qualifies each AIO release with its own versions, so an override runs a combination that its tests have not covered. Removing the keys makes the next `aio-install` or `aio-upgrade` run target the release's values. On `aio-upgrade` that target still passes the [upgrade path check](#supported-upgrade-paths), so removing a pin above the release's AIO version requests a downgrade, which is refused.
+
+`aio-upgrade` checks an overridden AIO version and train like any target. It refuses a target that is not a valid semantic version, a downgrade, a switch between preview and GA, or a version and train that do not match, and checks a version and train that `upgrade-paths.yaml` lists as it checks that release. For any other valid target, including a build of a listed version such as `1.4.112+support.1`, it shows a warning that the path was not checked. Microsoft pins the secret store and cert-manager versions for each AIO release, so `aio-upgrade` does not check their paths.
+
 ## Available AIO releases
 
 Every file in `workspaces/iot-operations/parameters/aio-releases/` is a shipped AIO release:
@@ -167,10 +190,23 @@ This applies to every resource area a Site selects through `properties.resourceS
 
 ### Supported upgrade paths
 
-Azure IoT Operations supports upgrade to any patch of the same minor version, or to the next minor version. Move across several minor versions one minor version at a time, for example from a 1.2.x release through a 1.3.x release to a 1.4.x release. A downgrade, or a move between preview and GA in either direction, requires uninstall and reinstall. See [Upgrade Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-iot-ops/howto-upgrade) for the authoritative rules, and the [upgrade operation guide](../workspaces/iot-operations/manifests/aio-upgrade/README.md#choose-a-supported-upgrade-path) for the minor version of each AIO release and the broker redundancy requirement.
+Microsoft lists, for each AIO version, the versions that can upgrade to it, in the "Upgrade From (AIO)" column of [IoT Operations versions](https://aka.ms/aio-versions). For example, AIO release 2609 (1.4.112) lists the AIO versions of 2512 to 2608, so it can skip a minor version. `templates/aio/upgrade/upgrade-paths.yaml` copies that list for each AIO release in this workspace, with the page revision and retrieval date.
 
-The optional E2E workflow can exercise selected upgrades between adjacent AIO releases,
-such as `2608` to `2609`. A passing dispatch establishes its selected
+`aio-upgrade` reads the instance and its default broker at one chosen AIO API version, currently the newest in this workspace, and the AIO Arc extension through the instance's custom location, then checks the installed AIO version against that list before any read that the target release selects and before any change. It compares versions by [Semantic Versioning](https://semver.org) precedence, without build metadata. A listed version and a rerun match the exact version, so a build such as `1.4.112+support.1` is not the listed `1.4.112`. It stops in these cases:
+
+- The target's list does not include the installed version. The message names the AIO release to upgrade to first when a release in this workspace offers a path.
+- The target is older than the installed version, because Azure IoT Operations does not support a downgrade.
+- The version change is a switch between preview and GA, in either direction. A version with a prerelease label, such as `1.6.0-preview.60`, is a preview version whatever its release train.
+- The extension's release train does not match its installed version, or the target train does not match the target version.
+- The target AIO version is not a valid semantic version.
+- The instance's default broker has a backend redundancy factor of 1, which cannot upgrade, and the run is a version change: anything but a settled rerun at the installed version and train with no other pending version request. Only an invalid or incoherent target is reported before it.
+- The custom location, host cluster or AIO extension that it read is not the instance's own in the Site's subscription and resource group.
+
+A downgrade, a switch between preview and GA, or a broker with a factor of 1 needs an uninstall and reinstall. When nothing above stops the run, the upgrade continues and Site Ops shows a warning that the path was not checked when the target is a version and train that the table does not list, for example through an `aioVersion` override, when the instance or the target uses a train other than `stable` or `preview`, or when the extension's installed version or release train, or the broker's factor, cannot be read. The extension update applies the target that the check decided on, checks it again before it writes, and reports any warning the check did not. It stops before any write when a parameter file on `update-extensions` sets another target, so set a target override on the Site, or on `check-upgrade-path` in custom content. See [Upgrade Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-iot-ops/howto-upgrade) for Microsoft's guidance, and the [upgrade operation guide](../workspaces/iot-operations/manifests/aio-upgrade/README.md#choose-a-supported-upgrade-path) for the AIO version of each release and the broker redundancy requirement.
+
+The check starts from the AIO version the extension runs. When an earlier change did not complete, the extension requests a different version, and Site Ops shows a warning that names both. A refusal names both versions too. An empty `aioVersion` keeps the installed version. When `aio-upgrade` cannot read that version, or an earlier change did not complete, it stops and asks you to select the target AIO release explicitly.
+
+Microsoft states that individual upgrade paths require release qualification. The optional E2E workflow can exercise selected upgrades, such as `2608` to `2609`. A passing dispatch establishes its selected
 integration assertions. It is not a general readiness or support
 certification for another cluster or upgrade path.
 
@@ -178,15 +214,16 @@ certification for another cluster or upgrade path.
 
 Sample templates under `samples/<name>/template.bicep` (e.g. `samples/opc-ua-solution/template.bicep`) pin every `Microsoft.IoTOperations/*` and `Microsoft.DeviceRegistry/*` reference to the **oldest supported** API version in the matrix above. They rely on resource provider backward compatibility so a single file works against every shipped AIO release. Bump these pins only when the oldest supported API version is removed from the matrix, not on every AIO release. The workspace test `test_samples_pin_to_oldest_api_version` enforces this.
 
-This policy applies to samples. The platform fundamentals (the top level of `templates/aio/`, and `templates/deps/`) and the catalog templates driven by configuration under `templates/aio/dataflows/` and `templates/aio/assets/` use the dispatch for each API version described under "Adding a new AIO release", so a Site's resources are written at the API version its AIO release ships. Adding an AIO release that introduces an API version therefore means adding a catalog module too, which `tests/workspace/test_aio_dispatch_shape.py` checks. See [resource-catalog.md](resource-catalog.md).
+This policy applies to samples. The platform fundamentals (the top level of `templates/aio/`, and `templates/deps/`) and the catalog templates driven by configuration under `templates/aio/dataflows/` and `templates/aio/assets/` use the dispatch for each API version described under "Adding a new AIO release", so a Site's resources are written at the API version its AIO release ships. Adding an AIO release that introduces an API version therefore means adding a catalog module too, which `tests/workspace/test_aio_dispatch_shape.py` checks. See [resource-catalog.md](resource-catalog.md). One read pins a chosen API version instead, currently the newest: `templates/aio/upgrade/resolve-aio-extension.bicep`, where `aio-upgrade` finds the AIO extension and the default broker before it checks the upgrade path, at an API version that does not depend on the target release.
 
 ## Adding a new AIO release
 
-1. **Ship the release YAML.** Create `parameters/aio-releases/<release>.yaml` with the required version, train, API, dependency, and `aioReleaseConfiguration` fields used by the supported release matrix.
+1. **Ship the release YAML.** Create `parameters/aio-releases/<release>.yaml` with the required version, train, API, dependency, and `aioReleaseConfiguration` fields used by the supported release matrix. Add its row to `templates/aio/upgrade/upgrade-paths.yaml` with the same version and train, and Microsoft's "Upgrade From (AIO)" list copied verbatim. Update the table's `source` revision and retrieval date. `tests/workspace/test_aio_upgrade_paths.py` checks the row against the release file and checks the listed paths.
 2. **If `aioApiVersion` is new**, extend every consumer of the AIO API version:
    - `templates/aio/instance.bicep`: add to `@allowed` on `param aioApiVersion`, add a new conditional `module instance_<YYYY>` block, move the version that was newest from `else` into an explicit equality, make the new version the `else`.
    - `templates/aio/modules/update-instance.bicep`: same pattern. The file header has a checklist.
    - `templates/aio/resolve-aio.bicep`: add the matching read module for that version and its active output branch.
+   - `templates/aio/upgrade/resolve-aio-extension.bicep`: decide whether its instance and broker reads use the new API version. `aio-upgrade` reads there, at one chosen API version, before it checks the upgrade path. Adopt the new version once live runs qualify those reads for every supported source release, or keep the current one, and record the decision in `IDENTITY_API` in `tests/workspace/test_aio_upgrade_paths.py`.
    - `templates/secretsync/enable-secretsync.bicep`: extend the `aioApiVersion` allowlist used by the instance update.
    - `templates/aio/upgrade/update-extensions.bicep`: extend the allowlist used by extension defaults specific to an AIO release.
    - `templates/aio/upgrade/deploy-release-resources.bicep`: add the matching conditional module.
@@ -222,7 +259,7 @@ This policy applies to samples. The platform fundamentals (the top level of `tem
 
 When an AIO release reaches end of life (tied to AIO's official support window), drop it from the workspace.
 
-1. **Remove the release YAML.** Delete `parameters/aio-releases/<release>.yaml`. Git history preserves the values for future reference.
+1. **Remove the release YAML.** Delete `parameters/aio-releases/<release>.yaml` and its row in `templates/aio/upgrade/upgrade-paths.yaml`. Keep its version in other rows' lists, so the check can still name a first hop for an instance that runs it. Git history preserves the values for future reference.
 2. **Verify no Site still pins the removed AIO release.** Run `pytest tests/workspace/ -q`. `test_all_sites_aio_releases_have_config_files` fails fast on any Site that references the missing YAML. Update those Sites to a supported AIO release.
 3. **Remove orphaned Bicep modules for API versions.** If no remaining AIO release uses a given `aioApiVersion` or `adrApiVersion`, the corresponding modules for that version and their `@allowed` + conditional dispatch entries can be removed. For `aioApiVersion` these are `instance-<YYYY-MM-DD>.bicep`, `resolve-instance-<YYYY-MM-DD>.bicep`, `update-instance-<YYYY-MM-DD>.bicep`, `upgrade/modules/deploy-release-resources-<YYYY-MM-DD>.bicep` and `dataflows/modules/dataflows-<YYYY-MM-DD>.bicep`. For `adrApiVersion` they are `adr-ns-<YYYY-MM-DD>.bicep` and `assets/modules/assets-<YYYY-MM-DD>.bicep`. Leave them if any supported release still uses the API version.
 4. **Update sample template API pins if needed.** Samples under `samples/<name>/template.bicep` pin to the **oldest supported** API version. If removing the EOL AIO release leaves a newer oldest supported version, bump the pins. `test_samples_pin_to_oldest_api_version` enforces this.
@@ -239,6 +276,8 @@ Release misconfigurations surface at these points:
 | Workflow prep job | Every requested `aio-releases` entry has a matching YAML | E2E dispatch (`e2e-test.yaml`) |
 | Workspace unit tests | `@allowed` membership, coverage of all Sites and of `base-site.yaml` | Every CI run |
 | Workspace unit tests | `TestUpdateInstanceDispatch`: parameter parity between callers and the dispatcher | Every CI run |
+| Workspace unit tests | `upgrade-paths.yaml` rows equal the release files, and the upgrade decision for every listed pair | Every CI run |
+| `aio-upgrade` | The installed AIO version is in the target's upgrade list, with no downgrade and no switch between preview and GA | After the instance and extension reads and before any change, and again before the extension update |
 | Live integration | Deployed `aioExtension.version` equals YAML's `aioVersion` | E2E matrix (per cell) |
 
 ## See also

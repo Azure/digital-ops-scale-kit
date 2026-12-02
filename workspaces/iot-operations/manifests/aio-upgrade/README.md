@@ -11,11 +11,12 @@ instance children.
 
 ## Choose a supported upgrade path
 
-Microsoft supports upgrading an instance to any patch of the same minor
-version, or to the next minor version. To downgrade, or to move between a
-preview and a generally available version in either direction, uninstall
-and install the desired version instead. AIO does not upgrade live, so
-expect downtime. See
+Microsoft lists, for each AIO version, the versions that can upgrade to it.
+See the "Upgrade From (AIO)" column in
+[IoT Operations versions](https://aka.ms/aio-versions). A downgrade, or a
+switch between a preview and a generally available version in either
+direction, needs an uninstall and an install of the desired version. AIO does
+not upgrade live, so expect downtime. See
 [Upgrade Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-iot-ops/howto-upgrade).
 
 Each AIO release in this workspace installs one AIO version:
@@ -32,28 +33,77 @@ Each AIO release in this workspace installs one AIO version:
 | 2608 | 1.4.73 | 1.4 |
 | 2609 | 1.4.112 | 1.4 |
 
-Before you choose a target, find the version the instance runs. The
-instance's Overview page in the Azure portal shows it, and so does
-`az iot ops show --name <instance> --resource-group <resource-group> --query properties.version`.
-The AIO Arc extension's version, on the cluster's Extensions page or from
-`az k8s-extension list --cluster-name <cluster> --resource-group <resource-group> --cluster-type connectedClusters --output table`,
-matches the AIO version column exactly.
+Before you choose a target, find the AIO version the instance runs. That is
+the AIO Arc extension's `currentVersion`, and `aio-upgrade` decides from it.
+The extension's `version` is the version it requests. The two differ while an
+earlier change has not completed. Read both, with the release train:
 
-Move one minor version at a time. From a 1.2 release, upgrade to a 1.3
-release before a 1.4 release. Never select an AIO release older than the one
-the instance runs, because Microsoft does not support a downgrade.
-`aio-upgrade` applies the AIO release you select without checking the path,
-so choose a supported transition from the instance's current release.
+```bash
+az k8s-extension list --cluster-name <cluster> --resource-group <resource-group> --cluster-type connectedClusters --query "[?extensionType=='microsoft.iotoperations'].{installed: currentVersion, requested: version, train: releaseTrain}" --output table
+```
+
+When the instance runs an AIO release from this workspace, `installed`
+matches that release's AIO version in the table above.
+
+Choose a target whose list includes the version the instance runs. AIO
+releases 2607 to 2609 upgrade from any 1.3 or 1.2 release in this workspace.
+
+`aio-upgrade` reads the instance and its default broker at one chosen AIO
+API version, and the AIO Arc extension through the instance's custom
+location, then checks the path before any read that the target release
+selects. It stops before any change
+when the target's list does not include it, when the target is older, or
+when the version change switches between preview and GA. It also stops
+when the custom location, host cluster or AIO extension that it read is not
+the instance's own in the Site's subscription and resource group. The message names the AIO release to upgrade to first when a release
+in this workspace offers a path, for example:
+
+```text
+Microsoft's supported upgrade list for AIO release 2609 (1.4.112) does not include AIO 1.1.69. Upgrade to AIO release 2606 first.
+```
+
+Upgrade to the AIO release that the message names, then to your target.
+When no release in this workspace offers a path, the message points to
+Microsoft's list instead. A rerun at the installed AIO release passes. When
+the extension reports no readable installed version, or the target is an AIO
+version that this workspace does not list, such as a build of a listed
+version, and nothing else refuses it, the upgrade continues and Site Ops
+shows a warning that the path was not checked. The check and the extension
+update use the AIO extension at the cluster that hosts the instance, and the
+extension update applies the target that the check decided on and checks it
+again before it changes any extension. A target set only in a parameter file
+of `update-extensions` stops the upgrade before any change. To target an extension version or release train other than the
+AIO release's, see
+[Pin an extension version or train](../../../../docs/aio-releases.md#pin-an-extension-version-or-train).
+
+The check compares full resource IDs as ARM does, so IDs that differ only in
+letter case name the same resource. A resource URL, or an ID with a query
+string such as `?api-version=`, is not a resource ID and does not match. The
+custom location must list the AIO extension in its `clusterExtensionIds`,
+as every Scale Kit installation does. When it omits the extension, or lists
+an earlier one, the upgrade stops before any change with a message that
+names both. Add the AIO extension's ID to the custom location's cluster
+extensions, or reinstall. An AIO extension that Scale Kit did not name is
+outside what `aio-upgrade` supports, and its read fails before the check.
 
 The MQTT broker upgrades through rolling updates, which need a backend
 redundancy factor of 2 or more. Microsoft does not support broker upgrades
-with a factor of 1. Scale Kit installs with 2 by default, so keep
-`parameters.brokerConfig.backendRedundancyFactor` at 2 or more.
+with a factor of 1, and the default broker can't be modified after
+deployment. `aio-upgrade` reads the default broker's factor and stops before
+any write when a version change finds 1. Every run is a version change except
+a settled rerun at the installed version and train with no other pending
+version request. Uninstall such an instance and install the target AIO
+release with 2 or more. When the broker reports no factor, a version change
+shows a warning. A failed broker read, such as a missing broker or denied
+access, fails the Site before any change, even for a rerun. The deployment
+identity needs `Microsoft.IoTOperations/instances/brokers/read`, which
+Contributor includes. Scale Kit installs with 2 by default and accepts 2 to
+5 for `parameters.brokerConfig.backendRedundancyFactor`.
 
-Scale Kit's live tests have exercised selected adjacent upgrades: 2604 to
-2605, 2606 to 2607 and 2608 to 2609. These tests support the content in
-this workspace. They do not certify another cluster or upgrade path,
-which Microsoft's guidance governs.
+Scale Kit's live tests have exercised selected upgrades: 2604 to 2605, 2606
+to 2607 and 2608 to 2609. These tests support the content in this
+workspace. They do not certify another cluster or upgrade path, which
+Microsoft's guidance governs.
 
 ## Prepare the upgrade
 
@@ -155,7 +205,8 @@ siteops -w workspaces/iot-operations deploy manifests/aio-upgrade/manifest.yaml 
 
 Use the intended Azure identity and permissions for the selected resource
 updates. The plan performs local preparation, not an effective RBAC or
-assessment of workload health. The explicit selector replaces the manifest's
+assessment of workload health. It lists the `check-upgrade-path` step, and
+the check itself runs during deployment. The explicit selector replaces the manifest's
 default for the development fleet.
 
 ## Outcome and recovery

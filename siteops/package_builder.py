@@ -253,6 +253,33 @@ def _require_input_contract_features(
             )
 
 
+def _require_manifest_features(
+    workspace_path: Path,
+    manifests: tuple[str, ...],
+    required_features: tuple[str, ...],
+) -> None:
+    """Require the package to declare every feature that a packaged Manifest requires.
+
+    Package admission then refuses the package on an engine that a Manifest's
+    own admission would refuse, before anything is extracted or run.
+    """
+    for manifest_path in manifests:
+        try:
+            manifest = Manifest.from_file(
+                workspace_path.joinpath(*manifest_path.split("/")),
+                workspace_root=workspace_path,
+            )
+        except (ValueError, yaml.YAMLError):
+            raise ArtifactError(
+                "Workspace deployment entries or template paths are invalid."
+            ) from None
+        missing = sorted(set(manifest.required_features) - set(required_features))
+        if missing:
+            raise ArtifactError(
+                f"Manifest '{manifest_path}' requires the package feature(s) {', '.join(missing)}."
+            )
+
+
 def workspace_bicep_sources(root: Path, workspace: str) -> tuple[str, ...]:
     """Return Bicep deployment roots discovered throughout the workspace."""
     return tuple(
@@ -551,7 +578,13 @@ def build_package(
         directory=True,
     )
     manifests, template_sources = _discover_workspace(snapshot, workspace)
+    features = (
+        required_features
+        if package.COMPILED_TEMPLATE_FEATURE in required_features
+        else (*required_features, package.COMPILED_TEMPLATE_FEATURE)
+    )
     _require_input_contract_features(snapshot, workspace, manifests, paths, required_features)
+    _require_manifest_features(workspace_path, manifests, features)
     requires_bicep = any(
         Path(source).suffix.casefold() == ".bicep"
         for source in template_sources
@@ -608,11 +641,6 @@ def build_package(
             if total > package.MAX_TOTAL_BYTES:
                 raise ArtifactError("The package source exceeds its total byte limit.")
     files = tuple(sorted(records, key=lambda entry: entry.path))
-    features = (
-        required_features
-        if package.COMPILED_TEMPLATE_FEATURE in required_features
-        else (*required_features, package.COMPILED_TEMPLATE_FEATURE)
-    )
     metadata = package.WorkspacePackage(
         kit_id, version, source_revision, workspace, siteops_range, features,
         files, package.workspace_tree_digest(files, workspace), tuple(mappings),

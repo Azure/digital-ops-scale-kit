@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from tests.integration.helpers.azure import delete_arm_resource, run_az
+from tests.integration.helpers.azure import delete_arm_resource, poll_az_observation, run_az
 
 RESOURCE_ID = (
     "/subscriptions/00000000-0000-0000-0000-000000000000/"
@@ -127,3 +127,75 @@ def test_delete_arm_resource_uses_exact_id_and_api_version(monkeypatch):
         RESOURCE_ID,
         "private-name",
     )
+
+
+class _Clock:
+    """A monotonic clock that only moves when the poll sleeps or a read takes time."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def _reader(clock, results, *, takes=5.0):
+    seen = []
+
+    def read(timeout):
+        seen.append(timeout)
+        clock.now += takes
+        result = results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    return read, seen
+
+
+def test_poll_gives_each_read_the_remaining_budget():
+    clock = _Clock()
+    read, timeouts = _reader(clock, [0, 0, 3])
+    assert poll_az_observation(read, budget_seconds=60, interval_seconds=10, clock=clock, sleep=clock.sleep) == (3, None)
+    assert timeouts == [60, 45, 30]
+
+
+def test_poll_reads_again_after_a_transient_failure():
+    clock = _Clock()
+    read, timeouts = _reader(clock, [RuntimeError("az rest failed (exit 1): Service Unavailable"), 2])
+    assert poll_az_observation(read, budget_seconds=60, interval_seconds=10, clock=clock, sleep=clock.sleep) == (2, None)
+    assert len(timeouts) == 2
+
+
+@pytest.mark.parametrize("message", [
+    "az rest failed (exit 1): Forbidden({\"error\": {\"code\": \"AuthorizationFailed\"}})",
+    "az rest failed (exit 1): Not Found",
+    "Could not start the Azure CLI command.",
+])
+def test_poll_raises_a_permanent_failure_at_once(message):
+    clock = _Clock()
+    read, timeouts = _reader(clock, [RuntimeError(message), 1])
+    with pytest.raises(RuntimeError, match="failed|Could not start"):
+        poll_az_observation(read, budget_seconds=60, interval_seconds=10, clock=clock, sleep=clock.sleep)
+    assert len(timeouts) == 1
+
+
+def test_poll_stops_at_the_budget_with_the_last_observation():
+    clock = _Clock()
+    read, timeouts = _reader(clock, [0, RuntimeError("Timed out waiting for the Azure CLI command to complete."), 0, 0])
+    assert poll_az_observation(read, budget_seconds=40, interval_seconds=10, clock=clock, sleep=clock.sleep) == (0, None)
+    assert timeouts == [40, 25, 10]
+
+
+@pytest.mark.parametrize(("budget", "expected"), [
+    pytest.param(0.1, [0.1], id="less-than-a-second"),
+    pytest.param(12.5, [12.5, 2.5], id="a-fraction-left-after-a-retry"),
+])
+def test_poll_never_gives_a_read_more_than_the_remaining_budget(budget, expected):
+    clock = _Clock()
+    read, timeouts = _reader(clock, [0, 0], takes=min(budget, 5.0))
+    poll_az_observation(read, budget_seconds=budget, interval_seconds=5, clock=clock, sleep=clock.sleep)
+    assert timeouts == pytest.approx(expected)

@@ -34,7 +34,23 @@
 //     equivalent for scalekit-managed installs and avoids a snapshot field for a
 //     value scalekit owns. If Microsoft ever changes the default cert-manager
 //     namespace, both install and this template must be updated together.
+//
+// Upgrade path: before any write, the effective AIO target passes the same
+// decision as the check-upgrade-path step (upgrade-path.bicep), from the
+// installed `aio.currentVersion`. In aio-upgrade, `aioVersion` and `aioTrain`
+// are chained from that step's checked target, and `checkedAioVersion` and
+// `checkedAioTrain` record it. A step parameter file that outranks the
+// chained target so that this step would apply another version or train
+// fails this deployment, so both steps decide on one extension snapshot and
+// one target. A refused version change fails it too, and every extension PUT
+// below reads a guarded value, so none of them runs. An empty target keeps the
+// installed version, and is refused when that version is unreadable or an
+// earlier change did not complete. The `warnings` output reports what this
+// decision found and the early check did not. Without a checked target, as
+// in custom content that runs no check, this step decides alone.
 // -------------------------------------------------------------------------------------
+
+import { preserved, targetDecision, upgradePaths } from 'upgrade-path.bicep'
 
 // =====================================================================================
 // Parameters: connected cluster + resolved snapshots (from resolve-extensions chaining)
@@ -43,7 +59,7 @@
 @description('Name of the Arc-connected cluster hosting the AIO instance.')
 param connectedClusterName string
 
-@description('AIO extension snapshot from resolve-extensions.outputs.aio. Carries name, version, releaseTrain, configurationSettings, identityType.')
+@description('AIO extension snapshot from resolve-aio-extension.outputs.aio, the snapshot that check-upgrade-path decided on. Carries name, version, currentVersion, releaseTrain, configurationSettings, identityType.')
 param aio object
 
 @description('Secret store extension snapshot from resolve-extensions.outputs.secretStore.')
@@ -56,6 +72,15 @@ param certManager object
 @description('Whether scalekit owns cert-manager on this cluster. Sourced from `site.properties.deployOptions.enableCertManager`. False skips the cert-manager extension PUT and assumes cert-manager is externally managed.')
 param enableCertManager bool
 
+@description('Warnings the check-upgrade-path step already reported, from its `warnings` output. The `warnings` output of this step leaves them out.')
+param pathCheckWarnings array = []
+
+@description('AIO version that check-upgrade-path checked, from its targetVersion output. When set, this step fails before any write if it would apply another AIO version or train. Empty when no check ran.')
+param checkedAioVersion string = ''
+
+@description('AIO release train that check-upgrade-path checked, from its targetTrain output. Compared without regard to case.')
+param checkedAioTrain string = ''
+
 // =====================================================================================
 // Parameters: target versions. All optional. Empty = preserve resolved.
 // Names mirror the keys in `parameters/aio-releases/<release>.yaml` so the release config
@@ -63,10 +88,10 @@ param enableCertManager bool
 // install path consumes).
 // =====================================================================================
 
-@description('Target version for the AIO Arc extension. Empty preserves the resolved current version.')
+@description('Target version for the AIO Arc extension. In aio-upgrade, chained from check-upgrade-path.outputs.targetVersion, and a parameter file on this step that changes it stops the step. Empty keeps the installed version.')
 param aioVersion string = ''
 
-@description('Target release train for the AIO Arc extension. Empty preserves the resolved current train.')
+@description('Target release train for the AIO Arc extension. In aio-upgrade, chained from check-upgrade-path.outputs.targetTrain, and a parameter file on this step that changes it stops the step. Empty preserves the resolved current train.')
 param aioTrain string = ''
 
 @description('IoT Operations API version for release-specific extension configuration defaults.')
@@ -108,8 +133,9 @@ param certManagerConfigurationOverrides object = {}
 // Effective values: empty target preserves the resolved current value.
 // =====================================================================================
 
-var effectiveAioVersion = !empty(aioVersion) ? aioVersion : aio.version
-var effectiveAioTrain = !empty(aioTrain) ? aioTrain : aio.releaseTrain
+var installedAioVersion = aio.?currentVersion ?? ''
+var effectiveAioVersion = preserved(aioVersion, installedAioVersion)
+var effectiveAioTrain = preserved(aioTrain, aio.releaseTrain)
 var releaseExtensionConfiguration = aioReleaseConfiguration.?extension ?? {}
 var releaseAioConfigurationOverrides = releaseExtensionConfiguration.?configurationOverrides ?? {}
 var configureSecurityPkiSubjectName = aioApiVersion == '2026-07-01' || bool(releaseExtensionConfiguration.?securityPkiSubjectName ?? false)
@@ -169,6 +195,29 @@ var effectiveCertManagerVersion = !empty(certManagerVersion) ? certManagerVersio
 var effectiveCertManagerTrain = !empty(certManagerTrain) ? certManagerTrain : certManager.releaseTrain
 
 // =====================================================================================
+// Upgrade path guard: each PUT reads its version through the decision.
+// =====================================================================================
+
+var upgradePath = targetDecision(installedAioVersion, aio.releaseTrain, aio.version, aioVersion, aioTrain, upgradePaths)
+
+// A parameter file on this step that outranks the chained target would apply a
+// target that check-upgrade-path did not decide on, so this step stops instead.
+var appliesCheckedTarget = empty(checkedAioVersion) || (effectiveAioVersion == checkedAioVersion && toLower(effectiveAioTrain) == toLower(checkedAioTrain))
+var uncheckedTarget = 'update-extensions would apply AIO ${effectiveAioVersion}${onTrain(effectiveAioTrain)}, but check-upgrade-path checked AIO ${checkedAioVersion}${onTrain(checkedAioTrain)}. Set the AIO target on the Site, or on the check-upgrade-path step in custom content, not on update-extensions.'
+var upgradeRefused = !appliesCheckedTarget || upgradePath.status == 'refused'
+var refusal = appliesCheckedTarget ? upgradePath.message : uncheckedTarget
+var guardedAioVersion = upgradeRefused ? fail(refusal) : effectiveAioVersion
+var guardedSecretStoreVersion = upgradeRefused ? fail(refusal) : effectiveSecretStoreVersion
+var guardedCertManagerVersion = upgradeRefused ? fail(refusal) : effectiveCertManagerVersion
+
+func onTrain(train string) string => empty(train) ? '' : ' on the ${train} train'
+
+// The early check reports what it saw. This step adds only what it did not,
+// such as its decision in custom content that runs no check.
+var pathCheckMessages = map(pathCheckWarnings, warning => warning.message)
+var upgradePathWarnings = filter(upgradePath.warnings, warning => !contains(pathCheckMessages, warning.message))
+
+// =====================================================================================
 // Cluster reference (extensions are scoped to the connected cluster).
 // =====================================================================================
 
@@ -186,7 +235,7 @@ resource aioExtensionUpdate 'Microsoft.KubernetesConfiguration/extensions@2023-0
   identity: aio.identity
   properties: {
     extensionType: aio.extensionType
-    version: effectiveAioVersion
+    version: guardedAioVersion
     releaseTrain: effectiveAioTrain
     autoUpgradeMinorVersion: false
     scope: {
@@ -218,7 +267,7 @@ resource secretStoreExtensionUpdate 'Microsoft.KubernetesConfiguration/extension
   identity: secretStore.identity
   properties: {
     extensionType: secretStore.extensionType
-    version: effectiveSecretStoreVersion
+    version: guardedSecretStoreVersion
     releaseTrain: effectiveSecretStoreTrain
     autoUpgradeMinorVersion: false
     // union() preserves existing keys and overlays overrides. Keys removed in
@@ -240,7 +289,7 @@ resource certManagerExtensionUpdate 'Microsoft.KubernetesConfiguration/extension
   identity: certManager.identity
   properties: {
     extensionType: certManager.extensionType
-    version: effectiveCertManagerVersion
+    version: guardedCertManagerVersion
     releaseTrain: effectiveCertManagerTrain
     autoUpgradeMinorVersion: false
     scope: {
@@ -268,6 +317,9 @@ output certManagerExtensionId string = enableCertManager ? certManagerExtensionU
 @description('Effective version applied to the AIO Arc extension.')
 output aioVersionApplied string = effectiveAioVersion
 
+@description('Warnings for Site Ops to show: what the upgrade path decision found that check-upgrade-path did not report.')
+output warnings array = upgradePathWarnings
+
 @description('IoT Operations API version whose release defaults were applied.')
 output aioApiVersionApplied string = aioApiVersion
 
@@ -283,6 +335,7 @@ output aioPostUpdate object = {
   name: aioExtensionUpdate.name
   extensionType: aioExtensionUpdate.properties.extensionType
   version: aioExtensionUpdate.properties.?version ?? ''
+  currentVersion: aioExtensionUpdate.properties.?currentVersion ?? ''
   releaseTrain: aioExtensionUpdate.properties.?releaseTrain ?? ''
   configurationSettings: aioExtensionUpdate.properties.?configurationSettings ?? {}
   identity: aioExtensionUpdate.?identity ?? { type: 'None' }

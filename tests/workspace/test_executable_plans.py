@@ -59,6 +59,7 @@ _AIO_INSTALL_TEMPLATES = {
     "aio-instance": Path("templates/aio/instance.bicep"),
     "schema-registry-role": Path("templates/deps/schema-registry-role.bicep"),
     "resolve-aio": Path("templates/aio/resolve-aio.bicep"),
+    "check-secretsync-prerequisites": Path("templates/secretsync/check-prerequisites.bicep"),
     "secretsync": Path("templates/secretsync/enable-secretsync.bicep"),
 }
 
@@ -388,7 +389,7 @@ def test_aio_cluster_only_executable_plan(workspace, orchestrator, monkeypatch, 
     })
     expected = {
         step: path for step, path in _AIO_INSTALL_TEMPLATES.items()
-        if enable_secretsync or step not in {"resolve-aio", "secretsync"}
+        if enable_secretsync or step not in {"resolve-aio", "check-secretsync-prerequisites", "secretsync"}
     }
     builds = _guard_local_compilation(
         monkeypatch, tmp_path, {(workspace / path).resolve() for path in expected.values()},
@@ -412,17 +413,13 @@ def test_aio_cluster_only_executable_plan(workspace, orchestrator, monkeypatch, 
         assert resolve_plan_value(tags, {}) == {"site": site.name, "managedBy": "siteops"}
 
 
-def test_existing_secret_sync_executable_plan_retains_instance_state(
-    workspace, orchestrator, monkeypatch, tmp_path,
-):
-    manifest = workspace / "manifests" / "secretsync" / "manifest.yaml"
-    contract = load_contract(manifest)
+def _existing_instance_site(contract):
     root = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/example-rg/providers/"
     instance_id = root + "Microsoft.IoTOperations/instances/existing-aio"
     location_id = root + "Microsoft.ExtendedLocation/customLocations/existing-location"
     cluster_id = root + "Microsoft.Kubernetes/connectedClusters/existing-cluster"
     bound = contract.bind(inline=[f"instance={instance_id}"])
-    site = contract.build_site(bound, {
+    return contract.build_site(bound, {
         "instance": ArmResourceObservation(
             instance_id, "Microsoft.IoTOperations/instances", "eastus", "existing-aio", {},
             {"extendedLocation": location_id},
@@ -436,8 +433,16 @@ def test_existing_secret_sync_executable_plan_retains_instance_state(
             {"connectedClusters.workloadIdentityEnabled": True, "connectedClusters.oidcIssuerAvailable": True},
         ),
     })
+
+
+def test_existing_secret_sync_executable_plan_retains_instance_state(
+    workspace, orchestrator, monkeypatch, tmp_path,
+):
+    manifest = workspace / "manifests" / "secretsync" / "manifest.yaml"
+    site = _existing_instance_site(load_contract(manifest))
     paths = {
         workspace / "templates" / "aio" / "resolve-aio.bicep",
+        workspace / "templates" / "secretsync" / "check-prerequisites.bicep",
         workspace / "templates" / "secretsync" / "enable-secretsync.bicep",
     }
     builds = _guard_local_compilation(monkeypatch, tmp_path, {path.resolve() for path in paths})
@@ -446,13 +451,20 @@ def test_existing_secret_sync_executable_plan_retains_instance_state(
     assert result.executable
     assert len(result.plan.targets) == 1
     operations = result.plan.targets[0].operations
-    assert [operation.identity.step for operation in operations] == ["resolve-aio", "secretsync"]
-    assert len(builds) == 2
+    assert [operation.identity.step for operation in operations] == [
+        "resolve-aio", "check-secretsync-prerequisites", "secretsync",
+    ]
+    assert len(builds) == 3
     for operation in operations:
         values = {
             entry.key.value: entry.value for entry in operation.details.parameters.entries
             if isinstance(entry.key, LiteralValue)
         }
+        if operation.identity.step == "check-secretsync-prerequisites":
+            assert {values[name].reference.source.step for name in (
+                "connectedClusterName", "oidcIssuerUrl", "useSelfHostedIssuer",
+            )} == {"resolve-aio"}
+            continue
         assert resolve_plan_value(values["aioInstanceName"], {}) == "existing-aio"
         assert resolve_plan_value(values["aioApiVersion"], {}) == "2026-07-01"
         assert not {"aioVersion", "certManagerVersion", "secretStoreVersion"}.intersection(values)
@@ -461,10 +473,41 @@ def test_existing_secret_sync_executable_plan_retains_instance_state(
                 "instanceTags", "identityType", "userAssignedIdentities", "features",
                 "instanceDescription", "existingSpcResourceId",
                 "customLocationId", "customLocationName", "customLocationNamespace",
-                "connectedClusterName", "oidcIssuerUrl",
+                "connectedClusterName",
             ):
                 assert isinstance(values[name], OutputValue)
                 assert values[name].reference.source.step == "resolve-aio"
+            assert values["oidcIssuerUrl"].reference.source.step == "check-secretsync-prerequisites"
+
+
+def test_a_custom_secret_sync_manifest_without_the_guard_still_plans(
+    workspace, orchestrator, monkeypatch, tmp_path,
+):
+    """Custom content that composes resolve-aio and the secretsync step with the documented
+    parameters/inputs/secretsync.yaml, and no prerequisite guard, keeps the resolver's issuer."""
+    from siteops.models import Manifest
+
+    path = workspace / "manifests" / "secretsync" / "manifest.yaml"
+    site = _existing_instance_site(load_contract(path))
+    manifest = Manifest.from_file(path, workspace_root=workspace)
+    manifest.steps[:] = [step for step in manifest.steps if step.name != "check-secretsync-prerequisites"]
+    next(step for step in manifest.steps if step.name == "secretsync").parameters[:] = [
+        "parameters/inputs/secretsync.yaml",
+    ]
+    paths = {
+        workspace / "templates" / "aio" / "resolve-aio.bicep",
+        workspace / "templates" / "secretsync" / "enable-secretsync.bicep",
+    }
+    _guard_local_compilation(monkeypatch, tmp_path, {path.resolve() for path in paths})
+    result = orchestrator.build_plan(path, sites=[site], intent=PlanIntent.EXECUTABLE, manifest=manifest)
+    assert result.status is PlanStatus.PLANNED, result.diagnostics
+    operations = result.plan.targets[0].operations
+    assert [operation.identity.step for operation in operations] == ["resolve-aio", "secretsync"]
+    values = {
+        entry.key.value: entry.value for entry in operations[1].details.parameters.entries
+        if isinstance(entry.key, LiteralValue)
+    }
+    assert values["oidcIssuerUrl"].reference.source.step == "resolve-aio"
 
 
 def test_aio_install_executable_plan_omits_nullable_instance_parameters(
