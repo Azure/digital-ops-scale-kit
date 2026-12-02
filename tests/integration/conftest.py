@@ -736,8 +736,9 @@ def sync_secret_result(
 ) -> RunResult:
     """Deploy samples/secretsync-sample/manifest.yaml after AIO is installed.
 
-    The sample composes resolve-aio + enable-secretsync + sync-secrets,
-    exercising the full secret-sync data path through to the cluster.
+    The sample composes resolve-aio + check-secretsync-prerequisites +
+    secretsync + sync-secrets, exercising the full secret-sync data path
+    through to the cluster.
     Cluster-side assertions live in test_sync_secrets_manifest.py and
     individually depend on the `kubectl_available` fixture so a missing
     kubectl on local runs only skips the cluster reads, not the deploy.

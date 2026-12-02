@@ -121,11 +121,12 @@ class TestSyncSecretsDeployment:
                 f"Site '{site.target}' did not succeed: "
                 f"{site.failure_reason()}"
             )
-            # Manifest composes resolve-aio + secretsync + sync-secrets.
+            # Manifest composes resolve-aio + check-secretsync-prerequisites
+            # + secretsync + sync-secrets.
             assert sum(
                 operation.status is OperationStatus.SUCCEEDED
                 for operation in site.operations
-            ) == 3
+            ) == 4
 
 
 class TestSyncSecretsArmOutputs:
