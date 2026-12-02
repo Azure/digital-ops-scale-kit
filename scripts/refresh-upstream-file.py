@@ -33,7 +33,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, OpenerDirector, Re
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import upstream_files  # noqa: E402
-from upstream_files import ImageChange, UpstreamFile, UpstreamFileError  # noqa: E402
+from upstream_files import ImageChange, Upstream, UpstreamFile, UpstreamFileError  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_UPSTREAM_BYTES = 1024 * 1024
@@ -203,11 +203,48 @@ def _edited_copy(local: Path, entry: UpstreamFile, updated: UpstreamFile) -> byt
     images = upstream_files.image_references(text)
     pinned = []
     for before, after in zip(entry.images, updated.images):
-        if before.target not in images:
-            raise RefreshError(f"'{entry.path}' does not use {before.target}, which its entry records.")
-        if before.target != after.target:
-            pinned.append(replace(after, source=before.target))
+        current = before.target if before.target in images else _repinned(entry.path, images, before.target)
+        if current != after.target:
+            pinned.append(replace(after, source=current))
     return upstream_files.apply_image_changes(text, tuple(pinned)).encode("utf-8")
+
+
+def _repinned(path: str, images: list[str], target: str) -> str:
+    """The one image in an edited copy that a new record target for the same repository replaces.
+
+    Raises:
+        RefreshError: the copy uses no image, or more than one, from that repository.
+    """
+    def name(reference: str) -> str | None:
+        try:
+            return upstream_files.parse_image(reference).name
+        except UpstreamFileError:
+            return None
+
+    matches = sorted({image for image in images if name(image) == name(target)})
+    if not matches:
+        raise RefreshError(f"'{path}' does not use {target}, which its entry records.")
+    if len(matches) > 1:
+        raise RefreshError(
+            f"'{path}' uses {', '.join(matches)}, so its entry's {target} could replace more "
+            "than one. Write the new image into the copy, then run this script again."
+        )
+    return matches[0]
+
+
+def _require_sources(entry: UpstreamFile, upstream: Upstream, upstream_bytes: bytes) -> None:
+    """Check that the upstream file still uses each image that an edited copy's entry replaces.
+
+    Raises:
+        RefreshError: a recorded `from` image is absent from the upstream file.
+    """
+    images = upstream_files.image_references(upstream_files.lf_text(upstream_bytes, "The upstream file"))
+    stale = [change.source for change in entry.images if change.source not in images]
+    if stale:
+        raise RefreshError(
+            f"{upstream.path} at {upstream.commit} no longer uses {', '.join(stale)}, which "
+            f"{upstream_files.RECORD_NAME} records as `from`. Update the image changes in its entry."
+        )
 
 
 def refresh(
@@ -263,6 +300,7 @@ def refresh(
     if entry.edits is None:
         content = upstream_files.render_copy(updated, upstream_bytes)
     else:
+        _require_sources(entry, upstream, upstream_bytes)
         content = _edited_copy(local, entry, updated)
     updated = replace(updated, sha256=hashlib.sha256(content).hexdigest())
     new_record = upstream_files.render_record(

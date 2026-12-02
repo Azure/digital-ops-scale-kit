@@ -293,9 +293,7 @@ never need this role. The last check of the phase reads through the consumer
 group from the time the run started deploying the sample. It passes on the
 first event whose connector properties name the UUID that Azure Device
 Registry gave the Site's oven asset, so an event from an earlier run or from
-another Site does not count. The sample's Event Hub endpoint copies MQTT
-properties to event headers, which is how those properties reach the Event
-Hub. The harness removes the role assignment and the
+another Site does not count. The harness removes the role assignment and the
 consumer group when the phase finishes.
 
 The JUnit property `event_hub_receipt` records counts, timestamps, the names

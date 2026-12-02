@@ -82,13 +82,8 @@ The Bicep deploy is incremental. To remove the OPC UA resources after a deploy:
 # Remove the asset, device, and dataflow ARM resources
 az resource delete --ids <assetResourceId> <deviceResourceId> <dataflowResourceId>
 
-# Remove the simulator objects that opc-plc-simulator.k8s applies
-kubectl delete -n azure-iot-operations \
-  deployment/opc-plc-000000 service/opcplc-000000 \
-  job/opcplc-000000-execute-mutual-trust configmap/opcplc-000000-execute-commands-script \
-  secret/opc-plc-trust-list serviceaccount/opcplc-000000-service-account \
-  role/opc-plc-000000-secret-access-role rolebinding/opc-plc-000000-secret-access-rolebinding \
-  issuer.cert-manager.io/opc-plc-self-signed-issuer certificate.cert-manager.io/opc-plc-default-application-cert
+# From the repository root, remove the simulator objects
+kubectl delete -f workspaces/iot-operations/samples/opc-ua-solution/opc-plc-simulator.k8s
 
 # Optional: delete the Event Hub namespace if no other workloads use it
 az eventhubs namespace delete --name <eventHubName> --resource-group <rg>

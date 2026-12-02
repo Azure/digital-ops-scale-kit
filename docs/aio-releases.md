@@ -140,7 +140,7 @@ Every file in `workspaces/iot-operations/parameters/aio-releases/` is a shipped 
 | `2607` | `2026-07-01` | `2026-04-01` | OPC connector template affected by [Microsoft known issue 1330](https://learn.microsoft.com/azure/iot-operations/troubleshoot/known-issues#opc-connector-template-missing) |
 | `2608` | `2026-07-01` | `2026-04-01` | Selectable by an explicit pin |
 | `2609` | `2026-07-01` | `2026-04-01` | Default in `base-site.yaml` and for guided installation. Pins from AIO CLI v2.10.0 |
-| `2610` | `2026-10-01` | `2026-04-01` | Selectable by an explicit pin. [Not the default yet](#select-an-aio-release) |
+| `2610` | `2026-10-01` | `2026-04-01` | Selectable by an explicit pin |
 
 Source of truth for every pinned version number is the YAML itself. Check it against the [IoT Operations release matrix](https://github.com/Azure/azure-iot-ops-cli-extension/wiki/IoT-Operations-versions) before shipping a new one.
 
@@ -151,14 +151,14 @@ AIO release in the table is selectable through a Site pin or the guided
 `aioRelease` input, including 2610, which installs AIO 1.5.45 and uses IoT
 Operations API 2026-10-01. The [default AIO release](#adding-a-new-aio-release)
 is the newest GA AIO release that this content qualifies, unless a recorded
-reason holds it back. 2610 stays out of the default until two
-protections land: a guard that stops `aio-install` from changing the AIO
-version of an existing instance without the upgrade path check, and detection
-of an existing 2610 instance in guided Secret Sync.
+reason holds it back. 2610 stays out of the default, so that `aio-install`
+run again on a Site that does not pin a release keeps installing 2609, and
+guided Secret Sync with an instance ID, which covers AIO 2607 to 2609, covers
+the default.
 The [AIO CLI v2.10.0 release notes](https://github.com/Azure/azure-iot-ops-cli-extension/releases/tag/v2.10.0)
 record the fix that skips the OPC UA connector template when OPC UA is disabled.
-Scale Kit applies that guard to install and upgrade for every AIO release that
-deploys the connector template.
+Scale Kit skips the template the same way on install and upgrade for every
+AIO release that deploys it.
 
 To select another AIO release for a configured Site, pin it:
 
@@ -177,6 +177,15 @@ Use a Scale Kit source release that includes the AIO release file you select.
 For an existing AIO installation, pin the Site to the target and follow the
 [upgrade operation guide](../workspaces/iot-operations/manifests/aio-upgrade/README.md)
 instead of running installation again.
+
+Before you upgrade to 2610, review Microsoft's
+[2610 upgrade considerations](https://github.com/Azure/azure-iot-operations/releases/tag/v1.5.45).
+Scale Kit content sets no instance SKU, so it installs Standard instances. An
+AIO 1.2 instance upgrades to 2609 first, and `aio-upgrade` stops with:
+
+```text
+Microsoft's supported upgrade list for AIO release 2610 (1.5.45) does not include AIO 1.2.189. Upgrade to AIO release 2609 first.
+```
 
 ### Deprecated AIO releases
 
@@ -250,7 +259,7 @@ This policy applies to samples. The platform fundamentals (the top level of `tem
 ## Adding a new AIO release
 
 1. **Ship the release YAML.** Create `parameters/aio-releases/<release>.yaml` with the required version, train, API, dependency, and `aioReleaseConfiguration` fields used by the supported release matrix. Add its row to `templates/aio/upgrade/upgrade-paths.yaml` with the same version and train, and Microsoft's "Upgrade From (AIO)" list copied verbatim. Put a version that another Microsoft source, such as the release notes, says can upgrade in `additionalUpgradeFrom`, with that source's HTTPS URL. Update the table's `source` revision and retrieval date. `tests/workspace/test_aio_upgrade_paths.py` checks the row against the release file and checks the listed paths. Extension settings persist through upgrades, so set every key in `aioReleaseConfiguration.extension.configurationOverrides` and `certManagerConfigurationOverrides` that an earlier release sets, with its new value. `test_later_releases_keep_setting_every_extension_key` checks this.
-2. **Compare the pins with the upstream tag.** Run `python scripts/check-aio-release-pins.py <release>`. It reads Microsoft's release templates at tag `v<aioVersion>` of [Azure/azure-iot-operations](https://github.com/Azure/azure-iot-operations), `release/azure-iot-operations-enablement.json` and `release/azure-iot-operations-instance.json`, and evaluates their defaults with `az bicep snapshot`, which runs locally and does not contact Azure. It compares the extension versions and trains, the IoT Operations API version, the OPC UA connector version and the extension settings in the release file with the values the templates deploy. When a value differs or only one side sets it, including an extension, setting or resource type that the templates add, the check lists it and exits with 1. Update the release file to match the templates. When Scale Kit sets the value itself, add it with the reason to the script's lists of values it does not compare. Where GitHub is unreachable, copy the repository at each tag to `<folder>/<tag>` and add `--upstream-dir <folder>`. `--all` checks every release file, and `--output json` reports each comparison.
+2. **Compare the pins with the upstream tag.** Run `python scripts/check-aio-release-pins.py <release>`. It reads Microsoft's release templates at tag `v<aioVersion>` of [Azure/azure-iot-operations](https://github.com/Azure/azure-iot-operations), `release/azure-iot-operations-enablement.json` and `release/azure-iot-operations-instance.json`. It compares the extension versions and trains, the IoT Operations API version, the OPC UA connector version and the extension settings in the release file with the values the templates deploy. When a value differs or only one side sets it, the check lists it and exits with 1. Update the release file to match the templates. When Scale Kit sets the value itself, add it with the reason to the script's lists of values it does not compare. See `--help` for `--upstream-dir`, `--all` and `--output json`.
 3. **If `aioApiVersion` is new**, extend every consumer of the AIO API version:
    - `templates/aio/instance.bicep`: add to `@allowed` on `param aioApiVersion`, add a new conditional `module instance_<YYYY>` block, move the version that was newest from `else` into an explicit equality, make the new version the `else`.
    - `templates/aio/modules/update-instance.bicep`: same pattern. The file header has a checklist.
@@ -280,7 +289,7 @@ This policy applies to samples. The platform fundamentals (the top level of `tem
    - `test_version_config_aio_api_versions_have_modules`: every selectable version has its own module file.
    - `test_all_sites_aio_releases_have_config_files`: no Site references a missing YAML file.
    - `TestUpdateInstanceDispatch`: every param of the `update-instance` dispatcher is forwarded by every caller.
-7. **Update the default.** The default AIO release, `aioRelease` in `sites/base-site.yaml` and the `aioRelease` input default in `manifests/aio-install/inputs.yaml`, is the newest GA AIO release that this content ships and has qualified with E2E (step 8). A content release that adds one makes it the default. Sites that don't pin `properties.aioRelease` pick it up on their next deploy, so add a `docs/migrating.md` entry that names the new default and tells a Site that must stay to pin `properties.aioRelease`. Keep the previous default only for a recorded reason: the new AIO release fails its E2E qualification, a Microsoft known issue affects Scale Kit content, or Sites that don't pin need a protection that Scale Kit does not have yet. Record the reason in [Select an AIO release](#select-an-aio-release). A preview AIO runtime is never the default.
+7. **Update the default.** Make the new AIO release the default (`aioRelease` in `sites/base-site.yaml` and `manifests/aio-install/inputs.yaml`) once it passes E2E (step 8), and add a `docs/migrating.md` entry that names it and tells Sites that must stay to pin `properties.aioRelease`. To keep the previous default, record the reason in [Select an AIO release](#select-an-aio-release). A preview AIO runtime is never the default.
 8. **Test live**: dispatch the E2E workflow including the new release in `aio-releases`:
    ```
    gh workflow run e2e-test.yaml -f aio-releases=<existing>,<new>

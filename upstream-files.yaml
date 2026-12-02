@@ -20,7 +20,7 @@ files:
       images:
         - from: mcr.microsoft.com/iotedge/opc-plc:latest
           to: mcr.microsoft.com/iotedge/opc-plc:2.12.48@sha256:e4b50a0496b56d2c036bbaca72ebd2f55e3eb9eb3ad27db080b78990b27032d4
-          reason: Pins OPC PLC 2.12.48, built the same day as the image that the latest tag serves.
+          reason: Pins OPC PLC 2.12.48 by tag and digest.
   - path: workspaces/iot-operations/samples/resource-set-composition/opc-plc.k8s
     sha256: 9af25ce5272943bf5fb152f349d859b3a44f77919833b798a0493e42aae938f7
     upstream:
@@ -34,5 +34,5 @@ files:
       images:
         - from: mcr.microsoft.com/iotedge/opc-plc:latest
           to: mcr.microsoft.com/iotedge/opc-plc:2.12.48@sha256:e4b50a0496b56d2c036bbaca72ebd2f55e3eb9eb3ad27db080b78990b27032d4
-          reason: Pins OPC PLC 2.12.48, built the same day as the image that the latest tag serves.
+          reason: Pins OPC PLC 2.12.48 by tag and digest.
       edits: Renames the objects to resource-set-opc-plc so they run beside the OPC UA solution sample's simulator, and the trust Job waits for both certificates. The Job pins kubectl v1.27.1 by digest alone, as earlier deployments applied it, because a Job's pod template cannot change in place.

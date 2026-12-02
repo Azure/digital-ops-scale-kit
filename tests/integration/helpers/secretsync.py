@@ -6,6 +6,7 @@ namespace defaults, and the schema of the SecretSync controller's
 status fields. Generic kubectl primitives stay in `kube.py`.
 """
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +18,23 @@ from tests.integration.helpers.kube import KubectlError, kubectl_text
 SECRET_PROVIDER_CLASS_STEPS = ("secretsync", "sync-secrets")
 
 
-def add_sample_secret(manifest: Any, sample: dict[str, Any], added: dict[str, str], folder: Path) -> Path:
+def sample_secrets(sample: dict[str, Any], sites: Iterable[Any]) -> list[dict[str, Any]] | None:
+    """The `secrets` list that the selected Sites deploy the Secret Sync sample with.
+
+    A Site's own `secrets` parameter replaces the sample's list. Returns None
+    when the Sites use different lists, which one step parameter file cannot keep.
+    """
+    lists = [site.parameters.get("secrets", sample["secrets"]) for site in sites]
+    return lists[0] if lists and all(entries == lists[0] for entries in lists) else None
+
+
+def add_sample_secret(manifest: Any, secrets: list[dict[str, Any]], added: dict[str, str], folder: Path) -> Path:
     """Add one secret to a loaded Secret Sync sample through a step parameter file.
 
-    The file lists every sample entry and the added one in `secrets`, and the
-    added value in `secretValues`, which merges with the sample's values. Both
+    The file lists the `secrets` the Sites deploy and the added one, and the
+    added value in `secretValues`, which merges with the other values. Both
     steps that PUT the Secret Provider Class take it, so the class keeps every
-    sample object, and step parameters outrank the Site and the manifest.
+    object the Sites declare, and step parameters outrank the Site and the manifest.
     """
     steps = [step for step in manifest.steps if step.name in SECRET_PROVIDER_CLASS_STEPS]
     if sorted(step.name for step in steps) != sorted(SECRET_PROVIDER_CLASS_STEPS):
@@ -34,7 +45,7 @@ def add_sample_secret(manifest: Any, sample: dict[str, Any], added: dict[str, st
     path = folder / "added-secret.yaml"
     path.write_text(
         yaml.safe_dump({
-            "secrets": [*sample["secrets"], {"secretName": added["secretName"]}],
+            "secrets": [*secrets, {"secretName": added["secretName"]}],
             "secretValues": {added["secretName"]: added["value"]},
         }),
         encoding="utf-8",

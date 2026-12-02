@@ -794,8 +794,8 @@ def sync_secret_after_upgrade_result(
     Returns the run result and the added entry's `secretName` and `value`. Both
     are new in this session, and no Kubernetes Secret of that name exists before
     the deploy, so the Secret can only come from a sync after the upgrade. A step
-    parameter file adds the entry to the sample's `secrets` and `secretValues`,
-    so the Secret Provider Class keeps every sample object.
+    parameter file adds the entry to the `secrets` the Sites deploy and to
+    `secretValues`, so the Secret Provider Class keeps every object they declare.
     """
     if _forward_upgrade() is None:
         pytest.skip("Not a cross-release upgrade, so no secret is synced after one.")
@@ -803,19 +803,23 @@ def sync_secret_after_upgrade_result(
     manifest, sites = _resolve_or_fail(orchestrator, manifest_path, selector)
     if not all((site.properties.get("deployOptions") or {}).get("enableSecretSync") is True for site in sites):
         pytest.skip("Secret Sync is disabled for a selected Site.")
+    from tests.integration.helpers.secretsync import add_sample_secret, sample_secrets
+
+    sample = yaml.safe_load((manifest_path.parent / "secrets.yaml").read_text(encoding="utf-8"))
+    secrets = sample_secrets(sample, sites)
+    if secrets is None:
+        pytest.skip("The selected Sites declare different `secrets`, and one added list cannot keep each of them.")
     request.getfixturevalue("aio_upgrade_result")
     request.getfixturevalue("kubectl_available")
     namespace = request.getfixturevalue("aio_namespace")
     from tests.integration.helpers.kube import get_secret
-    from tests.integration.helpers.secretsync import add_sample_secret
 
     token = uuid.uuid4().hex
     added = {"secretName": f"secretsync-after-upgrade-{token[:8]}", "value": f"after-upgrade-{token}"}
     if get_secret(added["secretName"], namespace) is not None:
         raise AssertionError(f"A Kubernetes Secret named {added['secretName']!r} exists before the sync.")
 
-    sample = yaml.safe_load((manifest_path.parent / "secrets.yaml").read_text(encoding="utf-8"))
-    add_sample_secret(manifest, sample, added, tmp_path_factory.mktemp("siteops-secretsync-after-upgrade"))
+    add_sample_secret(manifest, secrets, added, tmp_path_factory.mktemp("siteops-secretsync-after-upgrade"))
 
     result = orchestrator.deploy(manifest_path=manifest_path, manifest=manifest, sites=sites)
     return _assert_deployed(result, "sync-secrets after the upgrade"), added

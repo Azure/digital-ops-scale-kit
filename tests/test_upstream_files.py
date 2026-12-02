@@ -419,3 +419,57 @@ def test_refresh_keeps_an_edited_copy_and_records_it(refresh_script, tmp_path):
         refresh_script.refresh("sample/app.k8s", **run)
     assert copy_path.read_bytes() == edited.encode()
     assert _record(root) == record
+
+
+def _edited_repository(tmp_path, row, image):
+    """A repository whose copy of `row` has edits and uses `image`, with its header."""
+    row["modifications"]["edits"] = "Renames the container."
+    root = _repository(tmp_path, row)
+    [entry] = upstream_files.parse_record(json.dumps({"files": [row]}), complete=False)
+    edited = UPSTREAM.decode().replace("name: app", "name: edited").replace("registry.example/app:latest", image)
+    (root / "sample" / "app.k8s").write_bytes((upstream_files.render_header(entry) + edited).encode())
+    return root, edited
+
+
+def test_refresh_repins_an_already_pinned_edited_copy(refresh_script, tmp_path):
+    old = "registry.example/app:1.2.3@sha256:" + "1" * 64
+    root, edited = _edited_repository(tmp_path, _entry_row(target="registry.example/app:1.2.4"), old)
+    tag = TAG.replace("1.2.3", "1.2.4")
+    opener, _ = _opener(refresh_script, {RAW: (200, {}, UPSTREAM), tag: _manifest_response()})
+    copy_path = root / "sample" / "app.k8s"
+
+    assert refresh_script.refresh("sample/app.k8s", root=root, opener=opener, out=lambda line: None)
+
+    pinned = "registry.example/app:1.2.4@sha256:" + hashlib.sha256(MANIFEST).hexdigest()
+    [recorded] = upstream_files.parse_record(_record(root))
+    assert recorded.images[0].target == pinned
+    assert copy_path.read_bytes() == (
+        upstream_files.render_header(recorded) + edited.replace(old, pinned)
+    ).encode()
+
+    both = edited.replace(old, pinned) + "  - name: second\n    image: " + old + "\n"
+    copy_path.write_bytes((upstream_files.render_header(recorded) + both).encode())
+    record = _record(root).replace(pinned, "registry.example/app:1.2.5@sha256:" + "5" * 64)
+    (root / upstream_files.RECORD_NAME).write_bytes(record.encode())
+    with pytest.raises(refresh_script.RefreshError, match="could replace more than one"):
+        refresh_script.refresh("sample/app.k8s", root=root, opener=opener, out=lambda line: None)
+    assert _record(root) == record
+
+
+def test_refresh_requires_each_recorded_source_in_the_upstream_file(refresh_script, tmp_path):
+    pinned = "registry.example/app:1.2.3@sha256:" + "1" * 64
+    row = _entry_row(upstream_sha256=hashlib.sha256(UPSTREAM).hexdigest(), target=pinned)
+    root, edited = _edited_repository(tmp_path, row, pinned)
+    record = _record(root)
+    moved = "b" * 40
+    opener, _ = _opener(refresh_script, {
+        RAW: (200, {}, UPSTREAM),
+        RAW.replace(COMMIT, moved): (200, {}, UPSTREAM.replace(b"app:latest", b"app:2.0.0")),
+    })
+
+    with pytest.raises(refresh_script.RefreshError, match="no longer uses registry.example/app:latest"):
+        refresh_script.refresh("sample/app.k8s", commit=moved, root=root, opener=opener, out=lambda line: None)
+
+    assert _record(root) == record
+    assert edited in (root / "sample" / "app.k8s").read_text(encoding="utf-8")
+

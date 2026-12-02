@@ -46,15 +46,13 @@ az k8s-extension list --cluster-name <cluster> --resource-group <resource-group>
 When the instance runs an AIO release from this workspace, `installed`
 matches that release's AIO version in the table above.
 
-Choose a target whose list includes the exact version the instance runs.
-[`upgrade-paths.yaml`](../../templates/aio/upgrade/upgrade-paths.yaml) holds
-each AIO release's list: Microsoft's list in `upgradeFrom`, and versions that
-another Microsoft source adds in `additionalUpgradeFrom`. A version that
-neither names is refused, even a patch of a listed minor version. For
-example, 2610 accepts the AIO versions of 2603 to 2609 and 1.5.41, so an
-instance on AIO 1.2 upgrades to 2609 first. AIO releases 2512 and 2602 are
+Choose a target whose list in
+[`upgrade-paths.yaml`](../../templates/aio/upgrade/upgrade-paths.yaml)
+includes the exact version the instance runs. For example, 2610 accepts the
+AIO versions of 2603 to 2609 and 1.5.41, so an instance on AIO 1.2 upgrades
+to 2609 first. AIO releases 2512 and 2602 are
 [deprecated](../../../../docs/aio-releases.md#deprecated-aio-releases), and
-the check reports a warning after it passes when the target is one of them.
+the check reports a warning when the target is one of them.
 
 `aio-upgrade` reads the instance and its default broker at one chosen AIO
 API version, and the AIO Arc extension through the instance's custom
@@ -197,10 +195,9 @@ reading the cluster's.
 
 To change only settings, run `aio-upgrade` with the instance's current AIO
 release and the new settings. It applies the same extension versions with
-those settings and deploys the release's required resources again. Scale
-Kit's live tests do not yet cover this route, so review the plan and check
-extension provisioning afterward. Keep the current release for a settings
-change rather than selecting a newer one.
+those settings and deploys the release's required resources again. Review
+the plan, and check extension provisioning afterward. Keep the current
+release for a settings change rather than selecting a newer one.
 
 ## Share an instance with other tools
 
@@ -220,12 +217,7 @@ another tool later manages the instance:
   `azureiotoperationsconnectorforopcua-` followed by four characters derived
   from the instance resource ID, as in Microsoft's release templates. When an
   instance already has a template with that prefix under another name, the
-  upgrade adds a second template beside it. Before you upgrade an instance
-  that Scale Kit did not install, list its connector templates:
-
-```bash
-az rest --method get --url "https://management.azure.com<AIO-instance-resource-ID>/akriConnectorTemplates?api-version=2026-07-01" --query "value[].name" --output tsv
-```
+  upgrade adds a second template beside it.
 
 ## Review and deploy
 
