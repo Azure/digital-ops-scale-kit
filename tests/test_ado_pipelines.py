@@ -268,7 +268,7 @@ def test_override_preparation_preserves_failures_and_empty_values(
         (tmp_path / "scripts" / name).write_text("")
     write_executable(binary / "python3", """#!/usr/bin/env bash
 case "$*" in
-  '-I -S -B ./scripts/generate-site-overrides.py workspace') echo generator >> calls; exit "$GENERATOR_EXIT" ;;
+  '-I -S -B ./scripts/generate-site-overrides.py workspace') cat >/dev/null; echo generator >> calls; exit "$GENERATOR_EXIT" ;;
   '-I -S -B ./scripts/mask-site-overrides.py azure-pipelines') echo masker >> calls; exit "$MASK_EXIT" ;;
   *) exit 98 ;;
 esac
