@@ -377,10 +377,10 @@ output warnings array = [
   characters. Kubectl, wait and include steps reject `reports`.
 - `validate` checks the declaration and the required feature. `plan` and
   `deploy` also require the template to declare that output as an `array`.
-- After the operation succeeds, Site Ops reads that output. It must hold at
-  most 16 records, each with exactly one `message` of 1 to 500 printable
-  characters. Each message prints on stderr with its Site and step, and
-  JSON results record
+- After an applied deployment succeeds, Site Ops reads that output. It must
+  hold at most 16 records, each with exactly one `message` of 1 to 500
+  printable characters. Each message prints on stderr with its Site and step,
+  and JSON results record
   [`warning.step-reported`](diagnostics.md#warningstep-reported). A missing or
   malformed value records
   [`warning.step-report-invalid`](diagnostics.md#warningstep-report-invalid)

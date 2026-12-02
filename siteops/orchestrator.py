@@ -6136,7 +6136,8 @@ class Orchestrator:
                     break
                 operation_results.append(operation_result)
                 if (
-                    isinstance(operation.details, DeploymentOperation)
+                    execution_mode is PlanExecutionMode.APPLY
+                    and isinstance(operation.details, DeploymentOperation)
                     and operation.details.warnings_output is not None
                 ):
                     publish_step_warnings(

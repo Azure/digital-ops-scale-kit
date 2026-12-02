@@ -315,6 +315,17 @@ class TestDeployment:
         ))
         assert documents == []
 
+    def test_a_preview_reads_no_report(self, tmp_workspace):
+        """A preview submits nothing, so it has no outputs to report and records no step report code."""
+        path = _write_workspace(
+            tmp_workspace, [_check_step(reports={"warnings": "warnings"})], features=[STEP_REPORTS_FEATURE],
+        )
+        with recording_warnings() as recorder:
+            outcome = Orchestrator(path.parent.parent, dry_run=True).deploy(path)
+        assert outcome.sites[0].status is SiteStatus.SUCCEEDED
+        codes = {document["code"] for document in recorder.documents()}
+        assert not codes & {STEP_REPORTED, STEP_REPORT_INVALID}
+
 
 def test_the_producer_requires_each_manifest_feature(tmp_workspace):
     _write_workspace(tmp_workspace, [_check_step(reports={"warnings": "warnings"})], features=[STEP_REPORTS_FEATURE])
