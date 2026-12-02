@@ -34,13 +34,13 @@ description: |
   check-upgrade-path then stops before any read that the target release
   selects and before any change when the extension it read is not the
   instance's own, when the target is missing, invalid or contradicts its
-  train, when a version move finds the default broker on a single backend
+  train, when a version change finds the default broker on a single backend
   replica, when the target's supported upgrade list does not include the
-  installed AIO version, or when the move is a downgrade or between preview
-  and GA. The extension update applies the target that the check decided on,
-  stops before any write when a parameter file on it would apply another,
-  repeats the check before it writes, and reports only the warnings the check
-  did not.
+  installed AIO version, or when the version change is a downgrade or a
+  switch between preview and GA. The extension update applies the target
+  that the check decided on, stops before any write when a parameter file on
+  it would apply another, repeats the check before it writes, and reports
+  only the warnings the check did not.
 
   Out of scope:
     - AIO instance property migrations

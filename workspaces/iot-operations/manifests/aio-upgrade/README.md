@@ -14,7 +14,7 @@ instance children.
 Microsoft lists, for each AIO version, the versions that can upgrade to it.
 See the "Upgrade From (AIO)" column in
 [IoT Operations versions](https://aka.ms/aio-versions). A downgrade, or a
-move between a preview and a generally available version in either
+switch between a preview and a generally available version in either
 direction, needs an uninstall and an install of the desired version. AIO does
 not upgrade live, so expect downtime. See
 [Upgrade Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-iot-ops/howto-upgrade).
@@ -53,9 +53,9 @@ API version, and the AIO Arc extension through the instance's custom
 location, then checks the path before any read that the target release
 selects. It stops before any change
 when the target's list does not include it, when the target is older, or
-when the move is between preview and GA. It also stops when the custom
-location, host cluster or AIO extension that it read is not the instance's
-own in the Site's subscription and resource group. The message names the AIO release to upgrade to first when a release
+when the version change switches between preview and GA. It also stops
+when the custom location, host cluster or AIO extension that it read is not
+the instance's own in the Site's subscription and resource group. The message names the AIO release to upgrade to first when a release
 in this workspace offers a path, for example:
 
 ```text
@@ -90,10 +90,10 @@ The MQTT broker upgrades through rolling updates, which need a backend
 redundancy factor of 2 or more. Microsoft does not support broker upgrades
 with a factor of 1, and the default broker can't be modified after
 deployment. `aio-upgrade` reads the default broker's factor and stops before
-any change when a version move finds 1. Every run is a version move except a
-settled rerun at the installed version and train with no other pending
+any write when a version change finds 1. Every run is a version change except
+a settled rerun at the installed version and train with no other pending
 version request. Uninstall such an instance and install the target AIO
-release with 2 or more. When the broker reports no factor, a version move
+release with 2 or more. When the broker reports no factor, a version change
 shows a warning. A failed broker read, such as a missing broker or denied
 access, fails the Site before any change, even for a rerun. The deployment
 identity needs `Microsoft.IoTOperations/instances/brokers/read`, which

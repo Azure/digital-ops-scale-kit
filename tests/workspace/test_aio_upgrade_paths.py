@@ -34,7 +34,7 @@ NO_TARGET_UNREADABLE = (
     "aio-upgrade could not read the installed AIO version to keep it, and no target AIO version was given. "
     "Select the target AIO release explicitly."
 )
-MOVE = "Moving between preview and GA needs an uninstall and reinstall."
+MOVE = "Switching between preview and GA needs an uninstall and reinstall."
 RECORD = "Make the extension's release train match the installed version, then run aio-upgrade again."
 PAIR = "Set aioVersion and aioTrain to a matching pair."
 DOWNGRADE = "Azure IoT Operations does not support a downgrade. Uninstall and reinstall to use an older version."
@@ -70,8 +70,8 @@ SUPPORTED_IDENTITY = (
 # The identity read's API version is a deliberate choice. It was the newest generation this content
 # supported when it was chosen, so every known source is read at its own or a newer API version, the
 # direction that the live upgrades from 2602 and 2608 qualified. Content that adds an AIO API version
-# must decide again: move the pin once live runs qualify the identity read for every supported source
-# at the new version, or keep it as a qualified bridge, and update both values here.
+# must decide again: adopt the new version once live runs qualify the identity read at it for every
+# supported source, or keep the pin as a qualified bridge, and update both values here.
 IDENTITY_API = "2026-07-01"
 IDENTITY_API_DECIDED_FOR = ("2025-10-01", "2026-03-01", "2026-07-01")
 # The table at its pinned revision lists every older release here, and each reaches
@@ -818,7 +818,7 @@ class TestPlacement:
 
 
 class TestBroker:
-    """check-upgrade-path refuses a move to another AIO version when the default broker runs a single
+    """check-upgrade-path refuses a change to another AIO version when the default broker runs a single
     backend replica, which cannot upgrade, and warns when it cannot read the factor."""
 
     @pytest.mark.parametrize(("requested", "installed", "target", "train", "message"), [
@@ -852,7 +852,7 @@ class TestBroker:
     ])
     def test_a_target_problem_is_reported_before_the_broker(self, templates, requested, installed, target, train,
                                                            message):
-        """An invalid or incoherent target is not a move to a usable version, so reinstall advice does not fit."""
+        """An invalid or incoherent target names no usable version, so reinstall advice does not fit."""
         name = f"check-target-first-{len(message)}"
         result = _snapshot(templates, name, CHECK, {
             "aio": _writer(requested, installed)["aio"], "identity": IDENTITY, "broker": SINGLE, "aioVersion": target,
@@ -875,7 +875,7 @@ class TestBroker:
         pytest.param({}, id="no-broker"),
     ])
     def test_an_unreadable_factor_warns(self, templates, broker):
-        """A broker that the read returns without a factor warns on a move. A failed broker read fails
+        """A broker that the read returns without a factor warns on a version change. A failed broker read fails
         resolve-aio-extension before the check, which no snapshot here can show."""
         outputs = _snapshot_document(templates, f"check-unread-{len(broker)}", CHECK, {
             "aio": _writer("1.4.73")["aio"], "identity": IDENTITY, "broker": broker, "aioVersion": "1.4.112", "aioTrain": "stable",
@@ -1184,10 +1184,10 @@ def test_the_published_descriptions_order_the_check_after_the_identity_read(work
     effects = " ".join(entry["effects"])
     assert "Checks the upgrade path first" not in effects
     assert "before any read that the target release selects and before any change" in effects
-    assert "when a version move finds the default broker at a backend redundancy factor of 1" in effects
+    assert "when a version change finds the default broker at a backend redundancy factor of 1" in effects
     description = yaml.safe_load((workspace / "manifests" / "aio-upgrade" / "manifest.yaml").read_text(
         encoding="utf-8"))["description"]
-    assert "when a version move finds the default broker on a single backend replica" in " ".join(description.split())
+    assert "when a version change finds the default broker on a single backend replica" in " ".join(description.split())
     guide = " ".join((WORKSPACE_PATH.parents[1] / "docs" / "aio-releases.md").read_text(encoding="utf-8").split())
     assert "For any other target it shows a warning" not in guide
     assert "a target that is not a valid semantic version" in guide
@@ -1196,11 +1196,16 @@ def test_the_published_descriptions_order_the_check_after_the_identity_read(work
 
 @pytest.mark.parametrize("document", ["workspaces/iot-operations/manifests/aio-upgrade/README.md", "docs/migrating.md"])
 def test_the_guides_state_the_identity_and_broker_read_boundaries(document):
+    """The operation guide states every read boundary. The migration guide keeps those that need action."""
     text = " ".join((WORKSPACE_PATH.parents[1] / document).read_text(encoding="utf-8").split())
-    for phrase in (
-        "differ only in letter case", "query string", "clusterExtensionIds", "Scale Kit did not name",
-        "A failed broker read", "instances/brokers/read",
-    ):
+    phrases = {
+        "workspaces/iot-operations/manifests/aio-upgrade/README.md": (
+            "differ only in letter case", "query string", "clusterExtensionIds", "Scale Kit did not name",
+            "A failed broker read", "instances/brokers/read",
+        ),
+        "docs/migrating.md": ("clusterExtensionIds", "A failed broker read", "instances/brokers/read"),
+    }[document]
+    for phrase in phrases:
         assert phrase in text, phrase
 
 def _plan(workspace: Path, tmp_path: Path, monkeypatch, *, release: str = "2609", cluster: str | None = "plant-arc",

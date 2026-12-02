@@ -1,4 +1,4 @@
-"""Extension version and train overrides reach install and upgrade, and nothing else moves.
+"""Extension version and train overrides reach install and upgrade, and change nothing else.
 
 Sites and SiteTemplates can set the six keys under `parameters`. They outrank
 the AIO release file, which stays the source of the API version and the

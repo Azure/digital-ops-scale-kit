@@ -463,7 +463,7 @@ def _refused_check(site):
 
 
 class TestAioUpgradePathCheck:
-    """The path check reads the installed AIO version and lets the selected move through."""
+    """The path check reads the installed AIO version and lets the selected path through."""
 
     def test_check_passes_the_selected_path(self, aio_upgrade_result):
         release_from = os.environ.get("AIO_RELEASE_FROM", "").strip()
@@ -527,7 +527,7 @@ class TestAioUpgradeDowngradeRefused:
             check = assert_step_succeeded(aio_upgrade_rerun_result, name, "check-upgrade-path")
             assert assert_output_exists(check, "status") == "unchanged"
             assert assert_output_exists(check, "installedVersion") == _release_version(release_to), (
-                f"Site '{name}': the AIO extension moved during the refused downgrade."
+                f"Site '{name}': the AIO extension version changed during the refused downgrade."
             )
 
 

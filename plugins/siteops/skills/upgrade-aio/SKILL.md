@@ -141,14 +141,15 @@ the Site.
 Microsoft lists, for each AIO version, the versions that can upgrade to it,
 in [IoT Operations versions](https://aka.ms/aio-versions). AIO releases 2512
 and 2602 are 1.2, 2603 to 2606 are 1.3, and 2607 to 2609 are 1.4, which
-upgrade from any 1.3 or 1.2 release in this workspace. A downgrade, or a move
-between preview and GA, needs an uninstall and reinstall. Confirm the current
-and target AIO releases with the user. `aio-upgrade` checks the path before
-any change and stops when the target's list does not include the installed
-version. When a release in this workspace offers a path, its message names
-the AIO release to upgrade to first. Run that upgrade, with its own plan and
-deploy, before the target. When no release offers a path, or the user wants
-a path that the list does not include, stop and point the user to
+upgrade from any 1.3 or 1.2 release in this workspace. A downgrade, or a
+switch between preview and GA, needs an uninstall and reinstall. Confirm the
+current and target AIO releases with the user. `aio-upgrade` checks the path
+before any change and stops when the target's list does not include the
+installed version. When a release in this workspace offers a path, its
+message names the AIO release to upgrade to first. Run that upgrade, with
+its own plan and deploy, before the target. When no release offers a path,
+or the user wants a path that the list does not include, stop and point the
+user to
 [Upgrade Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-iot-ops/howto-upgrade).
 
 For saved Sites, and with the user's agreement, set the target in each Site

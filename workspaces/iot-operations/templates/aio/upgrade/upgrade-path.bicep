@@ -3,8 +3,8 @@
 // Import-only library: the AIO upgrade path decision. check-upgrade-path.bicep
 // runs it on the AIO extension that resolve-aio-extension read, and
 // update-extensions.bicep runs it again on the same extension and the target
-// it applies, so both refuse the same moves. The functions are pure, so tests
-// evaluate them offline with `az bicep snapshot`.
+// it applies, so both refuse the same version changes. The functions are pure,
+// so tests evaluate them offline with `az bicep snapshot`.
 //
 // The data is upgrade-paths.yaml: each AIO release in this content with
 // Microsoft's "Upgrade From (AIO)" list for it.
@@ -30,11 +30,11 @@
 //
 // checkDecision adds the default broker that resolve-aio-extension read.
 // After the target's own refusals, for no target to keep, an invalid version
-// or a train that contradicts it, a version move stops when the broker runs a
-// single backend replica, which Azure IoT Operations cannot upgrade, ahead of
-// any downgrade or next hop advice. It warns when the broker reports no
+// or a train that contradicts it, a version change stops when the broker runs
+// a single backend replica, which Azure IoT Operations cannot upgrade, ahead
+// of any downgrade or next hop advice. It warns when the broker reports no
 // factor. Only a settled rerun at the installed version and train, with no
-// other pending version request, is not a version move.
+// other pending version request, is not a version change.
 //
 // Decision, first match wins. Every refusal that the target alone, or the
 // target and a readable installed version, establishes comes before a warning:
@@ -42,7 +42,7 @@
 //   recorded train contradicts installed      refused
 //   target train contradicts its version      refused
 //   installed equals target, known train      unchanged   pass
-//   move between preview and GA               refused
+//   switch between preview and GA             refused
 //   target older than installed               refused
 //   installed version unreadable              unverified  warning
 //   recorded train missing                    unverified  warning
@@ -60,7 +60,7 @@
 var upgradePaths = loadYamlContent('upgrade-paths.yaml')
 
 @export()
-@description('Decides whether aio-upgrade may move an instance from its installed AIO version and train to the target. Returns status, message and nextHop.')
+@description('Decides whether aio-upgrade may change an instance from its installed AIO version and train to the target. Returns status, message and nextHop.')
 func upgradeDecision(installedVersion string, installedTrain string, targetVersion string, targetTrain string, paths object) object =>
   !isReadableVersion(targetVersion)
     ? result('refused', 'The target AIO version "${targetVersion}" is not a valid semantic version, such as 1.4.112 or 1.6.0-preview.60. Set aioVersion to the AIO version to apply.', '')
@@ -93,13 +93,14 @@ func targetDecision(installedVersion string, installedTrain string, requestedVer
   )
 
 @export()
-@description('targetDecision, with the default broker that resolve-aio-extension read. After a target that is missing, invalid or contradicts its train, and before every other refusal, a version move is refused when the broker runs a single backend replica, and warns when the broker reports no factor. Only a settled rerun at the installed version and train is not a version move.')
+@description('targetDecision, with the default broker that resolve-aio-extension read. After a target that is missing, invalid or contradicts its train, and before every other refusal, it refuses a version change when the broker runs a single backend replica, and warns when the broker reports no factor. Only a settled rerun at the installed version and train is not a version change.')
 func checkDecision(installedVersion string, installedTrain string, requestedVersion string, aioVersion string, aioTrain string, broker object, paths object) object =>
   withBroker(
     targetDecision(installedVersion, installedTrain, requestedVersion, aioVersion, aioTrain, paths),
     hasTargetProblem(installedVersion, installedTrain, requestedVersion, aioVersion, aioTrain),
-    // A rerun replays settled state: the installed version, no other pending
-    // version request, and the installed train. Anything else is a version move.
+    // A rerun replays settled state: the installed version, no other
+    // pending version request, and the installed train. Anything else is a
+    // version change.
     !(isSettled(installedVersion, requestedVersion) && preserved(aioVersion, installedVersion) == installedVersion && toLower(preserved(aioTrain, installedTrain)) == toLower(installedTrain)),
     broker,
     pendingChange(installedVersion, requestedVersion)
@@ -108,8 +109,8 @@ func checkDecision(installedVersion string, installedTrain string, requestedVers
 // Microsoft does not support broker upgrades for a single replica, and the
 // default broker cannot change after deployment, so only a reinstall helps,
 // and no next hop or downgrade advice fits. A target that is missing,
-// invalid or contradicts its train is no move to a usable version, so its
-// own refusal comes first. A refusal leads with the pending change, if any.
+// invalid or contradicts its train names no usable version, so its own
+// refusal comes first. A refusal leads with the pending change, if any.
 func withBroker(decision object, targetProblem bool, moves bool, broker object, pending string) object =>
   !targetProblem && moves && broker.?redundancyFactor == 1
     ? {
@@ -154,7 +155,7 @@ func decideFromInstalled(installed string, installedTrain string, target string,
   installed == target && installedTrain == targetTrain && isKnownTrain(installedTrain)
     ? result('unchanged', '', '')
     : isPreviewVersion(installed) != isPreviewVersion(target)
-      ? result('refused', 'The instance runs AIO ${installed}, a ${channelOf(installed)} version, and ${targetLabel(target, targetTrain, rows)} is a ${channelOf(target)} version. Moving between preview and GA needs an uninstall and reinstall.', '')
+      ? result('refused', 'The instance runs AIO ${installed}, a ${channelOf(installed)} version, and ${targetLabel(target, targetTrain, rows)} is a ${channelOf(target)} version. Switching between preview and GA needs an uninstall and reinstall.', '')
       : compareVersions(target, installed) < 0
         ? result('refused', '${targetLabel(target, targetTrain, rows)} is older than the installed AIO ${installed}. Azure IoT Operations does not support a downgrade. Uninstall and reinstall to use an older version.', '')
         : empty(installedTrain)
@@ -229,7 +230,7 @@ func fewestHopsFrom(version string, rows array, hops object) int =>
 
 // The first release on the shortest listed path from the installed version,
 // the newest one on a tie, and the earliest listed of equal ones. The target
-// itself is excluded, so it never names the release that refused the move.
+// itself is excluded, so it never names the release that refused the upgrade.
 func nextHop(installed string, rows array, hops object) string =>
   empty(firstHops(installed, rows, hops))
     ? ''

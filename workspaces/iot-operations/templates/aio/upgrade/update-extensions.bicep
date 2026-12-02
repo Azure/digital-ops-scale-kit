@@ -42,8 +42,8 @@
 // `checkedAioTrain` record it. A step parameter file that outranks the
 // chained target so that this step would apply another version or train
 // fails this deployment, so both steps decide on one extension snapshot and
-// one target. A refused move fails it too, and every extension PUT below
-// reads a guarded value, so none of them runs. An empty target keeps the
+// one target. A refused version change fails it too, and every extension PUT
+// below reads a guarded value, so none of them runs. An empty target keeps the
 // installed version, and is refused when that version is unreadable or an
 // earlier change did not complete. The `warnings` output reports what this
 // decision found and the early check did not. Without a checked target, as

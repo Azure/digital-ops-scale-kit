@@ -48,7 +48,7 @@ prerequisites:
   - A configured or saved Site with the intended AIO release, or the existing instance ID with typed answers, and permission for the selected updates.
   - A broker backend redundancy factor of 2 or more, the default, so the broker can upgrade.
 effects:
-  - Reads the AIO extension and the default broker, then checks the upgrade path before any read that the target release selects and before any change. Stops when the custom location, cluster or extension it read is not the instance's own in the Site's resource group, when the target is invalid, when a version move finds the default broker at a backend redundancy factor of 1, when the target's list does not include the installed AIO version, or when the move is a downgrade or between preview and GA.
+  - Reads the AIO extension and the default broker, then checks the upgrade path before any read that the target release selects and before any change. Stops when the custom location, cluster or extension it read is not the instance's own in the Site's resource group, when the target is invalid, when a version change finds the default broker at a backend redundancy factor of 1, when the target's list does not include the installed AIO version, or when the version change is a downgrade or a switch between preview and GA.
   - Updates extensions and the resources the AIO release requires while preserving supported existing configuration.
   - With enableCertManager false, leaves the cert-manager extension unread and unchanged.
   - Does not perform general migrations of instance child resources.

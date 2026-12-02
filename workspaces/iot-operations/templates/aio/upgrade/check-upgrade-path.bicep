@@ -1,11 +1,11 @@
 // check-upgrade-path.bicep
 // -------------------------------------------------------------------------------------
-// Decides with upgrade-path.bicep whether aio-upgrade may move the AIO Arc
+// Decides with upgrade-path.bicep whether aio-upgrade may change the AIO Arc
 // extension from its installed version and train to the target, and fails
-// before update-extensions writes anything when the move is refused. A version
-// move, which is every run but a settled rerun at the installed version and
-// train, also stops when the default broker runs a single backend replica,
-// which cannot upgrade, and warns when the broker reports no factor.
+// before update-extensions writes anything when the change is refused. A
+// version change, which is every run but a settled rerun at the installed
+// version and train, also stops when the default broker runs a single backend
+// replica, which cannot upgrade, and warns when the broker reports no factor.
 //
 // It decides on the extension snapshot that resolve-aio-extension read
 // through the instance's custom location, before resolve-aio reads the
@@ -48,7 +48,7 @@ var installedTrain = aio.?releaseTrain ?? ''
 var identityRefusal = identityProblem(identity)
 var decision = checkDecision(installedVersion, installedTrain, aio.?version ?? '', aioVersion, aioTrain, broker, upgradePaths)
 
-@description('Decision: unchanged, supported or unverified. A refused move fails the deployment with the reason.')
+@description('Decision: unchanged, supported or unverified. A refusal fails the deployment with the reason.')
 output status string = !empty(identityRefusal)
   ? fail(identityRefusal)
   : decision.status == 'refused' ? fail(decision.message) : decision.status
