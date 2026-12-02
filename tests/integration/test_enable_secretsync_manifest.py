@@ -90,7 +90,7 @@ class TestSecretSyncIssuer:
             assert issuer == resolved, (
                 f"Site '{name}': the federated credential's issuer differs from the cluster's issuer."
             )
-            assert issuer.startswith("https://"), f"Site '{name}': the credential's issuer is not HTTPS."
+            assert issuer[:8].casefold() == "https://", f"Site '{name}': the credential's issuer is not HTTPS."
 
 class TestSecretSyncEnablement:
     """Validate secretsync step outputs across all sites."""

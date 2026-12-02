@@ -578,8 +578,13 @@ def build_package(
         directory=True,
     )
     manifests, template_sources = _discover_workspace(snapshot, workspace)
+    features = (
+        required_features
+        if package.COMPILED_TEMPLATE_FEATURE in required_features
+        else (*required_features, package.COMPILED_TEMPLATE_FEATURE)
+    )
     _require_input_contract_features(snapshot, workspace, manifests, paths, required_features)
-    _require_manifest_features(workspace_path, manifests, required_features)
+    _require_manifest_features(workspace_path, manifests, features)
     requires_bicep = any(
         Path(source).suffix.casefold() == ".bicep"
         for source in template_sources
@@ -636,11 +641,6 @@ def build_package(
             if total > package.MAX_TOTAL_BYTES:
                 raise ArtifactError("The package source exceeds its total byte limit.")
     files = tuple(sorted(records, key=lambda entry: entry.path))
-    features = (
-        required_features
-        if package.COMPILED_TEMPLATE_FEATURE in required_features
-        else (*required_features, package.COMPILED_TEMPLATE_FEATURE)
-    )
     metadata = package.WorkspacePackage(
         kit_id, version, source_revision, workspace, siteops_range, features,
         files, package.workspace_tree_digest(files, workspace), tuple(mappings),
