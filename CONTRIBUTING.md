@@ -114,6 +114,40 @@ The command environment excludes ambient credentials and uses closed local
 tool doubles. These tests cover installation and command contracts rather
 than cryptographic trust in the unsigned fixture or live provider behavior.
 
+## Files copied from other repositories
+
+Keep a file from another repository as a recorded copy, so packages carry it
+and its content stays fixed. `upstream-files.yaml` records each copy: the
+source repository, the full commit and path, the SHA-256 of the upstream file
+and of the copy, the SPDX license and copyright line, and the local changes,
+such as container images pinned by digest.
+
+To add or refresh a copy, edit its entry and run:
+
+```bash
+python scripts/refresh-upstream-file.py <path>
+```
+
+The script fetches the file at the recorded commit, checks its SHA-256,
+applies the recorded changes, writes the copy with a header that names its
+source, commit and license, and records the copy's SHA-256. An image change
+whose target has a tag and no digest is pinned to the digest that the registry
+serves for that tag. `--commit <sha>` updates the copy to another upstream
+commit and prints the upstream diff for review. `--check` reports drift
+without writing.
+
+A copy that needs changes beyond its images, such as renamed objects, describes
+them in `modifications.edits`. The script then keeps the file as you edited it,
+updates only its header and pinned images, and records its SHA-256. After
+`--commit`, apply the printed upstream diff to the file yourself.
+
+`tests/test_upstream_files.py` checks every entry offline, and requires an
+entry for every file under `workspaces/` whose header says it was copied or
+adapted from another repository. Every image in a copy needs a digest or a
+version tag, so a `latest` tag needs a digest. A copy under a license or
+copyright other than this repository's `LICENSE` also needs its notice in
+`ThirdPartyNotices.txt`.
+
 ## Documentation
 
 Update the nearest operator guide when a command, field, output, prerequisite,

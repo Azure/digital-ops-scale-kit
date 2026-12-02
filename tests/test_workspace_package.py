@@ -36,7 +36,7 @@ from siteops.compilation import (
     TemplateKind,
 )
 from siteops.orchestrator import Orchestrator
-from siteops.planning import PlanIntent, PlanStatus
+from siteops.planning import KubectlOperation, PlanIntent, PlanStatus
 
 
 @pytest.fixture
@@ -652,20 +652,22 @@ def test_producer_session_rejects_relative_explicit_tool_paths(tmp_path, tool):
         )
 
 
-def test_real_aio_entries_produce_mapped_template_roots(tmp_path):
+@pytest.fixture(scope="module")
+def real_aio_package(tmp_path_factory):
+    """The real AIO workspace, built into a package and materialized once for this module."""
+    root = tmp_path_factory.mktemp("real-aio")
     repository = Path(__file__).resolve().parents[1]
-    control_root = tmp_path / "control"
+    control_root = root / "control"
     control_root.mkdir()
     snapshot = control_root / "source"
     shutil.copytree(
         repository / "workspaces" / "iot-operations",
         snapshot / "workspace",
     )
-    compiler = PackageCompiler()
-
+    archive = root / "aio.zip"
     built = package_builder.build_package(
         snapshot,
-        tmp_path / "aio.zip",
+        archive,
         workspace="workspace",
         kit_id="example/aio",
         version="preview-1",
@@ -675,10 +677,25 @@ def test_real_aio_entries_produce_mapped_template_roots(tmp_path):
         compilation_session_factory=_controlled_factory(
             control_root,
             snapshot,
-            tmp_path,
-            compiler,
+            root,
+            PackageCompiler(),
         ),
     )
+    materialized = root / "aio-materialized"
+    package.extract_package(archive, built.sha256, materialized)
+    project = root / "aio-project"
+    shutil.copytree(snapshot / "workspace" / "sites", project / "sites")
+    return SimpleNamespace(
+        built=built,
+        archive=archive,
+        workspace=snapshot / "workspace",
+        materialized=materialized,
+        project=project,
+    )
+
+
+def test_real_aio_entries_produce_mapped_template_roots(real_aio_package, tmp_path):
+    built = real_aio_package.built
 
     sources = {mapping.source_path for mapping in built.metadata.templates}
     assert {
@@ -696,7 +713,7 @@ def test_real_aio_entries_produce_mapped_template_roots(tmp_path):
         for mapping in built.metadata.templates
         if mapping.source_path == "templates/aio/instance.bicep"
     )
-    with zipfile.ZipFile(tmp_path / "aio.zip") as archive:
+    with zipfile.ZipFile(real_aio_package.archive) as archive:
         artifact = archive.read(
             package.workspace_payload_path(
                 built.metadata.workspace_root,
@@ -709,26 +726,18 @@ def test_real_aio_entries_produce_mapped_template_roots(tmp_path):
     assert isinstance(acquired, CompiledTemplate)
     assert acquired.parameters[0].name == "name"
 
-    materialized = tmp_path / "aio-materialized"
-    package.extract_package(
-        tmp_path / "aio.zip",
-        built.sha256,
-        materialized,
-    )
     binding = package.MaterializedPackageBinding.bind(
         built,
-        materialized,
+        real_aio_package.materialized,
         "aio-install",
     )
-    project = tmp_path / "aio-project"
-    shutil.copytree(snapshot / "workspace" / "sites", project / "sites")
-    local = Orchestrator(snapshot / "workspace").build_plan(
-        snapshot / "workspace" / "manifests" / "aio-install" / "manifest.yaml",
+    local = Orchestrator(real_aio_package.workspace).build_plan(
+        real_aio_package.workspace / "manifests" / "aio-install" / "manifest.yaml",
         intent=PlanIntent.DESCRIBE,
     )
     package_plan = Orchestrator(
         binding.workspace,
-        site_config_root=project,
+        site_config_root=real_aio_package.project,
         materialized_package=binding,
     ).build_plan(
         binding.manifest_path,
@@ -769,6 +778,35 @@ def test_real_aio_entries_produce_mapped_template_roots(tmp_path):
         )
         for target in local.plan.targets
     ]
+
+
+@pytest.mark.parametrize("entry", ["opc-ua-solution", "aio-with-opc-ua"])
+def test_real_package_applies_the_opc_ua_simulator_it_carries(real_aio_package, entry):
+    simulator = "samples/opc-ua-solution/opc-plc-simulator.k8s"
+    binding = package.MaterializedPackageBinding.bind(
+        real_aio_package.built,
+        real_aio_package.materialized,
+        entry,
+    )
+    assert (binding.workspace / simulator).read_bytes() == (
+        real_aio_package.workspace / simulator
+    ).read_bytes()
+
+    result = Orchestrator(
+        binding.workspace,
+        site_config_root=real_aio_package.project,
+        materialized_package=binding,
+    ).build_plan(binding.manifest_path, intent=PlanIntent.DESCRIBE)
+
+    assert result.status is PlanStatus.PLANNED, result.diagnostics
+    applied = [
+        [value.value for value in operation.details.files]
+        for target in result.plan.targets
+        for operation in target.operations
+        if isinstance(operation.details, KubectlOperation)
+    ]
+    assert applied
+    assert all(files == [simulator] for files in applied)
 
 
 def _write_file(path, content):

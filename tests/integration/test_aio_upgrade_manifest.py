@@ -15,6 +15,7 @@ import yaml
 
 from siteops.models import Manifest
 from siteops.results import OperationStatus, RunStatus, SiteStatus
+from siteops.step_reports import step_warnings
 from tests.integration.conftest import (
     TEST_OVERRIDE_AIO_KEY,
     TEST_OVERRIDE_AIO_VALUE,
@@ -31,23 +32,26 @@ from tests.integration.helpers.assertions import (
     site_names,
     site_results,
 )
+from tests.integration.helpers.extension_settings import (
+    assert_settings_after_update,
+    derived_aio_settings,
+    release_and_site_settings,
+)
 from tests.integration.helpers.kube import list_opcua_connector_templates
-from tests.integration.helpers.releases import load_aio_release
+from tests.integration.helpers.releases import (
+    SECRET_STORE_EXTENSION_TYPE,
+    installed_aio_version,
+    installed_extension_version,
+    load_aio_release,
+    opcua_connector_endpoint_types,
+    opcua_endpoint_types,
+    release_notices,
+)
 
 pytestmark = [pytest.mark.integration]
 
 WORKSPACE_PATH = Path(__file__).parent.parent.parent / "workspaces" / "iot-operations"
 
-AIO_2026_03_API_ADDITIONS = {
-    "connectors.values.securityPki.applicationUri",
-}
-AIO_SECURITY_PKI_SUBJECT_NAME_ADDITIONS = {
-    "connectors.values.securityPki.subjectName",
-}
-AIO_2608_RELEASE_ADDITIONS = {
-    "dataFlows.values.wasmGraphController.mqttBroker.caCertConfigMapRef",
-    "dataFlows.values.wasmGraphController.mqttBroker.caCertFileName",
-}
 CERT_MANAGER_TRUST_MANAGER_OVERRIDES = {
     "trust-manager.secretTargets.enabled",
     "trust-manager.secretTargets.authorizedSecretsAll",
@@ -59,28 +63,8 @@ def _release_configuration(orchestrator, site_name: str) -> dict:
     return data.get("aioReleaseConfiguration") or {}
 
 
-def _assert_config_preserved_with_additions(
-    *,
-    name: str,
-    component: str,
-    pre: dict,
-    post: dict,
-    allowed_additions: set[str],
-) -> None:
-    for key, value in pre.items():
-        assert key in post, (
-            f"Site '{name}': {component} configuration key {key!r} was removed"
-        )
-        assert post[key] == value, (
-            f"Site '{name}': {component} configuration key {key!r} changed "
-            f"({value!r} -> {post[key]!r})"
-        )
-
-    additions = set(post) - set(pre)
-    assert additions <= allowed_additions, (
-        f"Site '{name}': {component} added unexpected configuration keys "
-        f"{sorted(additions - allowed_additions)}"
-    )
+def _site_aio_settings(orchestrator, site_name: str) -> dict:
+    return orchestrator.load_site(site_name).parameters.get("aioConfigurationOverrides") or {}
 
 
 def _assert_config_preserved_with_overrides(
@@ -373,7 +357,12 @@ class TestAioUpgradeTargetVersion:
     """
 
     def _target_release_version(self, orchestrator, site_name: str) -> tuple[str, str]:
-        """Return the (release key, aioVersion) the upgrade should have applied.
+        """Return the (release key, aioVersion) the upgrade should have applied."""
+        release_key, release = self._target_release(orchestrator, site_name)
+        return release_key, release["aioVersion"]
+
+    def _target_release(self, orchestrator, site_name: str) -> tuple[str, dict]:
+        """Return the release key and release file the upgrade should have applied.
 
         Prefers `AIO_RELEASE_TO`, which the workflow exports independently of
         the site file. Reading the site instead would compare the deployment
@@ -398,8 +387,7 @@ class TestAioUpgradeTargetVersion:
             f"Target release '{release_key}' (from {source}) has no config at "
             f"{version_config}."
         )
-        expected = yaml.safe_load(version_config.read_text(encoding="utf-8"))["aioVersion"]
-        return release_key, expected
+        return release_key, yaml.safe_load(version_config.read_text(encoding="utf-8"))
 
     def test_applied_version_matches_target_release(self, orchestrator, aio_upgrade_result):
         for name in site_names(aio_upgrade_result):
@@ -412,6 +400,35 @@ class TestAioUpgradeTargetVersion:
                 f"reported success without landing on the target release, which "
                 f"a re-render of the wrong release or a dispatch that dropped the "
                 f"bump would both produce."
+            )
+
+    def test_installed_version_matches_target_release(self, orchestrator, aio_upgrade_result):
+        """The AIO extension's `currentVersion`, read from ARM rather than from
+        a deployment output, is the target release's `aioVersion`."""
+        for name in site_names(aio_upgrade_result):
+            assert_step_succeeded(aio_upgrade_result, name, "update-extensions")
+            release_key, expected = self._target_release_version(orchestrator, name)
+            installed = installed_aio_version(orchestrator, name, expected)
+            assert installed == expected, (
+                f"Site '{name}': the AIO extension runs {installed!r} after the "
+                f"upgrade, not {expected!r} from release {release_key}."
+            )
+
+    def test_secret_store_runs_the_target_release_version(self, orchestrator, aio_upgrade_result):
+        """The Secret Store extension's `currentVersion`, read from ARM, is the
+        target release's `secretStoreVersion`.
+
+        Every installation has the Secret Store extension and every upgrade
+        updates it, with or without Secret Sync, so this runs in every upgrade.
+        """
+        for name in site_names(aio_upgrade_result):
+            assert_step_succeeded(aio_upgrade_result, name, "update-extensions")
+            release_key, release = self._target_release(orchestrator, name)
+            expected = str(release["secretStoreVersion"])
+            installed = installed_extension_version(orchestrator, name, SECRET_STORE_EXTENSION_TYPE, expected)
+            assert installed == expected, (
+                f"Site '{name}': the Secret Store extension runs {installed!r} after "
+                f"the upgrade, not {expected!r} from release {release_key}."
             )
 
     def test_version_moved_when_releases_differ(self, aio_upgrade_result):
@@ -465,7 +482,7 @@ def _refused_check(site):
 class TestAioUpgradePathCheck:
     """The path check reads the installed AIO version and lets the selected path through."""
 
-    def test_check_passes_the_selected_path(self, aio_upgrade_result):
+    def test_check_passes_the_selected_path(self, aio_upgrade_result, orchestrator):
         release_from = os.environ.get("AIO_RELEASE_FROM", "").strip()
         release_to = os.environ.get("AIO_RELEASE_TO", "").strip()
         expected = "supported" if release_from and release_to and release_from != release_to else "unchanged"
@@ -486,8 +503,11 @@ class TestAioUpgradePathCheck:
                 f"Site '{name}': the identity read did not return the default broker's redundancy factor."
             )
             assert assert_output_exists(check, "status") == expected
-            assert assert_output_exists(check, "warnings") == [], (
-                f"Site '{name}': the path check reported a warning."
+            release_key, release = load_aio_release(orchestrator, name, WORKSPACE_PATH)
+            reported = step_warnings(check.copy_outputs(), "warnings")
+            assert reported == release_notices(release), (
+                f"Site '{name}': the path check reported {reported!r}, not only "
+                f"the notices of target release {release_key}."
             )
             update = assert_step_succeeded(aio_upgrade_result, name, "update-extensions")
             assert assert_output_exists(update, "warnings") == [], (
@@ -623,52 +643,38 @@ class TestAioExtensionInvariants:
         self, aio_upgrade_result, orchestrator
     ):
         """configurationSettings carries operator-applied AIO config. Update
-        preserves every existing key and may add only release-required defaults.
+        keeps every key that neither the release nor the Site sets, applies the
+        release's settings with the Site's over them, and may add only derived
+        defaults.
         """
         for name in site_names(aio_upgrade_result):
             resolve = assert_step_succeeded(aio_upgrade_result, name, "resolve-extensions")
             pre = assert_output_exists(resolve, "aio")
             update = assert_step_succeeded(aio_upgrade_result, name, "update-extensions")
             post = assert_output_exists(update, "aioPostUpdate")
-            aio_api_version = assert_output_exists(update, "aioApiVersionApplied")
-            release_configuration = _release_configuration(orchestrator, name)
-            allowed_additions: set[str] = set()
-            if aio_api_version in {"2026-03-01", "2026-07-01"}:
-                allowed_additions |= AIO_2026_03_API_ADDITIONS
-            extension_configuration = release_configuration.get("extension", {})
-            if (
-                aio_api_version == "2026-07-01"
-                or extension_configuration.get("securityPkiSubjectName")
-            ):
-                allowed_additions |= AIO_SECURITY_PKI_SUBJECT_NAME_ADDITIONS
-            if extension_configuration.get("wasmGraphControllerMqttTrust"):
-                allowed_additions |= AIO_2608_RELEASE_ADDITIONS
-            _assert_config_preserved_with_additions(
+            extension_configuration = _release_configuration(orchestrator, name).get("extension", {})
+            derived = derived_aio_settings(
+                assert_output_exists(update, "aioApiVersionApplied"), extension_configuration
+            )
+            assert_settings_after_update(
                 name=name,
                 component="AIO",
                 pre=pre["configurationSettings"],
                 post=post["configurationSettings"],
-                allowed_additions=allowed_additions,
+                applied=release_and_site_settings(
+                    extension_configuration.get("configurationOverrides", {}),
+                    _site_aio_settings(orchestrator, name),
+                ),
+                added_when_missing=derived,
             )
-            if aio_api_version in {"2026-03-01", "2026-07-01"}:
-                assert AIO_2026_03_API_ADDITIONS <= set(
-                    post["configurationSettings"]
-                )
-            if (
-                aio_api_version == "2026-07-01"
-                or extension_configuration.get("securityPkiSubjectName")
-            ):
-                assert AIO_SECURITY_PKI_SUBJECT_NAME_ADDITIONS <= set(
-                    post["configurationSettings"]
-                )
-            if extension_configuration.get("wasmGraphControllerMqttTrust"):
-                assert AIO_2608_RELEASE_ADDITIONS <= set(
-                    post["configurationSettings"]
-                )
+            assert derived <= set(post["configurationSettings"]), (
+                f"Site '{name}': derived AIO settings {sorted(derived - set(post['configurationSettings']))} "
+                "are missing after the update."
+            )
 
     def test_aio_release_train_preserved(self, aio_upgrade_result):
         """releaseTrain change is allowed only when the release config bumps
-        the train. Shipped release configs (2603 through 2609) all use `stable`,
+        the train. Shipped release configs (2603 through 2610) all use `stable`,
         so a mismatch here means the RP defaulted the train unexpectedly OR
         the release config was bumped (intentional, update the test).
         """
@@ -715,6 +721,16 @@ class TestOpcUaConnectorTemplateUpgrade:
             assert bool(matching) is not disabled, (
                 f"Site '{name}': OPC UA template presence after upgrade "
                 "does not match the resolved instance feature mode."
+            )
+            _, release = load_aio_release(orchestrator, name, WORKSPACE_PATH)
+            api_version = release["aioApiVersion"]
+            endpoint_types = opcua_connector_endpoint_types(
+                orchestrator, name, assert_output_exists(resolve, "customLocationId"), api_version
+            )
+            expected = [] if disabled else [set(opcua_endpoint_types(api_version))]
+            assert endpoint_types == expected, (
+                f"Site '{name}': OPC UA connector templates in ARM list endpoint "
+                f"types {endpoint_types!r} after upgrade, expected {expected!r} at {api_version}."
             )
             checked += 1
 
@@ -877,7 +893,7 @@ class TestCertManagerExtensionInvariants:
                     key: "false"
                     for key in CERT_MANAGER_TRUST_MANAGER_OVERRIDES
                 }
-                if aio_api_version == "2026-07-01"
+                if aio_api_version in {"2026-07-01", "2026-10-01"}
                 else {}
             )
             _assert_config_preserved_with_overrides(
@@ -909,8 +925,9 @@ class TestExtensionAdditiveOverrides:
     Uses the `aio_upgrade_with_overrides_result` fixture, which deploys
     aio-upgrade.yaml with known test override keys injected via a tmp
     parameter file on the update-extensions step. Tests assert (a) the test
-    override key is present in post-PUT, (b) all pre-PUT keys are still
-    present in post-PUT (preservation under union).
+    override key is present in post-PUT, (b) pre-PUT keys are still present in
+    post-PUT (preservation under union). For AIO, a key that the release or the
+    Site sets takes that value, and every other key keeps its own.
 
     Operator out-of-band customization (case 1: `az k8s-extension update
     --config` between install and upgrade) is covered by the invariants
@@ -919,7 +936,7 @@ class TestExtensionAdditiveOverrides:
     covers case 2 + 3 (the operator passes overrides via the upgrade run).
     """
 
-    def test_aio_override_added_and_existing_preserved(self, aio_upgrade_with_overrides_result):
+    def test_aio_override_added_and_existing_preserved(self, aio_upgrade_with_overrides_result, orchestrator):
         for name in site_names(aio_upgrade_with_overrides_result):
             resolve = assert_step_succeeded(
                 aio_upgrade_with_overrides_result, name, "resolve-extensions"
@@ -942,16 +959,20 @@ class TestExtensionAdditiveOverrides:
                 f"got {post['configurationSettings'][TEST_OVERRIDE_AIO_KEY]!r}, "
                 f"expected {TEST_OVERRIDE_AIO_VALUE!r}"
             )
-            for key, value in pre["configurationSettings"].items():
-                assert key in post["configurationSettings"], (
-                    f"Site '{name}': pre-PUT key {key!r} dropped from post-PUT. "
-                    f"Pre: {pre['configurationSettings']!r}, "
-                    f"Post: {post['configurationSettings']!r}"
-                )
-                assert post["configurationSettings"][key] == value, (
-                    f"Site '{name}': pre-PUT key {key!r} value mutated "
-                    f"({value!r} -> {post['configurationSettings'][key]!r})"
-                )
+            extension_configuration = _release_configuration(orchestrator, name).get("extension", {})
+            assert_settings_after_update(
+                name=name,
+                component="AIO",
+                pre=pre["configurationSettings"],
+                post=post["configurationSettings"],
+                applied=release_and_site_settings(
+                    extension_configuration.get("configurationOverrides", {}),
+                    {**_site_aio_settings(orchestrator, name), TEST_OVERRIDE_AIO_KEY: TEST_OVERRIDE_AIO_VALUE},
+                ),
+                added_when_missing=derived_aio_settings(
+                    assert_output_exists(update, "aioApiVersionApplied"), extension_configuration
+                ),
+            )
 
     def test_secret_store_override_added_and_existing_preserved(
         self, aio_upgrade_with_overrides_result

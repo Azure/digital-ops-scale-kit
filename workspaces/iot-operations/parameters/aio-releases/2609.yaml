@@ -20,3 +20,4 @@ certManagerConfigurationOverrides:
   trust-manager.secretTargets.authorizedSecretsAll: "false"
 secretStoreVersion: "1.5.3"
 secretStoreTrain: stable
+aioReleaseNotices: []

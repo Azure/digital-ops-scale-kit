@@ -311,6 +311,18 @@ class TestIntegrationPhaseConsistency:
             f"  Stale names:  {sorted((allowed | install_only) - classes)}"
         )
 
+    def test_upgrade_phase_classes_in_other_modules_live_there(self):
+        """The upgrade phase runs a class from another module only from that module, so a
+        renamed class, or one defined elsewhere, would run nothing. None is in the upgrade
+        module, whose classes the allowlist above covers."""
+        from tests.integration.conftest import _UPGRADE_PHASE_MODULE_CLASSES
+
+        assert _UPGRADE_PHASE_MODULE_CLASSES
+        for name, module in _UPGRADE_PHASE_MODULE_CLASSES.items():
+            assert module != AIO_UPGRADE_TEST.name, name
+            classes = set(_TEST_CLASS.findall((INTEGRATION_DIR / module).read_text(encoding="utf-8")))
+            assert name in classes, f"{name} is not defined in tests/integration/{module}."
+
 
 @pytest.mark.parametrize("marker", ["GITHUB_ACTIONS", "TF_BUILD"])
 def test_supported_ci_markers_fail_closed(monkeypatch, marker):

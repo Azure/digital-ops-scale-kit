@@ -7,7 +7,8 @@
 // so tests evaluate them offline with `az bicep snapshot`.
 //
 // The data is upgrade-paths.yaml: each AIO release in this content with
-// Microsoft's "Upgrade From (AIO)" list for it.
+// Microsoft's "Upgrade From (AIO)" list for it, and any versions another
+// Microsoft source adds. Both lists are supported sources.
 //
 // Versions follow Semantic Versioning 2.0.0 (https://semver.org). Precedence
 // compares MAJOR.MINOR.PATCH, then the prerelease identifiers, and ignores
@@ -200,11 +201,13 @@ func channelOf(version string) string => isPreviewVersion(version) ? 'preview' :
 // Table rows and listed paths
 // =====================================================================================
 
+// upgradeFrom on a row is every supported source: the versions page list,
+// then each additionalUpgradeFrom version.
 func rowsOf(paths object) array => map(items(paths.releases), release => {
   name: release.key
   version: release.value.version
   train: toLower(release.value.train)
-  upgradeFrom: release.value.upgradeFrom
+  upgradeFrom: concat(release.value.upgradeFrom, map(release.value.?additionalUpgradeFrom ?? [], addition => addition.version))
 })
 
 func rowsFor(rows array, version string, train string) array =>

@@ -96,6 +96,24 @@ def test_sample_resource_is_enabled(sample_arm, resource_type, label):
     )
 
 
+def test_event_hub_endpoint_copies_mqtt_properties(sample_arm):
+    """The Event Hub endpoint copies MQTT user properties to event headers.
+
+    The connector carries the asset's UUID only in user properties, `aioassetref`
+    from AIO 2610 and `uuid` before it. Without the copy, telemetry still reaches
+    the Event Hub, but no event says which asset sent it, so the live receipt
+    check sees only events from other sources.
+    """
+    endpoints = [
+        resource
+        for resource in _resources_of_type(sample_arm, "Microsoft.IoTOperations/instances/dataflowEndpoints")
+        if resource.get("properties", {}).get("endpointType") == "Kafka"
+    ]
+
+    assert len(endpoints) == 1, f"Expected one Kafka dataflow endpoint, found {len(endpoints)}."
+    assert endpoints[0]["properties"]["kafkaSettings"].get("copyMqttProperties") == "Enabled"
+
+
 def test_contract_reads_properties_rather_than_any_enabled_key(tmp_path):
     """What this contract must NOT accept.
 

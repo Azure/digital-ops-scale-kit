@@ -112,6 +112,9 @@ For AIO 2607, 2608 or 2609, the [guided route with an instance ID](guided-inputs
 needs only the existing instance resource ID and explicit read permission.
 It resolves the related cluster and checks identity prerequisites before
 deployment. Optional answers select an existing vault or override Site labels.
+For an existing AIO 2610 instance, use a configured Site that sets
+`properties.aioRelease: "2610"` and the instance's actual name in
+`parameters.aioInstanceName`, with the command below.
 
 Use the standalone manifest to enable Secret Sync on instances that are already deployed:
 

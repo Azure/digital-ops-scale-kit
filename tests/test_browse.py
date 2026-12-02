@@ -366,14 +366,14 @@ def test_aio_guidance_distinguishes_typed_defaults_and_packaged_tools(monkeypatc
     assert "siteops -w" not in card
 
 
-def test_composed_opc_ua_card_states_its_cluster_step_and_download():
+def test_composed_opc_ua_card_states_its_cluster_step_and_included_simulator():
     root = Path(__file__).resolve().parents[1]
     card = " ".join(render_browse_plain(
         inspect_content(root / "workspaces" / "iot-operations", "aio-with-opc-ua")
     ).split())
     assert "kubectl" in card and "connectedk8s" in card
     assert "cluster connect" in card and "Kubernetes RBAC" in card
-    assert "raw.githubusercontent.com" in card
+    assert "simulator manifest to the cluster with kubectl" in card
     assert "Typed inputs: none." in card
     assert "siteops plan aio-with-opc-ua -l" in card
 

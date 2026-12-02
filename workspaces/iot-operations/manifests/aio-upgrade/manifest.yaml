@@ -53,7 +53,8 @@ parallel: 3
 selector: "environment=dev"
 
 # check-upgrade-path and update-extensions report upgrade path warnings
-# through `reports.warnings`.
+# through `reports.warnings`. check-upgrade-path also reports the target AIO
+# release's notices, such as a deprecation.
 requiredFeatures:
   - step-reports/v1
 

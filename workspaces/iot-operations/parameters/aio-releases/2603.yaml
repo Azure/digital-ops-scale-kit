@@ -11,3 +11,4 @@ certManagerTrain: stable
 certManagerConfigurationOverrides: {}
 secretStoreVersion: "1.3.0"
 secretStoreTrain: stable
+aioReleaseNotices: []

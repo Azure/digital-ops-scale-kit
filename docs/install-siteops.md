@@ -757,9 +757,9 @@ which links the Azure Arc and Azure CLI lists it needs. For traffic inside
 the cluster, see
 [network policies for Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-layered-network/howto-configure-network-policies).
 
-The OPC UA samples, `opc-ua-solution` and `aio-with-opc-ua`, currently
-download their simulator manifest from `raw.githubusercontent.com` while
-they deploy, so they need that host.
+The OPC UA samples, `opc-ua-solution` and `aio-with-opc-ua`, include their
+simulator manifest, so they need no GitHub access while they deploy either.
+The cluster pulls the simulator images from `mcr.microsoft.com`.
 
 ## Use the installed CLI
 

@@ -50,11 +50,12 @@ These changes affect how you install or run Site Ops after v1.0.0b7.
 | Read `diagnostics` from `validate`, `plan` or `deploy` JSON, or render it in a pipeline | Review [warnings in JSON results](#warnings-in-json-results). |
 | Want Arc extension settings without a saved Site | Nothing changes for existing use. Review [typed extension settings](#typed-extension-settings). |
 | Upgrade an existing AIO instance that has no configured Site | Nothing changes for existing use. Review the [typed AIO upgrade](#typed-aio-upgrade). |
-| Run v1.0.0b8 content with an earlier Site Ops engine, or produce your own packages | Install the matching engine. Review the [typed map feature](#typed-map-feature). |
+| Run v1.0.0b8 content with an earlier Site Ops engine, or produce your own packages | Install the matching engine. Review [Site Ops features](#site-ops-features). |
 | Run `aio-install` with a condition that limits the roles your deployment identity can assign, or on an instance whose AIO extension already has Azure Device Registry Administrator on its schema registry | `aio-install` assigns the narrower Azure Device Registry Administrator role. Allow it, or manage the role yourself. Review the [schema registry role](#schema-registry-role). |
 | Set `brokerConfig.backendRedundancyFactor` to 1, or run an instance whose default broker has a factor of 1 | `aio-install` requires 2 or more, and `aio-upgrade` checks the factor before any change. Reinstall an existing instance with 2 or more before you upgrade it. Review [broker redundancy](#broker-redundancy). |
 | Upgrade AIO with `aio-upgrade` | `aio-upgrade` checks that the upgrade is supported before it changes anything. Supported upgrades and reruns are unchanged. Move an AIO target set on `update-extensions` to the Site or `check-upgrade-path`. Review the [upgrade path check](#upgrade-path-check). |
 | Enable Secret Sync on a cluster without the OIDC issuer or workload identity | Secret Sync checks both before any Secret Sync write. Enable them on the Arc cluster. Review [Secret Sync prerequisites](#secret-sync-prerequisites). |
+| Select AIO release 2512 or 2602 | Plan an upgrade to 2609. Review [deprecated AIO 1.2 releases](#deprecated-aio-12-releases). |
 | Write the YAML key `=` twice in one mapping, quoted or bare | Keep one. Review [repeated equals keys](#repeated-equals-keys). |
 | Match the text of a missing typed input error | Review [missing input messages](#missing-input-messages). |
 | Match the text of a template error from `plan` or `deploy` | Review [template error messages](#template-error-messages). |
@@ -177,24 +178,24 @@ Site. The cluster must be in the instance's subscription and resource group.
 For earlier releases, which have no typed `aio-install` inputs, the skill
 stops and explains that it does not support them.
 
-### Typed map feature
+### Site Ops features
 
-The typed maps are additive for existing Sites and answers, and they need a
-Site Ops engine that supports the package feature `typed-input-maps/v1`. An
-earlier engine refuses a package that declares it, on every route, with
-`This package requires unsupported Site Ops features.` Install the Site Ops
-engine that the content release names. With a local checkout, typed routes on
-an earlier engine fail with `type must be string, boolean or azureResourceId`,
-while configured Sites and `--site-file` runs read no input contract.
-`aio-upgrade` also lists the feature `step-reports/v1` in its Manifest's
-`requiredFeatures`, so it needs the matching engine too.
+v1.0.0b8 content needs the Site Ops engine that its release names. An
+earlier engine refuses a v1.0.0b8 package on every route with
+`This package requires unsupported Site Ops features.` With a local
+checkout, typed routes fail with
+`type must be string, boolean or azureResourceId`, and `aio-install`,
+`aio-upgrade` and the AIO samples fail with:
 
-If you produce your own packages, add `typed-input-maps/v1` to
-`requiredFeatures`, or `--require-feature typed-input-maps/v1`, for a
-workspace whose input contract declares a `stringMap` input. The producer
-rejects such a workspace without it. Add `step-reports/v1` the same way for
-a workspace that contains `aio-upgrade`. See
-[workspace packages](workspace-packages.md#build-workspaces-declared-by-a-release).
+```text
+has unknown top-level key(s): `requiredFeatures`.
+```
+
+If you produce your own packages, add `typed-input-maps/v1` for a workspace
+with a `stringMap` input, and `step-reports/v1` for a workspace with a
+Manifest that requires it, to `requiredFeatures` or with `--require-feature`.
+The producer names a missing one:
+`Manifest '<path>' requires the package feature(s) step-reports/v1.`
 
 ### Schema registry role
 
@@ -211,7 +212,12 @@ the option to keep it.
 
 An existing instance keeps Contributor, and `aio-upgrade` changes neither
 role. Without the option, running `aio-install` again adds the narrower
-role. To remove Contributor, an administrator first confirms that the
+role. Pin `properties.aioRelease` to the AIO release the instance runs, or
+pass `--input aioRelease=<release>`, before you run `aio-install` again,
+because installation applies the selected release's extension versions
+without checking the upgrade path. Change AIO versions with `aio-upgrade`.
+
+To remove Contributor, an administrator first confirms that the
 extension has Azure Device Registry Administrator, or another grant with the
 same access, at the schema registry, and that a new assignment has had time
 to take effect:
@@ -307,6 +313,22 @@ and run Secret Sync again. See
 To recover a federated credential whose issuer no longer matches the
 cluster, see
 [secrets stop syncing after a cluster change](secret-sync.md#secrets-stop-syncing-after-a-cluster-change).
+
+### Deprecated AIO 1.2 releases
+
+AIO releases 2512 and 2602 are deprecated and still install and upgrade as
+before. After the `aio-instance` step of `aio-install` or the
+`check-upgrade-path` step of `aio-upgrade` succeeds, a deploy that selects
+one reports [`warning.step-reported`](diagnostics.md#warningstep-reported):
+
+```text
+AIO release 2602 is deprecated because AIO 1.2 is outside Microsoft's support window. Upgrade to AIO release 2609, the newest AIO release that upgrades from AIO 1.2.
+```
+
+Upgrade those instances to 2609, then to a newer AIO release if you want
+one. With output redaction on, as in pipelines, the log shows
+`A deployment step reported a warning.` See
+[deprecated AIO releases](aio-releases.md#deprecated-aio-releases).
 
 ### Repeated equals keys
 

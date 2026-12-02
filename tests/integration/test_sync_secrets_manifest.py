@@ -454,6 +454,52 @@ class TestSyncSecretsIdempotency:
                 )
 
 
+
+class TestSyncSecretsAfterUpgrade:
+    """A secret first synced after a cross-release upgrade reaches the cluster.
+
+    Runs in the upgrade phase of a dispatch that selects `sync-secrets` with an
+    `upgrade-to` release, so the Secret Store extension already runs the target
+    release's version. Secrets synced before the upgrade stay in the cluster
+    whatever that version does, so only a new secret shows that Secret Sync
+    works after it. Skipped without a cross-release upgrade, and when Secret
+    Sync is disabled.
+    """
+
+    def test_a_secret_added_after_the_upgrade_materializes(
+        self, sync_secret_after_upgrade_result, aio_namespace, kubectl_available
+    ):
+        result, added = sync_secret_after_upgrade_result
+        for site_name in site_names(result):
+            step = assert_step_succeeded(result, site_name, "sync-secrets")
+            materialized = assert_output_exists(step, "materializedSecrets")
+            entries = [entry for entry in materialized if entry["secretName"] == added["secretName"]]
+            assert len(entries) == 1, (
+                f"Site '{site_name}': the sync after the upgrade reported "
+                f"{len(entries)} entries for the added secret, not one."
+            )
+            (entry,) = entries
+            spc_name = assert_output_exists(
+                assert_step_succeeded(result, site_name, "secretsync"), "spcResourceName"
+            )
+            try:
+                secret = wait_for_secret(
+                    entry["kubernetesSecretName"],
+                    aio_namespace,
+                    expected_key=entry["kubernetesSecretKey"],
+                    timeout=600,
+                    interval=10,
+                )
+            except TimeoutError as e:
+                diagnostic = dump_secretsync_status(entry["secretSyncName"], spc_name, aio_namespace)
+                pytest.fail(f"{e}\n\n{diagnostic}")
+            actual = base64.b64decode(secret["data"][entry["kubernetesSecretKey"]]).decode("utf-8")
+            assert_secret_value_equals(
+                actual,
+                added["value"],
+                context=f"Site='{site_name}' Secret='{entry['kubernetesSecretName']}' (after the upgrade)",
+            )
+
 class TestEnablementPreservesSyncedObjects:
     """Re-running enablement leaves the synced object list on the class.
 

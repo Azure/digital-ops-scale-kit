@@ -128,6 +128,9 @@ def kubectl_text(args: list[str], *, timeout: int = 30) -> str:
     return proc.stdout
 
 
+OPCUA_TEMPLATE_PREFIX = "azureiotoperationsconnectorforopcua-"
+
+
 def list_opcua_connector_templates(namespace: str) -> list[str]:
     """Return OPC UA template names, including when the feature installs no CRD."""
     resource = "connectortemplates.akri.iotoperations.azure.com"
@@ -137,7 +140,7 @@ def list_opcua_connector_templates(namespace: str) -> list[str]:
     templates = kubectl_json(["get", resource, "-n", namespace])
     return [
         item["metadata"]["name"] for item in templates["items"]
-        if item["metadata"]["name"].startswith("azureiotoperationsconnectorforopcua-")
+        if item["metadata"]["name"].startswith(OPCUA_TEMPLATE_PREFIX)
     ]
 
 

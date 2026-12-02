@@ -1934,6 +1934,7 @@ def _aio_template_session(
             "instanceTags": {"type": "object"},
             "userAssignedIdentities": {"type": "object"},
             "features": {"type": "object"},
+            "warnings": {"type": "array"},
         })
         template = {
             "$schema": (

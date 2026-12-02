@@ -834,10 +834,17 @@ AIO_RELEASE_EXTENSION_OPTIONAL_FIELDS = {
 }
 AIO_RELEASE_EXTENSION_SCOPED_FIELDS = {
     "securityPkiSubjectName": ({2605, 2606}, bool),
-    "wasmGraphControllerMqttTrust": ({2608, 2609}, bool),
+    "wasmGraphControllerMqttTrust": ({2608, 2609, 2610}, bool),
 }
 AIO_RELEASE_RESOURCE_SCOPED_FIELDS = {
     "opcUaConnector": (2608, dict),
+}
+
+
+# AIO releases that ship but stay out of the default, with the reason that
+# docs/aio-releases.md records under "Select an AIO release".
+HELD_BACK_RELEASES = {
+    "2610": "aio-install guard for existing instances and guided Secret Sync detection of 2610",
 }
 
 
@@ -1023,17 +1030,24 @@ class TestReleaseConfigs:
                 f"{release_file.name}: configuration override keys must be strings"
             )
 
-    def test_base_site_defaults_to_latest_supported_release(self, workspace):
-        """The base site should select the highest release moniker that ships."""
+    def test_base_site_defaults_to_the_newest_release_not_held_back(self, workspace):
+        """The base Site selects the newest shipped release unless a recorded reason holds it back."""
         base_path = workspace / "sites" / "base-site.yaml"
         with open(base_path, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f)
 
         default_release = data["properties"]["aioRelease"]
-        latest_release = max(
-            (f.stem for f in self._get_release_files(workspace)), key=int
+        shipped = [f.stem for f in self._get_release_files(workspace)]
+        assert set(HELD_BACK_RELEASES) <= set(shipped)
+        assert default_release == max(
+            (release for release in shipped if release not in HELD_BACK_RELEASES), key=int
         )
-        assert default_release == latest_release
+        guide = (workspace.parent.parent / "docs" / "aio-releases.md").read_text(encoding="utf-8")
+        for release in HELD_BACK_RELEASES:
+            assert int(release) > int(default_release)
+            assert f"{release} stays out of the default" in " ".join(guide.split()), (
+                f"docs/aio-releases.md does not record why {release} is not the default."
+            )
 
     def test_all_sites_aio_releases_have_config_files(self, workspace):
         """Every committed site resolves an aioRelease to an existing config file.

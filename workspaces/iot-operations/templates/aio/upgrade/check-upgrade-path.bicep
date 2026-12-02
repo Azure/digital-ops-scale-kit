@@ -6,6 +6,8 @@
 // version change, which is every run but a settled rerun at the installed
 // version and train, also stops when the default broker runs a single backend
 // replica, which cannot upgrade, and warns when the broker reports no factor.
+// This step also reports the target AIO release file's notices, such as a
+// deprecation, and the extension update does not report them again.
 //
 // It decides on the extension snapshot that resolve-aio-extension read
 // through the instance's custom location, before resolve-aio reads the
@@ -43,6 +45,9 @@ param aioVersion string = ''
 @description('Target AIO release train, from the Site\'s AIO release file or its `aioTrain` override. Empty keeps the installed train.')
 param aioTrain string = ''
 
+@description('Notices from the target AIO release file, such as a deprecation, each { message: string }. Reported as warnings.')
+param aioReleaseNotices array = []
+
 var installedVersion = aio.?currentVersion ?? ''
 var installedTrain = aio.?releaseTrain ?? ''
 var identityRefusal = identityProblem(identity)
@@ -62,5 +67,5 @@ output targetVersion string = preserved(aioVersion, installedVersion)
 @description('AIO release train that update-extensions applies: the target, or the installed train when the target is empty.')
 output targetTrain string = preserved(aioTrain, installedTrain)
 
-@description('Warnings for Site Ops to show: an earlier change that did not complete, and why the path was not checked, when it was not.')
-output warnings array = decision.warnings
+@description('Warnings for Site Ops to show: an earlier change that did not complete, why the path was not checked, when it was not, and the target AIO release\'s notices.')
+output warnings array = concat(decision.warnings, aioReleaseNotices)

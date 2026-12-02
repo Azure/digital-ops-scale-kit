@@ -279,6 +279,37 @@ disappear before the advanced resource set sample starts. A focused run that
 selects only one phase preserves that phase's resources for an optional
 inspection hold before teardown.
 
+### Check that OPC UA telemetry reaches the Event Hub
+
+The `opc-ua-solution` phase checks that the sample's dataflow delivers oven
+telemetry to its Event Hub. Early in the phase, the test harness creates the
+consumer group `siteops-receipt-check` on the sample's event hub and assigns
+Azure Event Hubs Data Receiver there to the identity that runs the tests. If a
+condition limits the roles that identity can assign, as in [Assign Azure
+roles](ci-cd-setup.md#3-assign-azure-roles), add the role's ID
+`a638d3c7-ab3a-418d-83e6-5f17a39d4fde` to both of its role lists. Owner
+without a condition needs no change, and the identities that deploy your Sites
+never need this role. The last check of the phase reads through the consumer
+group from the time the run started deploying the sample. It passes on the
+first event whose connector properties name the UUID that Azure Device
+Registry gave the Site's oven asset, so an event from an earlier run or from
+another Site does not count. The harness removes the role assignment and the
+consumer group when the phase finishes.
+
+The JUnit property `event_hub_receipt` records counts, timestamps, the names
+of the properties the reader saw and the name that matched, never event
+bodies or property values. A failure starts with its outcome:
+
+| Message | Meaning |
+|---|---|
+| `Event Hub receipt not observed.` | The deployment succeeded and the reader was authorized, but no event from the Site's asset arrived in time. The message lists the property names that events carried. Check the dataflow's health, that its Event Hub endpoint copies MQTT properties, and the AIO extension's Azure Event Hubs Data Sender role. |
+| `Event Hub access denied.` | The role could not be assigned, or it did not take effect in time. |
+| `Event Hub unreachable.` | The reader could not connect to the namespace. |
+| `Event Hub reader not set up.` | The harness could not read the signed in identity or the namespace, or create its consumer group. |
+
+A failed deployment errors in the test fixture instead. Releases that send no
+oven telemetry skip this check, as they skip the MQTT telemetry check.
+
 ### Check a Windows runner before installer qualification
 
 Choose `scenario=windows-installer-preflight` in a separately approved
@@ -351,7 +382,7 @@ No Site file specific to Azure is committed. The E2E Site is rendered at run tim
 | ephemeral (default) | Workflow creates and deletes it for each run. | `Owner`, or `Contributor` plus constrained Role Based Access Control Administrator, at subscription level. | Routine CI validation, fully automated. |
 | persistent | Operator supplies an existing RG. Only resources created during the run are deleted (snapshot delta). The cluster itself is always a fresh k3s on the runner. | The same roles on the RG. | Restricted subscriptions where roles at subscription level are not acceptable. Matrices with several AIO releases are serialized in the shared RG. |
 
-AIO deployments assign roles, for example on the schema registry and Key Vault, so the SP needs role assignment rights as well as `Contributor`. [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) shows the condition that limits Role Based Access Control Administrator to those roles. The OPC UA solution phase also assigns Azure Event Hubs Data Sender.
+AIO deployments assign roles, for example on the schema registry and Key Vault, so the SP needs role assignment rights as well as `Contributor`. [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) shows the condition that limits Role Based Access Control Administrator to those roles. The OPC UA solution phase also assigns Azure Event Hubs Data Sender to the AIO extension, and its [Event Hub check](#check-that-opc-ua-telemetry-reaches-the-event-hub) assigns Azure Event Hubs Data Receiver to the SP.
 
 ## Prerequisites
 
@@ -435,40 +466,44 @@ gh workflow run e2e-test.yaml \
   -f secret-sync-modes=enabled,disabled
 ```
 
-To cover fresh 2609 installation, 2608 to 2609 upgrade, Secret Sync and both
+To cover fresh 2610 installation, 2609 to 2610 upgrade, Secret Sync and both
 OPC UA feature modes in one source run, use:
 
 ```bash
 gh workflow run e2e-test.yaml \
-  -f aio-releases=2608,2609 \
-  -f upgrade-to=2609 \
+  -f aio-releases=2609,2610 \
+  -f upgrade-to=2610 \
   -f opcua-modes=Stable,Disabled \
   -f secret-sync-modes=enabled \
   -f tests=aio-install,enable-secretsync,sync-secrets,aio-upgrade
 ```
 
-This creates four cells. Both 2608 cells upgrade to 2609 after installation
-tests pass. Both 2609 cells skip the extra upgrade phase.
+This creates four cells. Both 2609 cells upgrade to 2610 after installation
+tests pass, then sync one more secret through the Secret Sync sample, which
+must reach the cluster. Both 2610 cells skip the extra upgrade phase.
 The rendered Site sets `parameters.features.opcua.mode` to `Disabled` only
 for the Disabled cells. Stable cells omit features and exercise the default mode.
-Install and upgrade tests require an OPC UA connector template for `Stable`
-and no template for `Disabled`. This checks fresh test Sites, not removal of
-a template that an earlier deployment already created.
+Install and upgrade tests read the OPC UA connector templates on the cluster
+and in ARM. `Stable` requires one template that lists the endpoint types of
+the release's IoT Operations API version, and `Disabled` requires none in
+either place. This checks fresh test Sites, not removal of a template that an
+earlier deployment already created.
 The selected phases do not test OPC UA data delivery.
 Resource names and result artifacts distinguish the OPC UA modes.
 
-For 2609 qualification, retain evidence from a second dispatch with the full
+For 2610 qualification, retain evidence from a second dispatch with the full
 default test selection:
 
 ```bash
 gh workflow run e2e-test.yaml \
-  -f aio-releases=2609 \
+  -f aio-releases=2610 \
   -f opcua-modes=Stable
 ```
 
-Leave `tests` empty. This runs the full integration suite, including
-`opc-ua-solution`, on 2609. The restricted Disabled matrix above does not run
-that phase. Both dispatches form part of the 2609 qualification evidence.
+Leave `tests` empty. This runs the full integration suite on 2610, including
+`opc-ua-solution` with its Event Hub check. A dispatch that selects `Disabled`
+accepts only the four phases above, so the matrix above cannot run that phase.
+Both dispatches form part of the 2610 qualification evidence.
 
 ### Qualify a published engine and workspace
 
@@ -697,7 +732,7 @@ pytest tests/integration/ -v -m integration
 
 `SITEOPS_E2E_UPGRADE_PHASE=1` does two things:
 
-- **Narrows test collection** to `_UPGRADE_PHASE_ALLOWED_CLASSES` in `tests/integration/conftest.py`. Classes whose assertions require outputs from the install phase are listed in `_UPGRADE_PHASE_INSTALL_ONLY_CLASSES` instead. A workspace test requires every class in the upgrade module to appear in exactly one collection.
+- **Narrows test collection** to `_UPGRADE_PHASE_ALLOWED_CLASSES` in `tests/integration/conftest.py`. Classes whose assertions require outputs from the install phase are listed in `_UPGRADE_PHASE_INSTALL_ONLY_CLASSES` instead. A workspace test requires every class in the upgrade module to appear in exactly one collection. `_UPGRADE_PHASE_MODULE_CLASSES` adds classes from other modules, which run only when the `tests` input selects their module, such as the Secret Sync check after the upgrade when it selects `sync-secrets`.
 - **Bypasses the `aio_install_result` fixture** so `aio-install` is not deployed again at the new AIO release on top of the existing instance.
 
 When `AIO_RELEASE_FROM` and `AIO_RELEASE_TO` differ, as the workflow sets them, and this checkout still ships the source release, the upgrade tests also select the source release again after the upgrade. They require the `check-upgrade-path` step to refuse that downgrade before any later step runs, then rerun `aio-upgrade` at the target and require the path check to find the installed AIO version unchanged. An upgrade from a release this checkout does not ship skips that pair.
@@ -710,6 +745,7 @@ When `AIO_RELEASE_FROM` and `AIO_RELEASE_TO` differ, as the workflow sets them, 
 | Pytest collects 0 integration tests | Selector does not match the rendered Site, or `SITEOPS_EXTRA_SITES_DIRS` is unset. | Check `INTEGRATION_SELECTOR` equals the rendered Site's `name:` field. |
 | Rendered output still contains `${...}` | Template references a variable not in `ALL_VARS`. | Add it to `REQUIRED_VARS` or `OPTIONAL_VARS` in `scripts/render-e2e-site.py`. |
 | AIO deploy fails with `AuthorizationFailed` on role assignment | The SP cannot assign the role, or the condition does not list it. | Grant Role Based Access Control Administrator with the condition in [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles), and add any role your phases assign, such as Azure Event Hubs Data Sender, to both role lists. |
+| An OPC UA test fails with `Event Hub receipt not observed.` or `Event Hub access denied.` | Telemetry did not reach the sample's Event Hub, or the SP could not read it. | See [Check that OPC UA telemetry reaches the Event Hub](#check-that-opc-ua-telemetry-reaches-the-event-hub). |
 | Teardown in persistent mode leaves resources | The snapshot step failed or was skipped. | Inspect the step summary warning and the `Snapshot RG resources (persistent mode)` step log. Clean up residual resources manually. |
 | Step summary shows `Persistent-mode teardown incomplete (N residual resource(s))` | One or more delta deletes did not converge in 5 retry passes. | Inspect the `[delete-failed pass=*]` warnings in the teardown step log. Clean up the named resources manually. For a connectedCluster, use `az connectedk8s delete -n <name> -g <rg> --yes --force`. |
 | connect-arc times out waiting for `Connected` | Arc registration or heartbeat did not reach `Connected`. Authentication, cluster reachability, or custom locations configuration may be involved. | Verify prerequisite 2. Rerun with `skip-teardown: true` and inspect `az connectedk8s show` from an authorized local session. |

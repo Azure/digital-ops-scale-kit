@@ -22,4 +22,4 @@ steps:
       name: "{{ site.parameters.clusterName }}"
       resourceGroup: "{{ site.resourceGroup }}"
     files:
-      - https://raw.githubusercontent.com/Azure-Samples/explore-iot-operations/0072eb6cdd3602bbd48858f21cf097e36a6b0b7e/samples/quickstarts/opc-plc-deployment.yaml
+      - samples/opc-ua-solution/opc-plc-simulator.k8s
