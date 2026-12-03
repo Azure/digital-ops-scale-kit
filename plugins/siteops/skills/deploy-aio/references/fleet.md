@@ -5,37 +5,61 @@ steps 6 and 7 of the deploy-aio skill. Steps 1 to 5 still apply to each
 cluster, including the check for an existing AIO instance, and every rule in
 "Stay on this path" still holds.
 
-Site Ops saves one Site per cluster in a project directory, then plans and
-deploys the selected Sites together.
+Site Ops pins one release in a project directory, saves one Site per cluster
+there, then plans and deploys the selected Sites together from that pin.
 
 ## 1. Agree on the project and names
 
 Agree with the user on a project directory, such as `./factory`, and a Site
 name for each cluster, such as the cluster name. Site names use lowercase
-letters, digits and hyphens. Ask before creating files, then create the
-project's `sites` directory if it does not exist.
+letters, digits and hyphens.
 
 Confirm that each cluster is in its own resource group. AIO supports one
 instance per resource group.
 
-## 2. Save one Site per cluster
+## 2. Pin the release
+
+Every later command reads the release from the project's pin, so all Sites
+in the project use one release. Check whether the project has one:
+
+```text
+siteops project show "<project>"
+```
+
+It prints the pinned release on its `Source:` line, or reports
+`Workspace pin not found` or `Project directory not found` when the project
+has no pin yet. These two messages are expected here, so continue. When it
+reports a pin, tell the user which release it selects and keep it unless
+they want another, because pinning another release changes it for every
+Site in the project. Otherwise, ask, then pin the source and release from
+step 3 of the deploy-aio skill. This creates the project directory if it
+does not exist:
+
+```text
+siteops --approved-source <source> project pin "<project>" --release <release>
+```
+
+Ask before creating files, then create the project's `sites` directory if
+it does not exist.
+
+## 3. Save one Site per cluster
 
 The cluster read fills in each Site's subscription, resource group and
 region. Give every Site the same optional inputs:
 
 ```text
-siteops --project "<project>" inputs aio-install --source "<source>@<release>" --input "cluster=<cluster-resource-ID>" --input siteName=<site-name> --read-resources --save-site "<project>/sites/<site-name>.yaml"
+siteops --approved-source <source> --project "<project>" inputs aio-install --input "cluster=<cluster-resource-ID>" --input siteName=<site-name> --read-resources --save-site "<project>/sites/<site-name>.yaml"
 ```
 
 Site Ops never overwrites a file or reuses the name of a configured Site. If
 it refuses, ask the user rather than choosing another name.
 
-## 3. Plan only the new Sites
+## 4. Plan only the new Sites
 
 Select the Sites by name:
 
 ```text
-siteops --project "<project>" plan aio-install --source "<source>@<release>" -l name=<site-name>,name=<other-site-name>
+siteops --approved-source <source> --project "<project>" plan aio-install -l name=<site-name>,name=<other-site-name>
 ```
 
 The manifest deploys three Sites at once by default. For more, add
@@ -49,15 +73,15 @@ then the plan's Operations line. End your reply with this line, in plain
 text: "Reply deploy to run this plan." Do not ask through a question tool
 or form. Then end your turn. Do not deploy in this turn.
 
-## 4. Deploy after confirmation
+## 5. Deploy after confirmation
 
 When the user's next message agrees to this plan, such as `deploy` or
 `yes`:
 
 ```text
-siteops --project "<project>" deploy aio-install --source "<source>@<release>" -l name=<site-name>,name=<other-site-name> --yes
+siteops --approved-source <source> --project "<project>" deploy aio-install -l name=<site-name>,name=<other-site-name> --yes
 ```
 
 Report the result for each Site, then continue with step 8 of the deploy-aio
-skill for each cluster. The saved Sites remain in the project, so a later
-upgrade can reuse them with the upgrade-aio skill.
+skill for each cluster. The saved Sites and the pin remain in the project,
+so a later upgrade can reuse them with the upgrade-aio skill.

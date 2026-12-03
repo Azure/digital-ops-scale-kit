@@ -380,6 +380,7 @@ and run `inputs` with a completed answer file. When that file contains an Arc
 cluster ID, authorize its resource read while saving:
 
 ```text
+siteops --approved-source official project pin ./factory --release <release>
 mkdir -p ./factory/sites
 siteops --approved-source official --project ./factory inputs aio-install --input-file ./aio-inputs.yaml --read-resources --save-site ./factory/sites/plant-one.yaml
 siteops --approved-source official --project ./factory plan aio-install -l name=plant-one

@@ -103,7 +103,7 @@ for production.
 
 | Task | Guide |
 |---|---|
-| Update an existing workspace to the current preview contract | [Migration guide](migrating.md) |
+| Upgrade from an earlier Scale Kit release | [Upgrade guide](migrating.md) |
 | Prepare and publish a Scale Kit or Site Ops release | [Release guide](releasing.md) |
 | Build a complete workspace package | [Workspace packages](workspace-packages.md) |
 | Identify workspace packages within a release | [Workspace release sources](workspace-sources.md) |

@@ -75,10 +75,17 @@ skill and continue after it succeeds. Site Ops needs GitHub CLI 2.95 or
 newer, without a login, to verify published content. If Azure CLI reports
 no account, ask the user to run `az login` themselves.
 
-Installing AIO creates role assignments, so the signed in identity needs
-Owner, or Contributor plus User Access Administrator, on the cluster's
-resource group. Mention this once. Site Ops does not check it before the
-deployment starts.
+Installing AIO creates role assignments. The deployment identity, here the
+identity signed in to Azure CLI, needs Contributor and Role Based Access
+Control Administrator at the deployment scope, the cluster's resource
+group, with a condition that allows only the roles the content assigns.
+Owner also works. Mention this once, with a link to
+[Assign Azure roles](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/ci-cd-setup.md#3-assign-azure-roles),
+which lists the roles and the condition. With v1.0.0b7, link the role setup
+in
+[that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles)
+instead, because its `aio-install` also assigns Contributor on the schema
+registry. Site Ops does not check these roles before the deployment starts.
 
 ## 3. Choose an approved source and release
 

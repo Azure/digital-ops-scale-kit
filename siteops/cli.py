@@ -360,7 +360,7 @@ def cmd_project(args: argparse.Namespace) -> int:
             if not pin_exists(root):
                 raise ProjectError(
                     "Workspace pin not found. Create one with "
-                    "`siteops project pin DIRECTORY --source SOURCE@RELEASE`.",
+                    "`siteops --approved-source NAME project pin DIRECTORY --release RELEASE`.",
                     code="project.pin-missing",
                 )
             pin = read_pin(root).pin

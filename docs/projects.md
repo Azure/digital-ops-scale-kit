@@ -33,6 +33,12 @@ current directory. When `--project` is omitted, only `siteops.pin` in the exact
 current directory implies a project. Ancestors and unrelated directories are
 not searched.
 
+For a fleet, pin a release in the project once, as
+[Run `project pin`](#run-project-pin) shows, and run later commands with
+`--approved-source NAME --project DIRECTORY`. Every Site in the project then
+uses that release, and later runs make no source request while its package
+is cached. Use `--source SOURCE@RELEASE` for a single Site or a one-off run.
+
 An explicit local `-w` leaves the workspace pin unchanged and retains project
 Sites. Omit package trust options in local authoring mode. This lets you
 develop content in a clone without moving your Site configuration into it.
@@ -232,6 +238,10 @@ were reviewed and provisioned independently:
 siteops --trust-policy policy.json --trusted-root trusted-root.jsonl source enroll official --source github:Azure/digital-ops-scale-kit
 ```
 
+The trusted root file holds JSON Lines of Sigstore trusted roots, as
+`gh attestation trusted-root` prints them, and the policy's
+`trustedRootSha256` is its SHA-256. Enrollment refuses another format with
+`The trusted-root snapshot must be JSON Lines of Sigstore trusted roots.`
 The [artifact verification guide](artifact-verification.md#github-policy)
 describes the policy format. Rerunning with the same files keeps the
 existing enrollment and does not extend it. To renew a custom policy, inspect

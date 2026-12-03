@@ -480,6 +480,16 @@ this release. Include `## Upgrading` when existing users must take action,
 linking to the applicable migration instructions. The GitHub release title
 already identifies the release, so the notes do not need another title.
 
+The [upgrade guide](migrating.md) has one section for each release, newest
+first. Its table lists only changes that need action, one row each, naming
+what the reader does and what to do. Each row links to an entry under the
+table that starts with the exact message, where one exists, then says what
+changed and what to do, without labels such as "breaking". Message text
+changes and rare cases go in the section's "Other changes" list. Add each
+message that stops a command to "If you see this message". Until
+publication, the section heading ends with "(not yet released)". Remove it
+in the release pull request.
+
 Write the changes and guidance specific to the release in `notes.md`. Write each
 paragraph and list item on one line, because GitHub shows each newline in a
 release body as a line break. The workflow
@@ -974,10 +984,10 @@ command fails, do not announce the release. Add a line to the editable
 release notes that directs operators to its pinned commands, then fix the
 README or bootstrap through the normal review process.
 
-When these checks pass, update the release linked in the README quickstart's
-first sentence, in a documentation pull request, before announcing the
-release. Recommend a release that has workspace content. An engine-only
-release does not change the recommendation. Do not change the recommendation in the release pull request,
+When these checks pass, update the release page and README tag links in the
+README quickstart's first paragraph, in a documentation pull request, before
+announcing the release. Recommend a release that has workspace content. A
+release with only an engine does not change the recommendation. Do not change the recommendation in the release pull request,
 because its tag does not exist until publication.
 
 ## Retry or prepare a new candidate

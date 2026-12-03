@@ -86,15 +86,15 @@ def test_the_role_is_assigned_unless_a_site_asks_otherwise(workspace, tmp_path, 
 
 def _section(document: str, heading: str) -> str:
     text = (WORKSPACE_PATH.parents[1] / document).read_text(encoding="utf-8")
-    start = text.index(heading)
-    end = text.find("\n### ", start + len(heading))
-    return " ".join(text[start:end].split())
+    start = text.index(heading) + len(heading)
+    following = re.search(r"\n#{2,3} ", text[start:])
+    return " ".join(text[start:start + following.start() if following else len(text)].split())
 
 
 def test_the_handoff_confirms_a_kept_replacement_before_contributor_is_removed():
     """The administrator finds grants by principal, scope and role, and deletes Contributor only once the
     replacement grant exists, which a replay with the skip option does not add."""
-    section = _section("docs/migrating.md", "### Schema registry role")
+    section = _section("workspaces/iot-operations/manifests/aio-install/README.md", "### Schema registry role")
     replacement = f'--role "{ADMINISTRATOR}"'
     contributor = '--role "b24988ac-6180-42a0-ab88-20f7382dd24c"'
     assert replacement in section and contributor in section
