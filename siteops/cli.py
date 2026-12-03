@@ -49,6 +49,7 @@ from siteops.browse import (
 )
 from siteops.browse_output import render_browse_plain, serialize_browse_json
 from siteops.command_context import (
+    CommandContext,
     CommandOptionError,
     acquire_release,
     open_command_context,
@@ -136,7 +137,10 @@ from siteops.sanitize import (
     report_parameter_selection_error,
     report_site_load_error,
 )
+from siteops.source_profiles import is_official_release
 from siteops.terminal import sanitize as _content_text
+from siteops.user_agent import azure_cli_run
+from siteops.workspace_package import MaterializedPackageBinding
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -342,6 +346,23 @@ def _context_options(args: argparse.Namespace) -> dict[str, Any]:
         "source": getattr(args, "content_source", None),
         "progress": _progress(args),
     }
+
+
+def _official_manifest(
+    context: CommandContext, binding: MaterializedPackageBinding | None, *, workspace_option: bool,
+) -> str | None:
+    """Return the Manifest name to report when an official release supplies the Manifest.
+
+    Only a Manifest bound by its exact name counts. Any `-w`, an explicit
+    path or a match by file name reports `other`.
+    """
+    if (
+        workspace_option or binding is None or binding.manifest_name is None
+        or context.package is None or context.source is None
+        or not is_official_release(context.source, context.package.verification)
+    ):
+        return None
+    return binding.manifest_name
 
 
 def cmd_project(args: argparse.Namespace) -> int:
@@ -2333,6 +2354,8 @@ Environment:
   SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS
                             Polling errors in a row that stop a wait step
                             (default 10).
+  SITEOPS_TELEMETRY_OPTOUT  1, true or yes turns off the usage data Site Ops
+                            adds to Azure CLI requests.
   GH_TOKEN                  Optional GitHub token for source metadata requests.
   LOCALAPPDATA (Windows), XDG_CONFIG_HOME and XDG_CACHE_HOME
                             Locate approved sources and the default cache.
@@ -2873,6 +2896,8 @@ def main() -> None:
             print(f"Error: {error}", file=sys.stderr)
             sys.exit(1)
     command_invoked = False
+    # The context replaces args.workspace, so note a -w choice first.
+    workspace_option = args.workspace is not None
     with _recording_command_output():
         try:
             with open_command_context(**_context_options(args)) as context:
@@ -2905,7 +2930,8 @@ def main() -> None:
                     extra_trusted_sites_dirs=extra_sites_dirs, **options,
                 )
                 command_invoked = True
-                exit_code = commands[args.command](args, orchestrator)
+                with azure_cli_run(_official_manifest(context, binding, workspace_option=workspace_option)):
+                    exit_code = commands[args.command](args, orchestrator)
         except KeyboardInterrupt:
             print(
                 "Deployment cancelled. No operations were submitted."

@@ -736,6 +736,9 @@ class MaterializedPackageBinding:
     workspace: Path
     manifest_path: Path
     manifest_relative_path: str
+    # The Manifest name the selection matched exactly, or None for an explicit
+    # path or a match by file name.
+    manifest_name: str | None = None
 
     @classmethod
     def bind(
@@ -756,6 +759,7 @@ class MaterializedPackageBinding:
             )
         )
 
+        manifest_name = None
         if is_explicit_manifest_path(manifest):
             raw = str(manifest).replace("\\", "/")
             candidate = Path(raw)
@@ -766,16 +770,19 @@ class MaterializedPackageBinding:
             reader = ContentReader(workspace)
             entries = reader.inventory()
             selection = str(manifest)
+            named = tuple(
+                (entry.name, entry.path)
+                for entry in entries
+                if entry.guidance.role != "partial"
+            )
             relative = select_manifest_path(
                 selection,
-                (
-                    (entry.name, entry.path)
-                    for entry in entries
-                    if entry.guidance.role != "partial"
-                ),
+                named,
                 names_complete=reader.names_complete,
                 filename_match=reader.filename_candidate(selection),
             )
+            if (selection, relative) in named:
+                manifest_name = selection
             path = workspace / relative
 
         manifest_path, relative = _require_materialized_workspace_file(
@@ -790,6 +797,7 @@ class MaterializedPackageBinding:
             workspace=workspace,
             manifest_path=manifest_path,
             manifest_relative_path=relative,
+            manifest_name=manifest_name,
         )
 
     def validate(self) -> None:

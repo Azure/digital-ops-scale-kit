@@ -8,8 +8,8 @@ This module handles the low-level execution of:
 - kubectl commands via Arc-connected cluster proxy
 
 Each Azure CLI process it starts receives `AZURE_HTTP_USER_AGENT` with
-"siteops/{version}" for usage telemetry in Azure Activity Logs, without
-changing the environment of the calling process.
+"siteops/{version} (ci=...; manifest=...)" for usage data in Azure request
+logs, without changing the environment of the calling process.
 """
 
 import json

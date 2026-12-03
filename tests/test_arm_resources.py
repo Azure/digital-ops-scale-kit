@@ -336,7 +336,7 @@ def test_cli_reads_fixed_argv_from_absolute_path_without_account_mutation(contro
         assert options["creationflags"] == arm_resources_azure_cli._CREATE_SUSPENDED
     else:
         assert options["start_new_session"] is True
-    assert options["env"]["AZURE_HTTP_USER_AGENT"].split()[-1] == f"siteops/{__version__}"
+    assert f"siteops/{__version__} (ci=" in options["env"]["AZURE_HTTP_USER_AGENT"]
     assert "login" not in str(calls[0][0]) and "account" not in str(calls[0][0])
     assert result.location == "eastus" and result.name == ref.name
     assert result.facts == {}

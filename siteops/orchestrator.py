@@ -10,6 +10,7 @@ This module provides the Orchestrator class which handles:
 - Parallel and sequential deployment modes with configurable concurrency
 """
 
+import contextvars
 import copy
 import hashlib
 import json
@@ -6298,7 +6299,10 @@ class Orchestrator:
         interrupted = False
         try:
             for target in targets:
+                # Each Site runs in a copy of this context, so it reports the
+                # same Azure CLI usage values as the run that started it.
                 future = executor.submit(
+                    contextvars.copy_context().run,
                     self._execute_prepared_target,
                     plan,
                     target,

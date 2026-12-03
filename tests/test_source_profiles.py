@@ -16,13 +16,15 @@ from siteops.cache_filesystem import CacheError
 from siteops.command_context import require_trust_inputs
 from siteops.project import ProjectError
 from siteops.source_profiles import (
+    OFFICIAL_SOURCE,
     SourceProfileError,
     enroll_source,
+    is_official_release,
     list_sources,
     read_source,
     remove_source,
 )
-from tests.workspace_acquisition_helpers import make_source
+from tests.workspace_acquisition_helpers import make_source, release_evidence
 
 ROOT = Path(__file__).resolve().parents[1]
 TRUSTED_ROOT_MEDIA_TYPE = "application/vnd.dev.sigstore.trustedroot+json;version=0.1"
@@ -534,6 +536,68 @@ def test_standard_enrollment_approves_main_branch_releases_and_renews(inputs, mo
     assert renewed.trusted_root.read_bytes() == ROOT_TWO
     assert renewed.root_sha256 != first.root_sha256
     assert list_sources() == ("core",)
+
+
+REVISION = "a" * 40
+OFFICIAL_URI = "https://github.com/Azure/digital-ops-scale-kit"
+
+
+def changed_certificate(**fields):
+    document = json.loads(release_evidence(REVISION))
+    document["matches"][0]["certificate"].update(fields)
+    return json.dumps(document).encode()
+
+
+CI_WORKFLOW = f"{OFFICIAL_URI}/.github/workflows/ci.yaml@refs/heads/main"
+CI_SIGNER = changed_certificate(subjectAlternativeName=CI_WORKFLOW)
+GITHUB = "github-release/v1"
+SIGNER = ".github/workflows/_workspace-distribution.yaml"
+OTHER_CASE_REPOSITORY = "https://GitHub.com/azure/Digital-Ops-Scale-Kit"
+
+
+@pytest.mark.parametrize(("provider", "reference", "evidence", "official"), [
+    (GITHUB, OFFICIAL_SOURCE, release_evidence(REVISION), True),
+    (GITHUB, OFFICIAL_SOURCE, changed_certificate(sourceRepositoryURI="https://github.com/contoso/kit"), False),
+    (GITHUB, OFFICIAL_SOURCE, changed_certificate(sourceRepositoryRef="refs/heads/feature"), False),
+    (GITHUB, OFFICIAL_SOURCE, changed_certificate(sourceRepositoryDigest="b" * 40), False),
+    (GITHUB, OFFICIAL_SOURCE, CI_SIGNER, False),
+    (GITHUB, OFFICIAL_SOURCE, changed_certificate(buildConfigURI=CI_WORKFLOW), False),
+    (GITHUB, OFFICIAL_SOURCE, json.dumps({"matches": [
+        *json.loads(release_evidence(REVISION))["matches"], *json.loads(CI_SIGNER)["matches"],
+    ]}).encode(), False),
+    (GITHUB, OFFICIAL_SOURCE, b'{"matches": []}', False),
+    (GITHUB, OFFICIAL_SOURCE, b"{}", False),
+    (GITHUB, OFFICIAL_SOURCE, b"not evidence", False),
+    (GITHUB, "github:contoso/content", release_evidence(REVISION, repository="contoso/content"), False),
+    (GITHUB, "github:contoso/content", release_evidence(REVISION), False),
+    ("example-registry/v1", OFFICIAL_SOURCE, release_evidence(REVISION), False),
+    (GITHUB, "github:azure/DIGITAL-ops-scale-kit", changed_certificate(
+        sourceRepositoryURI=OTHER_CASE_REPOSITORY,
+        subjectAlternativeName=f"{OTHER_CASE_REPOSITORY.upper()}/{SIGNER}@refs/heads/main",
+        buildConfigURI=f"{OTHER_CASE_REPOSITORY.lower()}/.github/workflows/release.yaml@refs/heads/main",
+    ), True),
+    (GITHUB, OFFICIAL_SOURCE, changed_certificate(sourceRepositoryRef="refs/heads/Main"), False),
+    (GITHUB, OFFICIAL_SOURCE, changed_certificate(sourceRepositoryDigest="A" * 40), False),
+    (GITHUB, OFFICIAL_SOURCE, changed_certificate(
+        subjectAlternativeName=f"{OFFICIAL_URI}/.github/workflows/_Workspace-distribution.yaml@refs/heads/main",
+    ), False),
+    (GITHUB, OFFICIAL_SOURCE, changed_certificate(
+        subjectAlternativeName=f"{OFFICIAL_URI}/{SIGNER}@refs/heads/MAIN",
+    ), False),
+    (GITHUB, OFFICIAL_SOURCE, changed_certificate(
+        buildConfigURI=f"{OFFICIAL_URI}/.github/Workflows/release.yaml@refs/heads/main",
+    ), False),
+], ids=[
+    "official-release", "other-repository", "other-branch", "other-revision", "other-signer",
+    "other-builder", "one-other-match", "no-matches", "no-evidence", "unreadable", "third-party",
+    "third-party-claims-official", "other-provider", "repository-case", "ref-case", "revision-case",
+    "signer-path-case", "signer-ref-case", "builder-path-case",
+])
+def test_only_the_official_release_workflows_identify_an_official_package(
+    tmp_path, provider, reference, evidence, official,
+):
+    selected = make_source(tmp_path, provider=provider, reference=reference, revision=REVISION).source
+    assert is_official_release(selected, SimpleNamespace(evidence_json=evidence)) is official
 
 
 def test_source_enroll_renews_an_existing_name_with_its_enrolled_publisher(inputs, monkeypatch, capsys):

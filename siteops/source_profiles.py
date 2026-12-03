@@ -15,6 +15,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from siteops.artifacts import ArtifactError, load_artifact_json, open_regular_file
 from siteops.cache_filesystem import (
@@ -32,9 +33,16 @@ from siteops.github_attestation import (
 from siteops.github_source import GitHubReference
 from siteops.runtime import RuntimePaths, create_private_directory
 
+if TYPE_CHECKING:
+    from siteops.artifact_verification import ArtifactVerification
+    from siteops.workspace_source import ResolvedWorkspaceSource
+
 # The official Scale Kit publisher, used when enrollment names no other source.
 OFFICIAL_SOURCE = "github:Azure/digital-ops-scale-kit"
 _STANDARD_VALIDITY = timedelta(days=30)
+_RELEASE_REF = "refs/heads/main"
+_RELEASE_SIGNER = ".github/workflows/_workspace-distribution.yaml"
+_RELEASE_BUILDER = ".github/workflows/release.yaml"
 
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -344,13 +352,53 @@ def standard_release_policy(repository: str, trusted_root_sha256: str) -> bytes:
         "provider": {
             "kind": "github-attestation/v1",
             "repository": repository,
-            "sourceRef": "refs/heads/main",
-            "signerWorkflow": ".github/workflows/_workspace-distribution.yaml",
-            "builderWorkflow": ".github/workflows/release.yaml",
+            "sourceRef": _RELEASE_REF,
+            "signerWorkflow": _RELEASE_SIGNER,
+            "builderWorkflow": _RELEASE_BUILDER,
             "runnerEnvironment": "self-hosted",
         },
     }
     return (json.dumps(document, sort_keys=True) + "\n").encode("utf-8")
+
+
+def is_official_release(source: ResolvedWorkspaceSource, verification: ArtifactVerification) -> bool:
+    """Return whether verified evidence shows that the official release workflows built a package.
+
+    The source must be the official publisher. Every certificate the verifier
+    accepted must name its repository, release signer and builder on main, and
+    the selected revision. A custom policy that admits other workflows of the
+    same repository does not qualify.
+    """
+    if (
+        source.source.provider != "github-release/v1"
+        or source.source.reference.casefold() != OFFICIAL_SOURCE.casefold()
+    ):
+        return False
+    repository = "https://github.com/" + OFFICIAL_SOURCE.removeprefix("github:")
+    # The host and repository identity ignore case. Refs, workflow paths and
+    # the revision must match exactly.
+    in_repository = {
+        "sourceRepositoryURI": "",
+        "subjectAlternativeName": f"/{_RELEASE_SIGNER}@{_RELEASE_REF}",
+        "buildConfigURI": f"/{_RELEASE_BUILDER}@{_RELEASE_REF}",
+    }
+    exact = {"sourceRepositoryRef": _RELEASE_REF, "sourceRepositoryDigest": source.source.revision}
+
+    def released(certificate: object) -> bool:
+        return isinstance(certificate, dict) and all(
+            isinstance(certificate.get(key), str)
+            and certificate[key][:len(repository)].casefold() == repository.casefold()
+            and certificate[key][len(repository):] == path
+            for key, path in in_repository.items()
+        ) and all(certificate.get(key) == value for key, value in exact.items())
+
+    try:
+        matches = json.loads(verification.evidence_json)["matches"]
+    except (KeyError, TypeError, ValueError):
+        return False
+    return isinstance(matches, list) and bool(matches) and all(
+        isinstance(match, dict) and released(match.get("certificate")) for match in matches
+    )
 
 
 def _identity(policy: GitHubArtifactPolicy) -> tuple:

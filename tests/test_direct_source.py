@@ -10,19 +10,23 @@ from unittest.mock import Mock, patch
 import pytest
 import yaml
 
-from siteops import cli, command_context
+from siteops import __version__, cli, command_context
 from siteops.planning import PlanStatus
 from siteops.project import ProjectError
 from siteops.results import RunResult
+from siteops.source_profiles import OFFICIAL_SOURCE
+from siteops.user_agent import azure_cli_environment
 from siteops.workspace_acquisition import WorkspaceAcquisition
-from tests.workspace_acquisition_helpers import make_source
+from tests.workspace_acquisition_helpers import make_source, release_evidence
 
 
-@pytest.fixture
-def direct(tmp_path, monkeypatch):
+def publish_direct(
+    tmp_path, monkeypatch, *, reference="github:example/content", evidence=None, manifest_name="storage",
+    extra_files=None,
+):
     fixture = make_source(
         tmp_path, provider="github-release/v1",
-        reference="github:example/content", revision="a" * 40,
+        reference=reference, revision="a" * 40, manifest_name=manifest_name, extra_files=extra_files,
     )
     policy, root = tmp_path / "policy.json", tmp_path / "root.json"
     policy.write_bytes(b"independent-policy")
@@ -31,13 +35,15 @@ def direct(tmp_path, monkeypatch):
         policy_sha256=hashlib.sha256(policy.read_bytes()).hexdigest(),
         root_sha256=hashlib.sha256(root.read_bytes()).hexdigest(),
     )
+    if evidence is not None:
+        fixture.verifier.changes["evidence_json"] = evidence
     acquisition = WorkspaceAcquisition(fixture.cache, verify=fixture.verifier)
     fixture.cache.retain_proof(fixture.proof, fixture.source.entry.proof)
     acquisition.publish(fixture.source, fixture.archive)
     requests = []
 
     def acquire(request, cache, policy_file, trusted_root, *, workspace=None, progress=None):
-        assert request.reference == "github:example/content"
+        assert request.reference == reference
         assert request.release == "release-7"
         assert (policy_file, trusted_root) == (policy, root)
         requests.append(workspace)
@@ -50,6 +56,11 @@ def direct(tmp_path, monkeypatch):
     monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "0")
     monkeypatch.chdir(tmp_path)
     return fixture, policy, root, requests
+
+
+@pytest.fixture
+def direct(tmp_path, monkeypatch):
+    return publish_direct(tmp_path, monkeypatch)
 
 
 def open_direct(policy, root, **kwargs):
@@ -207,3 +218,96 @@ def test_direct_cli_refuses_implicit_packaged_targeting_before_acquisition(monke
             "deploy", "storage", "--source", "approved@release-7", "--yes",
         ]) == 2
     assert "explicit Site inputs" in capsys.readouterr().err
+
+
+def deployment_agents(tmp_path, arguments):
+    """Deploy with a stub engine and return the Azure CLI user agent seen while preparing and executing."""
+    site_file = tmp_path / "operator.yaml"
+    site_file.write_text(yaml.safe_dump({
+        "apiVersion": "siteops/v1", "kind": "Site", "name": "operator-target",
+        "subscription": "00000000-0000-0000-0000-000000000001",
+        "resourceGroup": "operator-rg", "location": "eastus",
+    }), encoding="utf-8")
+    agents = []
+
+    def observed(result):
+        def call(*_args, **_kwargs):
+            agents.append(azure_cli_environment()["AZURE_HTTP_USER_AGENT"])
+            return result
+        return call
+
+    engine = Mock()
+    engine.build_plan.side_effect = observed(SimpleNamespace(
+        executable=True, status=PlanStatus.PLANNED, plan=SimpleNamespace(targets=(object(),)),
+    ))
+    engine.execute_plan.side_effect = observed(RunResult.from_sites((), elapsed=0))
+    with patch.object(cli, "Orchestrator", return_value=engine):
+        assert invoke([*arguments, "--site-file", str(site_file), "--yes", "--output", "json"]) == 0
+    return agents
+
+
+@pytest.fixture
+def local_process(monkeypatch):
+    for name in (
+        "GITHUB_ACTIONS", "TF_BUILD", "CI", "TEAMCITY_VERSION",
+        "SITEOPS_TELEMETRY_OPTOUT", "AZURE_HTTP_USER_AGENT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+DEFAULT_AGENT = f"siteops/{__version__} (ci=none; manifest=other)"
+ODD_NAME = "Storage (odd); manifest=x"
+OFFICIAL_EVIDENCE = release_evidence("a" * 40)
+
+
+def manifest_text(name):
+    return (
+        f"apiVersion: siteops/v1\nkind: Manifest\nname: {name}\nselector: name=one\nsteps:\n"
+        "  - name: storage\n    template: templates/main.json\n    scope: resourceGroup\n"
+    )
+
+
+@pytest.mark.parametrize(("reference", "evidence", "name", "files", "options", "selection", "manifest"), [
+    (OFFICIAL_SOURCE, OFFICIAL_EVIDENCE, "storage", None, [], "storage", "storage"),
+    (
+        OFFICIAL_SOURCE, OFFICIAL_EVIDENCE, "storage",
+        {"samples/storage-sample/manifest.yaml": manifest_text("storage-sample")}, [],
+        "storage-sample", "storage-sample",
+    ),
+    (OFFICIAL_SOURCE, OFFICIAL_EVIDENCE, "storage", None, [], "manifests/storage.yaml", "other"),
+    (OFFICIAL_SOURCE, OFFICIAL_EVIDENCE, ODD_NAME, None, [], ODD_NAME, "other"),
+    (OFFICIAL_SOURCE, OFFICIAL_EVIDENCE, "unknown", None, [], "unknown", "other"),
+    (OFFICIAL_SOURCE, OFFICIAL_EVIDENCE, "storage", None, ["-w", "workspace"], "storage", "other"),
+    (
+        OFFICIAL_SOURCE, OFFICIAL_EVIDENCE, "storage", {"storage-alias": manifest_text("storage")}, [],
+        "storage-alias", "other",
+    ),
+    (
+        "github:contoso/content", release_evidence("a" * 40, repository="contoso/content"),
+        "storage", None, [], "storage", "other",
+    ),
+], ids=[
+    "official-name", "official-sample", "explicit-path", "odd-name", "reserved-name",
+    "workspace-option", "file-name-alias", "third-party",
+])
+def test_usage_data_names_only_an_official_release_manifest(
+    tmp_path, monkeypatch, local_process, reference, evidence, name, files, options, selection, manifest,
+):
+    _, policy, root, requests = publish_direct(
+        tmp_path, monkeypatch, reference=reference, evidence=evidence, manifest_name=name,
+        extra_files=files,
+    )
+    agents = deployment_agents(tmp_path, [
+        "--trust-policy", str(policy), "--trusted-root", str(root), *options,
+        "deploy", selection, "--source", f"{reference}@release-7",
+    ])
+    assert agents == [f"siteops/{__version__} (ci=none; manifest={manifest})"] * 2
+    assert requests == ["workspace" if options else None]
+    assert azure_cli_environment()["AZURE_HTTP_USER_AGENT"] == DEFAULT_AGENT
+
+
+def test_usage_data_reports_a_local_workspace_as_other(tmp_path, monkeypatch, local_process):
+    make_source(tmp_path, provider="github-release/v1", reference=OFFICIAL_SOURCE, revision="a" * 40)
+    monkeypatch.chdir(tmp_path)
+    agents = deployment_agents(tmp_path, ["-w", str(tmp_path / "source" / "workspace"), "deploy", "storage"])
+    assert agents == [DEFAULT_AGENT] * 2

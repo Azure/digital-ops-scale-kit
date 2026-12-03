@@ -20,7 +20,8 @@ Usage:
     siteops -w <workspace> deploy <manifest>
 
 Each Azure CLI process that Site Ops starts receives AZURE_HTTP_USER_AGENT
-with "siteops/{version}" for usage telemetry in Azure Activity Logs.
+with "siteops/{version} (ci=...; manifest=...)" for usage data in Azure request
+logs, unless SITEOPS_TELEMETRY_OPTOUT turns it off.
 """
 
 __version__ = "1.0.0b1"

@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 
+from siteops import __version__
 from siteops.compilation import (
     CompilationKey,
     DependencyCoverage,
@@ -66,6 +67,7 @@ from siteops.results import (
     SiteResult,
     SiteStatus,
 )
+from siteops.user_agent import azure_cli_environment, azure_cli_run
 
 TIMESTAMP = "20260728T000000"
 
@@ -318,6 +320,33 @@ class TestPreparedTargetFanOut:
         assert [result.target for result in results] == [
             site.name for site in sites
         ]
+
+    def test_every_site_worker_reports_the_usage_values_of_its_run(
+        self, tmp_workspace, monkeypatch,
+    ):
+        for name in (
+            "GITHUB_ACTIONS", "TF_BUILD", "CI", "TEAMCITY_VERSION",
+            "SITEOPS_TELEMETRY_OPTOUT", "AZURE_HTTP_USER_AGENT",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        sites = _make_sites(4)
+        plan = _prepared_plan(sites, parallel_sites=2)
+        orchestrator = Orchestrator(tmp_workspace)
+        agents = []
+
+        def execute(plan, target, *args, **kwargs):
+            agents.append(azure_cli_environment()["AZURE_HTTP_USER_AGENT"])
+            return _TargetExecution(site=_prepared_ok_result(target), outputs={})
+
+        with azure_cli_run("aio-install"), patch.object(
+            orchestrator, "_execute_prepared_target", side_effect=execute,
+        ):
+            orchestrator._run_prepared_targets(
+                plan, list(plan.targets), TIMESTAMP, {}, PlanExecutionMode.APPLY,
+                progress=_ProgressOwner(None),
+            )
+
+        assert agents == [f"siteops/{__version__} (ci=none; manifest=aio-install)"] * len(sites)
 
     @pytest.mark.parametrize(
         ("site_count", "parallel_sites", "expected_workers"),
