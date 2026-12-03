@@ -73,9 +73,11 @@ The `aioRelease` line under `properties` shows the AIO release the Site
 selects today. Show the user any extension settings the Site sets, including
 ones it inherits, such as `aioConfigurationOverrides` under `parameters`,
 because the upgrade applies them again. The `Source:` line of
-`project show` names the pinned release. It reports
-`Workspace pin not found` when the project has none. That is expected, so
-continue, and step 3 pins one.
+`project show` names the pinned release. For these Sites, `<source>` is the
+approved source whose `siteops source show <source>` names the publisher on
+that line. If none does, tell the user and ask rather than guess.
+`project show` reports `Workspace pin not found` when the project has no
+pin. That is expected, so continue, and step 3 pins one.
 
 If they saved no Site, find the instance. Use the instance resource ID if
 the user gave it. Otherwise find the cluster, then its AIO instance in the

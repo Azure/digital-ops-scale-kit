@@ -31,9 +31,14 @@ It prints the pinned release on its `Source:` line, or reports
 has no pin yet. These two messages are expected here, so continue. When it
 reports a pin, tell the user which release it selects and keep it unless
 they want another, because pinning another release changes it for every
-Site in the project. Otherwise, ask, then pin the source and release from
-step 3 of the deploy-aio skill. This creates the project directory if it
-does not exist:
+Site in the project. When you keep it, `<source>` in the commands below is
+the approved source whose `siteops source show <source>` names the
+publisher on that `Source:` line. If none does, tell the user and ask
+rather than guess.
+
+When the project has no pin, or the user wants another release, ask, then
+pin the source and release from step 3 of the deploy-aio skill. This
+creates the project directory if it does not exist:
 
 ```text
 siteops --approved-source <source> project pin "<project>" --release <release>

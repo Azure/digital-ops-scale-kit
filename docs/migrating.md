@@ -127,9 +127,11 @@ from 2 to 5, so the broker can upgrade. A Site that sets 1 fails at the
 `aio-instance` step. Set 2 or more, or remove the setting to use the
 default of 2.
 
-`aio-upgrade` stops with the message above before it changes an instance
-whose default broker uses 1. Uninstall Azure IoT Operations from the
-cluster, then run `aio-install` for the target AIO release with 2 or more.
+`aio-upgrade` stops with the message above before a version change on an
+instance whose default broker uses 1. A settled rerun at the installed AIO
+version and train, with no other pending version request, passes. To
+upgrade such an instance, uninstall Azure IoT Operations from the cluster,
+then run `aio-install` for the target AIO release with 2 or more.
 See [the default broker](https://learn.microsoft.com/azure/iot-operations/manage-mqtt-broker/overview-broker#default-broker-resource).
 
 ### Upgrade path check
