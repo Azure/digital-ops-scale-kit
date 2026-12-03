@@ -548,6 +548,12 @@ def changed_certificate(**fields):
     return json.dumps(document).encode()
 
 
+def without_certificate_field(name):
+    document = json.loads(release_evidence(REVISION))
+    del document["matches"][0]["certificate"][name]
+    return json.dumps(document).encode()
+
+
 CI_WORKFLOW = f"{OFFICIAL_URI}/.github/workflows/ci.yaml@refs/heads/main"
 CI_SIGNER = changed_certificate(subjectAlternativeName=CI_WORKFLOW)
 GITHUB = "github-release/v1"
@@ -587,11 +593,13 @@ OTHER_CASE_REPOSITORY = "https://GitHub.com/azure/Digital-Ops-Scale-Kit"
     (GITHUB, OFFICIAL_SOURCE, changed_certificate(
         buildConfigURI=f"{OFFICIAL_URI}/.github/Workflows/release.yaml@refs/heads/main",
     ), False),
+    (GITHUB, OFFICIAL_SOURCE, changed_certificate(runnerEnvironment="github-hosted"), False),
+    (GITHUB, OFFICIAL_SOURCE, without_certificate_field("runnerEnvironment"), False),
 ], ids=[
     "official-release", "other-repository", "other-branch", "other-revision", "other-signer",
     "other-builder", "one-other-match", "no-matches", "no-evidence", "unreadable", "third-party",
     "third-party-claims-official", "other-provider", "repository-case", "ref-case", "revision-case",
-    "signer-path-case", "signer-ref-case", "builder-path-case",
+    "signer-path-case", "signer-ref-case", "builder-path-case", "github-hosted-runner", "no-runner",
 ])
 def test_only_the_official_release_workflows_identify_an_official_package(
     tmp_path, provider, reference, evidence, official,

@@ -43,6 +43,7 @@ _STANDARD_VALIDITY = timedelta(days=30)
 _RELEASE_REF = "refs/heads/main"
 _RELEASE_SIGNER = ".github/workflows/_workspace-distribution.yaml"
 _RELEASE_BUILDER = ".github/workflows/release.yaml"
+_RELEASE_RUNNER = "self-hosted"
 
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -355,7 +356,7 @@ def standard_release_policy(repository: str, trusted_root_sha256: str) -> bytes:
             "sourceRef": _RELEASE_REF,
             "signerWorkflow": _RELEASE_SIGNER,
             "builderWorkflow": _RELEASE_BUILDER,
-            "runnerEnvironment": "self-hosted",
+            "runnerEnvironment": _RELEASE_RUNNER,
         },
     }
     return (json.dumps(document, sort_keys=True) + "\n").encode("utf-8")
@@ -365,9 +366,10 @@ def is_official_release(source: ResolvedWorkspaceSource, verification: ArtifactV
     """Return whether verified evidence shows that the official release workflows built a package.
 
     The source must be the official publisher. Every certificate the verifier
-    accepted must name its repository, release signer and builder on main, and
-    the selected revision. A custom policy that admits other workflows of the
-    same repository does not qualify.
+    accepted must name its repository, release signer and builder on main, the
+    runner environment of its release policy, and the selected revision. A
+    custom policy that admits other workflows or runners of the same
+    repository does not qualify.
     """
     if (
         source.source.provider != "github-release/v1"
@@ -375,14 +377,18 @@ def is_official_release(source: ResolvedWorkspaceSource, verification: ArtifactV
     ):
         return False
     repository = "https://github.com/" + OFFICIAL_SOURCE.removeprefix("github:")
-    # The host and repository identity ignore case. Refs, workflow paths and
-    # the revision must match exactly.
+    # The host and repository identity ignore case. Refs, workflow paths, the
+    # runner environment and the revision must match exactly.
     in_repository = {
         "sourceRepositoryURI": "",
         "subjectAlternativeName": f"/{_RELEASE_SIGNER}@{_RELEASE_REF}",
         "buildConfigURI": f"/{_RELEASE_BUILDER}@{_RELEASE_REF}",
     }
-    exact = {"sourceRepositoryRef": _RELEASE_REF, "sourceRepositoryDigest": source.source.revision}
+    exact = {
+        "sourceRepositoryRef": _RELEASE_REF,
+        "sourceRepositoryDigest": source.source.revision,
+        "runnerEnvironment": _RELEASE_RUNNER,
+    }
 
     def released(certificate: object) -> bool:
         return isinstance(certificate, dict) and all(

@@ -29,7 +29,7 @@ def release_evidence(revision, *, repository="Azure/digital-ops-scale-kit"):
     uri = f"https://github.com/{repository}"
     return json.dumps({"provider": "github-attestation/v1", "matches": [{"certificate": {
         "sourceRepositoryURI": uri, "sourceRepositoryRef": "refs/heads/main",
-        "sourceRepositoryDigest": revision,
+        "sourceRepositoryDigest": revision, "runnerEnvironment": "self-hosted",
         "subjectAlternativeName": f"{uri}/.github/workflows/_workspace-distribution.yaml@refs/heads/main",
         "buildConfigURI": f"{uri}/.github/workflows/release.yaml@refs/heads/main",
     }}]}).encode("utf-8")
