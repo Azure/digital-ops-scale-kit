@@ -39,6 +39,14 @@ content supports.
 Fix: Install the release's own engine with the install-siteops skill, or
 choose a release that matches the installed engine.
 
+### "This content may need a newer Site Ops engine"
+
+Cause: A step uses a field or `type` that the installed engine does not
+define, either a typo or content written for a newer engine. Nothing ran.
+
+Fix: Correct the field or type the message names. For content from a newer
+release, install that release's engine with the install-siteops skill.
+
 ### "Project directory not found"
 
 Cause: `--project` names a directory that does not exist.

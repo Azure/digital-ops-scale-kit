@@ -682,6 +682,29 @@ def test_resolve_plan_value_unwraps_real_arm_output_envelopes():
     ) == "id=flat-value"
 
 
+def test_resolve_plan_value_unwraps_only_the_arm_output_envelope():
+    """Data inside an output keeps `type` and `value` keys, and outputs may be named `type` and `value`."""
+    source = OperationIdentity(target="munich", step="resolve")
+    ordinary = {"type": "Microsoft.Storage/storageAccounts", "value": "kept", "id": "resource-id"}
+    outputs = {
+        source: {
+            "resource": {"type": "Object", "value": {"inner": ordinary}},
+            "type": {"type": "String", "value": "type-output"},
+            "value": {"type": "String", "value": "value-output"},
+        }
+    }
+
+    def resolve(path):
+        return resolve_plan_value(OutputValue(DataReference.from_dotted_path(source, path)), outputs)
+
+    assert resolve("resource") == {"inner": ordinary}
+    assert resolve("resource.inner") == ordinary
+    assert resolve("resource.inner.id") == "resource-id"
+    assert resolve("resource.inner.value") == "kept"
+    assert resolve("type") == "type-output"
+    assert resolve("value") == "value-output"
+
+
 def test_resolve_plan_value_rejects_complex_embedded_output():
     source = OperationIdentity(target="munich", step="resolve")
     reference = DataReference.from_dotted_path(source, "resource")

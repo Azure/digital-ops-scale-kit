@@ -142,11 +142,17 @@ _CONTENT = (
      "Use the supported document apiVersion and kind."),
     ("feature-unsupported", "A Manifest requires a Site Ops feature that this engine does not support.",
      "Install the Site Ops engine that the content release names."),
+    ("step-type-unsupported", "A step names a type that this engine does not support.",
+     "Use a supported step type, or omit type for a deployment step. Content written for a newer "
+     "Site Ops engine needs that engine."),
     ("other", "Configuration validation reported an unclassified problem.",
      "Inspect the detailed error locally, correct the content, and validate again."),
 )
 _ADDENDA = {
-    "unknown-field": (("site", "Put operator metadata in labels or properties."),),
+    "unknown-field": (
+        ("site", "Put operator metadata in labels or properties."),
+        ("manifest", "A field that a newer Site Ops engine added needs that engine."),
+    ),
     "site-selector-misplaced": (
         ("site", "siteSelector was renamed to selector on Manifests in v1.0.0b4."),
     ),
@@ -177,6 +183,9 @@ _PROVIDERS = (
      "Confirm the provider state before another deployment. A local deadline does not establish whether cloud work completed."),
     ("other", "The operation failed or its completion could not be established.",
      "Inspect the detailed error locally or in the Azure activity log. Confirm unknown work before another deployment."),
+    ("check-refused", "A template's own check stopped this Site.",
+     "The template refused through its own check, such as a Bicep fail(), and the Site's later steps did not "
+     "run. Its message names the reason. Correct what it names, then deploy again."),
 )
 _definitions.extend(_definition("provider." + code, summary, guidance) for code, summary, guidance in _PROVIDERS)
 _PROVIDER_CATEGORIES = frozenset(code for code, _, _ in _PROVIDERS)
@@ -541,6 +550,14 @@ class ProviderFailure:
 
 
 OTHER_FAILURE = ProviderFailure()
+CHECK_REFUSED = ProviderFailure("check-refused")
+# ARM codes that only a template's own evaluation produces, such as a `fail()`
+# call. The set is empty on purpose, so `check-refused` is reserved and reports
+# nothing yet. An ARM code alone cannot activate it: it also needs a way to
+# tell which steps are checks, and verified handling of the error a failed
+# operation reports in its `statusMessage` on the poll path. A broad code such
+# as `InvalidTemplate` never joins.
+TEMPLATE_EVALUATION_CODES: frozenset[str] = frozenset()
 
 
 def normalize_provider_failure(value: Any) -> ProviderFailure:
@@ -564,12 +581,18 @@ def provider_document(value: Any) -> dict[str, str]:
 
 
 def arm_failure(nodes: Any) -> ProviderFailure:
-    """Reduce only documented error nodes, with bounded structural admission."""
+    """Reduce only documented error nodes, with bounded structural admission.
+
+    An error whose codes are all template evaluation codes, apart from
+    `DeploymentFailed` wrappers, is a check refusal. Mixed with any other
+    cause, it is `other`.
+    """
     if type(nodes) not in (list, tuple) or not nodes or len(nodes) > 64:
         return OTHER_FAILURE
     pending = [(node, 0) for node in nodes]
     seen = set()
     causes = []
+    refused = False
     try:
         while pending:
             node, depth = pending.pop()
@@ -590,12 +613,16 @@ def arm_failure(nodes: Any) -> ProviderFailure:
                 children.append(node["innererror"])
             if len(seen) + len(pending) + len(children) > 64:
                 return OTHER_FAILURE
-            if code != "DeploymentFailed" or not children:
+            if code in TEMPLATE_EVALUATION_CODES:
+                refused = True
+            elif code != "DeploymentFailed" or not children:
                 category = _AZURE_CODES.get(code)
                 if category is None:
                     return OTHER_FAILURE
                 causes.append((category, code))
             pending.extend((child, depth + 1) for child in children)
+        if refused:
+            return OTHER_FAILURE if causes else CHECK_REFUSED
         return ProviderFailure(*causes[0]) if causes and len(set(causes)) == 1 else OTHER_FAILURE
     except Exception:
         return OTHER_FAILURE

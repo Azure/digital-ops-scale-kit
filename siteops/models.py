@@ -16,7 +16,7 @@ Resources support K8s-style apiVersion/kind validation:
 
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import MISSING, dataclass, field, fields
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -53,6 +53,18 @@ MAX_INCLUDE_DEPTH = 8
 # is an authoring error.
 _INCLUDE_ALLOWED_KEYS = {"include", "when"}
 _PARAMETER_SOURCE_KEYS = {"path", "forEach", "collections"}
+
+# Closed keys for each step type. A later engine may add a type or a field, so
+# an unknown one says the content may need that engine.
+STEP_TYPES = ("deployment", "kubectl", "wait")
+_STEP_KEYS = {
+    "deployment": {"name", "type", "template", "parameters", "scope", "when", "reports"},
+    "kubectl": {"name", "type", "operation", "arc", "files", "when"},
+    "wait": {"name", "type", "condition", "timeoutMinutes", "pollIntervalSeconds", "when"},
+}
+_ARC_CLUSTER_KEYS = {"name", "resourceGroup"}
+_ARM_TAG_CONDITION_KEYS = {"type", "resourceId", "tagKey", "expectedValue", "failurePattern"}
+NEWER_ENGINE_HINT = "This content may need a newer Site Ops engine."
 
 # Allowed top-level keys on a flat-shape Manifest (most common form). Any
 # other key triggers a parse-time error with a "did you mean?" hint when the
@@ -423,6 +435,8 @@ def _validate_known_keys(
     context: str,
     kind: str = "Manifest",
     advice: dict[str, str] | None = None,
+    *,
+    newer_engine: bool = False,
 ) -> None:
     """Reject any keys in `actual` that are not in `allowed`.
 
@@ -438,6 +452,8 @@ def _validate_known_keys(
             suggestion. A key that is real but sits in the wrong container
             has a correct answer, and offering the nearest spelling instead
             sends the reader to a different field that is also wrong.
+        newer_engine: Say that the content may need a newer engine, for
+            fields that later engine versions may add.
     """
     if any(not isinstance(key, str) for key in actual):
         raise ContentError(
@@ -462,7 +478,7 @@ def _validate_known_keys(
     misplaced_selector = kind.startswith("Site") and bool({"selector", "siteSelector"} & set(unknown))
     raise ContentError(
         f"{kind} '{path}' has unknown {context} key(s): {', '.join(parts)}. "
-        f"Allowed: {sorted(allowed)}.",
+        f"Allowed: {sorted(allowed)}." + (f" {NEWER_ENGINE_HINT}" if newer_engine else ""),
         code="content.site-selector-misplaced" if misplaced_selector else "content.unknown-field",
         subject="site" if kind.startswith("Site") else "manifest",
         schema_field="siteSelector" if misplaced_selector and "siteSelector" in unknown else None,
@@ -1476,7 +1492,10 @@ class Manifest:
         parameter_compositions: Workspace contracts governing collection
             identity and reference validation
         required_features: Site Ops features the Manifest and its includes
-            require, which admission checks before any operation runs
+            need: the declared ones, then those inferred from step syntax.
+            Admission checks them before any operation runs
+        declared_features: The `requiredFeatures` the Manifest and its
+            includes declare
 
     Parallel Configuration:
         - parallel: 0           # Unlimited concurrency (all sites at once)
@@ -1498,11 +1517,20 @@ class Manifest:
     parameter_compositions: list[str] = field(default_factory=list)
     required_features: tuple[str, ...] = ()
     source_path: Path | None = field(default=None, compare=False)
+    declared_features: tuple[str, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
         """Hold the optional fields to the types this class declares."""
         _normalize_null_collections(self)
         _check_manifest_references(self)
+
+    def needed_features(self) -> tuple[str, ...]:
+        """Return every feature this Manifest needs: declared, then required, then inferred from its steps.
+
+        Admission and the package producer both use this, so a model built in
+        Python is held to the same features as one loaded from a file.
+        """
+        return manifest_features((*self.declared_features, *self.required_features), self.steps)
 
     @classmethod
     def from_file(
@@ -1615,7 +1643,7 @@ class Manifest:
         # Recursive include resolution. The recursion stack tracks the current
         # DFS path so a fragment shared by two siblings is not flagged as a
         # cycle. The include chain captures the full provenance for diagnostics.
-        steps, parameters, parameter_compositions, required_features = _resolve_steps_and_params(
+        steps, parameters, parameter_compositions, declared_features = _resolve_steps_and_params(
             spec=spec,
             manifest_path=path,
             workspace_root=root.resolve(),
@@ -1626,7 +1654,8 @@ class Manifest:
         )
 
         _validate_no_step_name_collisions(steps)
-        _admit_required_features(steps, required_features, path)
+        required_features = manifest_features(declared_features, steps)
+        admit_manifest_features(required_features, path)
 
         return cls(
             name=name,
@@ -1638,6 +1667,7 @@ class Manifest:
             parameters=parameters,
             parameter_compositions=parameter_compositions,
             required_features=required_features,
+            declared_features=declared_features,
             source_path=path.resolve(),
         )
 
@@ -1783,7 +1813,22 @@ def _read_manifest_spec(
     with open(path, "r", encoding="utf-8") as f:
         data = yamlio.load(f)
 
+    if isinstance(data, dict):
+        _refuse_unsupported_declared_features(data, path)
     return _parse_manifest_spec(data, path)
+
+
+def _refuse_unsupported_declared_features(data: dict[str, Any], path: Path) -> None:
+    """Refuse declared features this engine lacks before the rest of the file is read.
+
+    A later engine may add header keys, step types or fields behind a feature,
+    so its absence is the accurate reason, not the first unknown key.
+    A malformed declaration is reported later, with the other field errors.
+    """
+    spec = data.get("spec") if isinstance(data.get("spec"), dict) else data
+    features = spec.get("requiredFeatures")
+    if feature_inventory_problem(features) is None:
+        admit_manifest_features(features, path)
 
 
 def _parse_manifest_spec(data: Any, path: Path) -> tuple[dict[str, Any], str, str]:
@@ -1794,16 +1839,16 @@ def _parse_manifest_spec(data: Any, path: Path) -> tuple[dict[str, Any], str, st
     _validate_resource(data, "Manifest", path)
 
     if "spec" in data:
-        _validate_known_keys(data, _MANIFEST_NESTED_TOP_KEYS, path, "top-level")
+        _validate_known_keys(data, _MANIFEST_NESTED_TOP_KEYS, path, "top-level", newer_engine=True)
         metadata = _require_envelope_mapping(data, "metadata", path, "Manifest")
         if metadata:
             _validate_known_keys(metadata, _MANIFEST_NESTED_METADATA_KEYS, path, "metadata")
         spec = _require_envelope_mapping(data, "spec", path, "Manifest")
-        _validate_known_keys(spec, _MANIFEST_NESTED_SPEC_KEYS, path, "spec")
+        _validate_known_keys(spec, _MANIFEST_NESTED_SPEC_KEYS, path, "spec", newer_engine=True)
         name = metadata.get("name", path.stem)
         description = metadata.get("description", "")
     else:
-        _validate_known_keys(data, _MANIFEST_FLAT_KNOWN_KEYS, path, "top-level")
+        _validate_known_keys(data, _MANIFEST_FLAT_KNOWN_KEYS, path, "top-level", newer_engine=True)
         spec = data
         name = data.get("name", path.stem)
         description = data.get("description", "")
@@ -1821,11 +1866,16 @@ def _format_include_chain(chain: list[Path]) -> str:
 
 def _validate_include_step(step_data: dict[str, Any], parent_path: Path, index: int) -> str:
     """Validate an `include:` step shape and return the path string."""
-    extra = set(step_data.keys()) - _INCLUDE_ALLOWED_KEYS
+    extra = sorted(set(step_data.keys()) - _INCLUDE_ALLOWED_KEYS, key=str)
     if extra:
+        named = []
+        for key in extra:
+            suggestion = _suggest_known_key(key, _INCLUDE_ALLOWED_KEYS) if isinstance(key, str) else None
+            named.append(f"`{key}` (did you mean `{suggestion}`?)" if suggestion else f"`{key}`")
         raise IncludeError(
             f"Step {index + 1} in '{parent_path}' has unexpected keys alongside "
-            f"`include:`: {sorted(extra)}. Only `include` and `when` are allowed."
+            f"`include:`: {', '.join(named)}. Only `include` and `when` are allowed. {NEWER_ENGINE_HINT}",
+            code="content.unknown-field", subject="manifest", source=parent_path,
         )
     target = step_data.get("include")
     if not isinstance(target, str) or not target.strip():
@@ -1885,21 +1935,42 @@ def _propagate_when(
     )
 
 
+def _parse_step_type(step_data: dict[str, Any], source_path: Path) -> str:
+    """Return a step's type, refusing one this engine does not support."""
+    name = step_data["name"]
+    step_type = step_data.get("type", "deployment")
+    if not isinstance(step_type, str):
+        raise ContentError(
+            f"Step '{name}' in '{source_path}' must set `type` to text, one of: {', '.join(STEP_TYPES)}.",
+            code="content.invalid-type", subject="manifest", source=source_path,
+        )
+    if step_type not in STEP_TYPES:
+        suggestion = _suggest_known_key(step_type, set(STEP_TYPES))
+        hint = f" Did you mean `{suggestion}`?" if suggestion else ""
+        raise ContentError(
+            f"Step '{name}' in '{source_path}' has unsupported type `{step_type}`.{hint} "
+            f"Supported: {', '.join(STEP_TYPES)}. {NEWER_ENGINE_HINT}",
+            code="content.step-type-unsupported", subject="manifest", source=source_path,
+        )
+    return step_type
+
+
 def _parse_inline_step(step_data: dict[str, Any], source_path: Path, index: int) -> "ManifestStep":
     """Parse one deployment, kubectl, or wait step."""
     if "name" not in step_data:
         raise ValueError(f"Step {index + 1} missing required field 'name' in manifest: {source_path}")
 
-    step_type = step_data.get("type", "deployment")
+    step_type = _parse_step_type(step_data, source_path)
 
-    # Equality, not set membership: a malformed type such as a YAML list has
-    # always loaded as a template step, and an unhashable value would raise.
-    if (step_type == "kubectl" or step_type == "wait") and "reports" in step_data:
+    if step_type != "deployment" and "reports" in step_data:
         raise ContentError(
             f"Step '{step_data['name']}' (type: {step_type}) in '{source_path}' declares `reports`, "
             "which only a template deployment step supports.",
             code="content.field-placement-invalid", subject="manifest", source=source_path,
         )
+    _validate_known_keys(
+        step_data, _STEP_KEYS[step_type], source_path, f"step '{step_data['name']}'", newer_engine=True,
+    )
 
     if step_type == "kubectl":
         if "operation" not in step_data:
@@ -1911,6 +1982,10 @@ def _parse_inline_step(step_data: dict[str, Any], source_path: Path, index: int)
                 f"Step '{step_data['name']}' (type: kubectl) missing 'arc' configuration in manifest: {source_path}"
             )
         arc_data = step_data["arc"]
+        if isinstance(arc_data, dict):
+            _validate_known_keys(
+                arc_data, _ARC_CLUSTER_KEYS, source_path, f"step '{step_data['name']}' arc", newer_engine=True,
+            )
         if "name" not in arc_data or "resourceGroup" not in arc_data:
             raise ValueError(
                 f"Step '{step_data['name']}' arc config must have 'name' and 'resourceGroup': {source_path}"
@@ -1972,7 +2047,7 @@ def _parse_step_reports(step_data: dict[str, Any], source_path: Path) -> str | N
             f"Step '{name}' in '{source_path}' must declare `reports` as a mapping with `warnings`.",
             code="content.invalid-type", subject="manifest", source=source_path,
         )
-    _validate_known_keys(reports, _STEP_REPORT_KEYS, source_path, f"step '{name}' reports")
+    _validate_known_keys(reports, _STEP_REPORT_KEYS, source_path, f"step '{name}' reports", newer_engine=True)
     output = reports.get("warnings")
     if not _is_printable_text(output, MAX_REPORT_OUTPUT_NAME):
         raise ContentError(
@@ -1997,23 +2072,23 @@ def _parse_required_features(spec: dict[str, Any], manifest_path: Path) -> tuple
     return tuple(features)
 
 
-def _admit_required_features(steps: list["ManifestStep"], features: tuple[str, ...], path: Path) -> None:
-    """Admit a flattened Manifest before any operation runs.
+def infer_step_features(steps: Iterable["ManifestStep"]) -> tuple[str, ...]:
+    """Return the Site Ops features that the steps' own syntax needs, sorted."""
+    features = set()
+    for step in steps:
+        if isinstance(step, DeploymentStep) and step.reports_warnings is not None:
+            features.add(STEP_REPORTS_FEATURE)
+    return tuple(sorted(features))
 
-    A step that binds `reports` needs its feature declared, so an engine that
-    cannot honor the binding refuses the Manifest instead of dropping it.
-    """
-    reporting = [
-        step.name for step in steps
-        if isinstance(step, DeploymentStep) and step.reports_warnings is not None
-    ]
-    if reporting and STEP_REPORTS_FEATURE not in features:
-        raise ContentError(
-            f"Manifest '{path}' step '{reporting[0]}' declares `reports`, which needs "
-            f"`requiredFeatures` to include `{STEP_REPORTS_FEATURE}`.",
-            code="content.required-field-missing", subject="manifest", schema_field="requiredFeatures",
-            source=path,
-        )
+
+def manifest_features(declared: Iterable[str], steps: Iterable["ManifestStep"]) -> tuple[str, ...]:
+    """Return declared features in order, then the inferred ones not declared."""
+    declared = tuple(dict.fromkeys(declared))
+    return (*declared, *(feature for feature in infer_step_features(steps) if feature not in declared))
+
+
+def admit_manifest_features(features: Iterable[str], path: Path | None) -> None:
+    """Refuse a Manifest that needs a feature this engine lacks, before any operation runs."""
     unsupported = unsupported_features(features)
     if unsupported:
         raise ContentError(
@@ -2053,9 +2128,15 @@ def _parse_wait_step(step_data: dict[str, Any], source_path: Path) -> "WaitStep"
             f"Step '{name}' (type: wait) condition requires a 'type' field in manifest: {source_path}"
         )
     if condition_type not in VALID_WAIT_CONDITION_TYPES:
+        suggestion = (
+            _suggest_known_key(condition_type, VALID_WAIT_CONDITION_TYPES)
+            if isinstance(condition_type, str) else None
+        )
         raise ValueError(
-            f"Step '{name}' (type: wait) has unknown condition type '{condition_type}'. "
-            f"Supported: {', '.join(sorted(VALID_WAIT_CONDITION_TYPES))} (manifest: {source_path})"
+            f"Step '{name}' (type: wait) has unknown condition type '{condition_type}'."
+            + (f" Did you mean `{suggestion}`?" if suggestion else "")
+            + f" Supported: {', '.join(sorted(VALID_WAIT_CONDITION_TYPES))} (manifest: {source_path}). "
+            + NEWER_ENGINE_HINT
         )
 
     condition = _parse_arm_tag_condition(name, condition_data, source_path)
@@ -2074,6 +2155,10 @@ def _parse_wait_step(step_data: dict[str, Any], source_path: Path) -> "WaitStep"
 
 def _parse_arm_tag_condition(step_name: str, condition_data: dict[str, Any], source_path: Path) -> "ArmTagCondition":
     """Parse the body of an arm-tag wait condition."""
+    _validate_known_keys(
+        condition_data, _ARM_TAG_CONDITION_KEYS, source_path, f"step '{step_name}' condition",
+        newer_engine=True,
+    )
     for required in ("resourceId", "tagKey", "expectedValue"):
         if required not in condition_data:
             raise ValueError(
@@ -2289,7 +2374,7 @@ def _resolve_steps_and_params(
     depth: int,
     input_path_guard: Callable[[Path], Path] | None = None,
 ) -> tuple[list["ManifestStep"], list[ManifestParameter], list[str], tuple[str, ...]]:
-    """Resolve includes into flat steps, parameters, composition contracts and required features.
+    """Resolve includes into flat steps, parameters, composition contracts and declared features.
 
     Args:
         spec: The current manifest's parsed `spec` dict (i.e., the body

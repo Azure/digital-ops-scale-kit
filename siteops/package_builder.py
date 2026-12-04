@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -43,6 +44,7 @@ from siteops.compilation import (
     VersionProvenance,
     resolve_tool_from_path,
 )
+from siteops.diagnostics import ContentError
 from siteops.guided_inputs import GuidedInputError, contract_path, declares_string_map
 from siteops.models import DeploymentStep, Manifest, _parse_manifest_spec
 from siteops.runtime import RuntimePaths
@@ -148,6 +150,29 @@ def _record_bytes(relative: str, content: bytes) -> tuple[PayloadFile, int]:
     )
 
 
+def _content_failure(error: ContentError, workspace_path: Path) -> ArtifactError:
+    """Report a content error by its code, keeping its detail for private output.
+
+    The detail names authored files and fields, relative to the workspace, so
+    only output that is not redacted shows it.
+    """
+    detail = str(error)
+    for root in dict.fromkeys((str(workspace_path), str(workspace_path.resolve()))):
+        detail = re.sub(
+            re.escape(root.rstrip("\\/")) + r"[\\/]([^'\s]+)",
+            lambda match: match[1].replace("\\", "/"),
+            detail,
+        )
+    code = error.diagnostic.code
+    failure = ArtifactError(
+        f"A workspace Manifest failed content validation with {code}. "
+        "Output without redaction names the file and the remedy.",
+        code=code,
+    )
+    failure.private_message = detail
+    return failure
+
+
 def _discover_template_sources(root: Path, workspace: str) -> tuple[str, ...]:
     return _discover_workspace(root, workspace)[1]
 
@@ -209,29 +234,29 @@ def _discover_workspace(root: Path, workspace: str) -> tuple[tuple[str, ...], tu
         return tuple(sorted(discovered)), tuple(sorted(sources))
     except ArtifactError:
         raise
+    except ContentError as error:
+        raise _content_failure(error, workspace_path) from None
     except (BrowseError, OSError, ValueError):
         raise ArtifactError(
             "Workspace deployment entries or template paths are invalid."
         ) from None
 
 
-def _require_input_contract_features(
+def _input_contract_features(
     root: Path,
     workspace: str,
     manifests: tuple[str, ...],
     paths: tuple[str, ...],
-    required_features: tuple[str, ...],
-) -> None:
-    """Require the package feature that each manifest's input contract needs.
+) -> set[str]:
+    """Return the package features that the manifests' input contracts need.
 
     Only the sidecar that the contract loader selects for a manifest is read,
     so other files named `inputs.yaml` are ordinary content.
     """
-    if package.TYPED_INPUT_MAPS_FEATURE in required_features:
-        return
     prefix = "" if workspace == "." else workspace + "/"
     # Case-insensitive file systems can open a sidecar whose name differs only in case.
     inventory = {path.casefold(): path for path in paths}
+    features: set[str] = set()
     for manifest in manifests:
         try:
             sidecar = contract_path(PurePosixPath(manifest))
@@ -243,41 +268,57 @@ def _require_input_contract_features(
         try:
             maps = declares_string_map(checked_path(root, relative))
         except (GuidedInputError, OSError):
-            raise ArtifactError(
-                f"Input contract '{relative}' could not be read to check its required features."
-            ) from None
-        if maps:
-            raise ArtifactError(
-                f"Input contract '{relative}' declares a stringMap input, which requires "
-                f"the package feature {package.TYPED_INPUT_MAPS_FEATURE}."
+            failure = ArtifactError(
+                "An input contract could not be read to check its required features. "
+                "Output without redaction names the file."
             )
+            failure.private_message = (
+                f"Input contract '{relative}' could not be read to check its required features."
+            )
+            raise failure from None
+        if maps:
+            features.add(package.TYPED_INPUT_MAPS_FEATURE)
+    return features
 
 
-def _require_manifest_features(
-    workspace_path: Path,
-    manifests: tuple[str, ...],
-    required_features: tuple[str, ...],
-) -> None:
-    """Require the package to declare every feature that a packaged Manifest requires.
+def _manifest_features(workspace_path: Path, manifests: tuple[str, ...]) -> set[str]:
+    """Return the features that packaged Manifests declare or need by their syntax.
 
-    Package admission then refuses the package on an engine that a Manifest's
-    own admission would refuse, before anything is extracted or run.
+    Writing them into the package lets package admission refuse an engine that
+    a Manifest's own admission would refuse, before anything is extracted or run.
     """
+    features: set[str] = set()
     for manifest_path in manifests:
         try:
             manifest = Manifest.from_file(
                 workspace_path.joinpath(*manifest_path.split("/")),
                 workspace_root=workspace_path,
             )
+        except ContentError as error:
+            raise _content_failure(error, workspace_path) from None
         except (ValueError, yaml.YAMLError):
             raise ArtifactError(
                 "Workspace deployment entries or template paths are invalid."
             ) from None
-        missing = sorted(set(manifest.required_features) - set(required_features))
-        if missing:
-            raise ArtifactError(
-                f"Manifest '{manifest_path}' requires the package feature(s) {', '.join(missing)}."
-            )
+        features.update(manifest.needed_features())
+    return features
+
+
+def _package_features(
+    snapshot: Path,
+    workspace: str,
+    workspace_path: Path,
+    manifests: tuple[str, ...],
+    paths: tuple[str, ...],
+    requested: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Return the requested, declared, inferred and format features a package records."""
+    found = (
+        _manifest_features(workspace_path, manifests)
+        | _input_contract_features(snapshot, workspace, manifests, paths)
+        | {package.COMPILED_TEMPLATE_FEATURE}
+    )
+    return (*dict.fromkeys(requested), *sorted(found - set(requested)))
 
 
 def workspace_bicep_sources(root: Path, workspace: str) -> tuple[str, ...]:
@@ -546,12 +587,17 @@ def build_package(
     required_features: tuple[str, ...] = ("manifest/v1",),
     compilation_session_factory: CompilationSessionFactory | None = None,
     engine_version: str = package.__version__,
+    require_features: Callable[[tuple[str, ...]], None] | None = None,
 ) -> package.PackageInspection:
     """Build a complete workspace package from a prepared source snapshot.
 
     Callers supply an immutable reviewed snapshot. The Git producer command
     establishes it separately. This function creates no provenance assertion
-    and never overwrites an existing output.
+    and never overwrites an existing output. The package records the
+    requested features with those its Manifests declare or need by their
+    syntax, its input contracts need, and its format needs.
+    `require_features` receives those features before any template compiles,
+    and can refuse them by raising.
     """
     require_engine_version(siteops_range, engine_version)
     require_node(snapshot, directory=True)
@@ -578,13 +624,9 @@ def build_package(
         directory=True,
     )
     manifests, template_sources = _discover_workspace(snapshot, workspace)
-    features = (
-        required_features
-        if package.COMPILED_TEMPLATE_FEATURE in required_features
-        else (*required_features, package.COMPILED_TEMPLATE_FEATURE)
-    )
-    _require_input_contract_features(snapshot, workspace, manifests, paths, required_features)
-    _require_manifest_features(workspace_path, manifests, features)
+    features = _package_features(snapshot, workspace, workspace_path, manifests, paths, required_features)
+    if require_features is not None:
+        require_features(features)
     requires_bicep = any(
         Path(source).suffix.casefold() == ".bicep"
         for source in template_sources

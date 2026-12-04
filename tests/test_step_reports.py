@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from pathlib import Path
 from unittest.mock import patch
 
@@ -106,13 +105,14 @@ class TestDeclaration:
 
     @pytest.mark.parametrize("step_type", [["kubectl"], {"name": "wait"}], ids=["list", "mapping"])
     @pytest.mark.parametrize("reports", [None, {"warnings": "warnings"}], ids=["without-reports", "with-reports"])
-    def test_a_step_type_that_is_not_text_still_loads_as_a_template_step(self, tmp_workspace, step_type, reports):
-        """Site Ops has always read a step whose type is not kubectl or wait as a template step."""
+    def test_a_step_type_that_is_not_text_is_refused(self, tmp_workspace, step_type, reports):
+        """Earlier engines loaded such a step as a template step. Step types are closed now."""
         extra = {"type": step_type, **({"reports": reports} if reports else {})}
-        manifest = _load(_write_workspace(tmp_workspace, [_check_step(**extra)], features=[STEP_REPORTS_FEATURE]))
-        [step] = manifest.steps
-        assert isinstance(step, DeploymentStep)
-        assert step.reports_warnings == (reports or {}).get("warnings")
+        path = _write_workspace(tmp_workspace, [_check_step(**extra)], features=[STEP_REPORTS_FEATURE])
+        with pytest.raises(ContentError) as error:
+            _load(path)
+        assert error.value.diagnostic.code == "content.invalid-type"
+        assert "must set `type` to text" in str(error.value)
 
     def test_an_include_step_rejects_reports(self, tmp_workspace):
         path = _write_workspace(
@@ -122,13 +122,18 @@ class TestDeclaration:
         with pytest.raises(ValueError, match="Only `include` and `when` are allowed"):
             _load(path)
 
-    def test_a_binding_needs_its_feature(self, tmp_workspace):
-        path = _write_workspace(tmp_workspace, [_check_step(reports={"warnings": "warnings"})])
-        with pytest.raises(ContentError) as error:
-            _load(path)
-        assert error.value.diagnostic.code == "content.required-field-missing"
-        assert STEP_REPORTS_FEATURE in str(error.value)
-        assert error.value.diagnostic.document()["schemaField"] == "requiredFeatures"
+    def test_a_binding_infers_its_feature(self, tmp_workspace):
+        manifest = _load(_write_workspace(tmp_workspace, [_check_step(reports={"warnings": "warnings"})]))
+        assert manifest.required_features == (STEP_REPORTS_FEATURE,)
+        assert manifest.declared_features == ()
+
+    def test_declared_features_come_first_and_inferred_ones_are_not_repeated(self, tmp_workspace):
+        manifest = _load(_write_workspace(
+            tmp_workspace, [_check_step(reports={"warnings": "warnings"})],
+            features=["manifest/v1", STEP_REPORTS_FEATURE],
+        ))
+        assert manifest.required_features == ("manifest/v1", STEP_REPORTS_FEATURE)
+        assert manifest.declared_features == ("manifest/v1", STEP_REPORTS_FEATURE)
 
     def test_an_invalid_feature_list_names_its_field_publicly(self, tmp_workspace):
         path = _write_workspace(tmp_workspace, [_check_step()], features=STEP_REPORTS_FEATURE)
@@ -327,10 +332,13 @@ class TestDeployment:
         assert not codes & {STEP_REPORTED, STEP_REPORT_INVALID}
 
 
-def test_the_producer_requires_each_manifest_feature(tmp_workspace):
-    _write_workspace(tmp_workspace, [_check_step(reports={"warnings": "warnings"})], features=[STEP_REPORTS_FEATURE])
-    with pytest.raises(ArtifactError, match=re.escape(STEP_REPORTS_FEATURE)):
-        package_builder._require_manifest_features(tmp_workspace, ("manifests/queues.yaml",), ("manifest/v1",))
-    package_builder._require_manifest_features(
-        tmp_workspace, ("manifests/queues.yaml",), ("manifest/v1", STEP_REPORTS_FEATURE),
-    )
+@pytest.mark.parametrize("features", [None, [STEP_REPORTS_FEATURE]], ids=["inferred", "declared"])
+def test_the_producer_records_each_manifest_feature(tmp_workspace, features):
+    _write_workspace(tmp_workspace, [_check_step(reports={"warnings": "warnings"})], features=features)
+    assert package_builder._manifest_features(tmp_workspace, ("manifests/queues.yaml",)) == {STEP_REPORTS_FEATURE}
+
+
+def test_the_producer_refuses_a_declared_feature_it_lacks(tmp_workspace):
+    _write_workspace(tmp_workspace, [_check_step()], features=["future-reports/v9"])
+    with pytest.raises(ArtifactError):
+        package_builder._manifest_features(tmp_workspace, ("manifests/queues.yaml",))

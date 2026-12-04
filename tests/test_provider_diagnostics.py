@@ -690,3 +690,94 @@ def test_existing_published_e2e_receipt_accepts_additive_run(tmp_path):
     document = json.loads(receipt.read_text())
     assert document["siteCount"] == 1 and document["operationCount"] == 1
     assert document["succeededOperations"] == 1
+
+
+@pytest.fixture
+def template_fail_code(monkeypatch):
+    monkeypatch.setattr(diagnostics, "TEMPLATE_EVALUATION_CODES", frozenset({"TemplateFailed"}))
+
+
+@pytest.mark.parametrize("nodes,refused", [
+    ([{"code": "TemplateFailed"}], True),
+    ([{"code": "DeploymentFailed", "details": [{"code": "TemplateFailed"}, {"code": "TemplateFailed"}]}], True),
+    ([{"code": "TemplateFailed", "innererror": {"code": "TemplateFailed"}}], True),
+    ([{"code": "DeploymentFailed", "details": [{"code": "TemplateFailed"}, {"code": "AuthorizationFailed"}]}], False),
+    ([{"code": "DeploymentFailed", "details": [{"code": "TemplateFailed"}, {"code": "QuotaExceeded"}]}], False),
+    ([{"code": "InvalidTemplate"}], False),
+], ids=["leaf", "wrapped", "inner", "with-known-cause", "with-unknown-cause", "broad-code"])
+def test_only_template_evaluation_codes_report_a_check_refusal(template_fail_code, nodes, refused):
+    result = diagnostics.arm_failure(nodes)
+    assert (result == diagnostics.CHECK_REFUSED) is refused
+    if refused:
+        document = diagnostics.provider_document(result)
+        assert document["category"] == "check-refused" and "azureCode" not in document
+
+
+@pytest.mark.parametrize("stderr,category", [
+    ("ERROR: (TemplateFailed) The template output 'status' is not valid.\nCode: TemplateFailed", "check-refused"),
+    ("(TemplateFailed) The template output 'status' is not valid.", "check-refused"),
+    ("ERROR: (InvalidTemplate) Deployment template validation failed.", "template-invalid"),
+    ("ERROR: (OtherFailure) TemplateFailed", "other"),
+    ("ERROR: The deployment TemplateFailed.", "other"),
+    ("ERROR: TemplateFailed: the template refused.", "other"),
+    ("ERROR: Deployment failed. (TemplateFailed) The template refused.", "other"),
+    ("ERROR: (TemplateFailed) Missing input parameters for this Site.", "check-refused"),
+    ("ERROR: (TemplateFailed) Subscription 'test' not found for this Site.", "check-refused"),
+])
+def test_azure_cli_reports_a_check_refusal_by_its_leading_code(template_fail_code, stderr, category):
+    from siteops.executor import _cli_failure
+
+    assert _cli_failure("", stderr).category == category
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_check_refusal_at_submission_is_definite(tmp_workspace, monkeypatch, recorded):
+    if recorded:
+        monkeypatch.setattr(diagnostics, "TEMPLATE_EVALUATION_CODES", frozenset({"TemplateFailed"}))
+    executor = AzCliExecutor(tmp_workspace)
+    stderr = "ERROR: (TemplateFailed) The template variable 'refusal' is not valid."
+    monkeypatch.setattr(executor, "_run_az", lambda *args, **kwargs: ToolCallResult(False, "", stderr))
+    proceed, result = executor._submit_deployment([], "deployment", "step", "site")
+    assert not proceed and not result.success
+    if recorded:
+        assert result.unconfirmed is None and result.failure == diagnostics.CHECK_REFUSED
+    else:
+        assert result.unconfirmed is UnconfirmedCompletion.SUBMIT_UNCLASSIFIED
+        assert result.failure == diagnostics.OTHER_FAILURE
+
+
+@pytest.mark.parametrize("message", [
+    "Missing input parameters for this Site.",
+    "Subscription 'test' not found for this Site.",
+])
+def test_a_check_refusal_code_outranks_azure_cli_prose_at_submission(tmp_workspace, template_fail_code, message):
+    executor = AzCliExecutor(tmp_workspace)
+    stderr = f"ERROR: (TemplateFailed) {message}"
+    stdout = "Please provide string value for 'region' (? for help): "
+    response = ToolCallResult(False, stdout, stderr)
+    with patch.object(executor, "_run_az", return_value=response):
+        proceed, result = executor._submit_deployment([], "deployment", "step", "site")
+    assert not proceed and result.unconfirmed is None
+    assert result.failure == diagnostics.CHECK_REFUSED and result.error == stderr
+
+
+@pytest.mark.parametrize("path", ["root", "operations", "stop"])
+def test_a_check_refusal_observed_while_polling_is_definite(tmp_workspace, template_fail_code, path):
+    executor = AzCliExecutor(tmp_workspace)
+    stop = threading.Event()
+    refusal = {"code": "TemplateFailed", "message": "refused"}
+    root = refusal if path != "operations" else {"code": "DeploymentFailed", "message": "failed"}
+    operations = [] if path != "operations" else [{"properties": {
+        "provisioningState": "Failed", "statusMessage": {"error": refusal}, "targetResource": {}}}]
+    responses = [ToolCallResult(True, json.dumps({"properties": {"provisioningState": "Failed", "error": root}})),
+                 ToolCallResult(True, json.dumps(operations))]
+
+    def observe(*args, **kwargs):
+        if path == "stop":
+            stop.set()
+        return responses.pop(0)
+
+    with patch.object(executor, "_run_az", side_effect=observe):
+        result = executor._poll_deployment([], [], "deployment", "step", "site", stop)
+    assert not result.success and result.unconfirmed is None
+    assert result.failure == diagnostics.CHECK_REFUSED

@@ -46,7 +46,7 @@ steps:
 | `parallel` | no | Concurrent Sites. See [Parallel execution](#parallel-execution). |
 | `parameters` | no | Parameter sources applied to every step. See [Manifest parameters](#manifest-parameters). |
 | `parameterCompositions` | no | Workspace contracts for composed parameter collections. |
-| `requiredFeatures` | no | Site Ops features the Manifest needs, such as `step-reports/v1`. A list of at most 64 unique printable names of up to 128 characters. Included Manifests add theirs. An engine that lacks one refuses the Manifest before any operation runs, with [`content.feature-unsupported`](diagnostics.md#contentfeature-unsupported). |
+| `requiredFeatures` | no | Site Ops features the Manifest needs, such as `step-reports/v1`. Site Ops infers features from the syntax a Manifest uses, so declaring them is optional for this engine. An older engine does not infer them, so declare every feature the Manifest uses when an older engine must refuse the file by name rather than misread it. Official content declares them all. A list of at most 64 unique printable names of up to 128 characters. Included Manifests add theirs. An engine that lacks a declared feature refuses the file before reading its steps, with [`content.feature-unsupported`](diagnostics.md#contentfeature-unsupported). |
 | `steps` | yes | Ordered steps. Validation reports `Manifest has no steps defined` when the list is empty or missing. |
 
 Any other key at the top level is rejected with a `did you mean` hint. A
@@ -333,6 +333,12 @@ external assertions, and provenance.
 
 ## Step types
 
+A step's `type` is `deployment` (the default), `kubectl` or `wait`, and each
+type accepts only the fields listed below. An unknown field or type is rejected
+with a `did you mean` hint, since content written for a newer Site Ops engine
+may use one: [`content.unknown-field`](diagnostics.md#contentunknown-field) or
+[`content.step-type-unsupported`](diagnostics.md#contentstep-type-unsupported).
+
 ### Bicep/ARM steps (default)
 
 ```yaml
@@ -343,6 +349,9 @@ external assertions, and provenance.
     - parameters/my-params.yaml
 ```
 
+Fields: `name`, `type`, `template`, `scope`, `parameters`, `when` and
+`reports`.
+
 Executable preparation acquires the template schema, removes supplied
 parameters the template does not declare, and requires every parameter that
 is not nullable and has no default. Nullable parameters may be omitted even
@@ -352,7 +361,8 @@ a prior operation remains deferred until that output resolves.
 #### Step reports
 
 A Bicep or ARM step can name one of its template outputs as advisory
-warnings. The Manifest must require `step-reports/v1`:
+warnings. Site Ops infers `step-reports/v1` from `reports`, so declaring it
+is optional:
 
 ```yaml
 requiredFeatures:
@@ -375,7 +385,7 @@ output warnings array = [
 - `reports` is a mapping whose only key is `warnings`. Its value is the
   literal name of a top-level template output, 1 to 256 printable
   characters. Kubectl, wait and include steps reject `reports`.
-- `validate` checks the declaration and the required feature. `plan` and
+- `validate` checks the declaration. `plan` and
   `deploy` also require the template to declare that output as an `array`.
 - After an applied deployment succeeds, Site Ops reads that output. It must
   hold at most 16 records, each with exactly one `message` of 1 to 500
@@ -389,9 +399,9 @@ output warnings array = [
   code or what runs next, and a failed or skipped operation reports nothing.
   With output redaction on, the log shows only the registry text, so keep
   secrets and identifiers out of messages anyway.
-- A workspace package that contains such a Manifest must require
-  `step-reports/v1` too. An engine without the feature refuses the Manifest
-  or the package before running anything.
+- A workspace package that contains such a Manifest records
+  `step-reports/v1`. An engine without the feature refuses the package
+  before running anything.
 
 ### Kubectl steps
 

@@ -22,7 +22,7 @@ from siteops_release import (  # noqa: E402
     load_release_intent,
 )
 from source_snapshot import SourceSnapshotError, validate_repository  # noqa: E402
-from workspace_producer import build_committed_workspace  # noqa: E402
+from workspace_producer import build_committed_workspace, reportable_error  # noqa: E402
 from workspace_release import BUILD_RECORD, WorkspaceReleaseError  # noqa: E402
 
 from siteops.artifacts import (  # noqa: E402
@@ -86,6 +86,7 @@ def main() -> int:
                 includes=request.includes or (), licenses=request.licenses,
                 required_features=request.required_features or ("manifest/v1",),
                 engine_version=engine_version, bicep_path=args.bicep, check_index=True,
+                require_features=request.require_listed_features,
             )
             created.append(path)
             record = {
@@ -115,7 +116,7 @@ def main() -> int:
             os.fsync(stream.fileno())
         complete = True
     except (ReleaseIntentError, WorkspaceReleaseError, SourceSnapshotError, ArtifactError, BrowseError) as error:
-        print(f"build-workspace-release: {error}", file=sys.stderr)
+        print(f"build-workspace-release: {reportable_error(error)}", file=sys.stderr)
         return 1
     except OSError:
         print("build-workspace-release: Workspace output could not be created or retained.", file=sys.stderr)

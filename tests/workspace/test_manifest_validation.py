@@ -4,7 +4,7 @@ from pathlib import Path
 
 import yaml
 
-from siteops.models import KubectlStep, Manifest
+from siteops.models import KubectlStep, Manifest, infer_step_features
 
 
 def _all_manifest_files(workspace: Path) -> list[Path]:
@@ -138,6 +138,19 @@ class TestManifestValidation:
             "Kubectl steps must apply files inside the workspace:\n  "
             + "\n  ".join(offenders)
         )
+
+    def test_every_manifest_declares_the_features_its_steps_need(self, workspace):
+        """Official content declares what Site Ops infers, so an engine without a feature refuses it by name.
+
+        Partials are checked on their own too, so each file declares for the
+        steps it contributes, and the refusal names the file that needs it.
+        """
+        for manifest_path in _all_manifest_files(workspace):
+            manifest = Manifest.from_file(manifest_path, workspace_root=workspace)
+            undeclared = sorted(set(infer_step_features(manifest.steps)) - set(manifest.declared_features))
+            assert undeclared == [], (
+                f"{manifest_path.relative_to(workspace)} must declare {undeclared} in requiredFeatures."
+            )
 
     def test_partial_manifests_use_underscore_prefix(self, workspace):
         """A manifest authored to be `include:`-d (a partial) must use the `_`

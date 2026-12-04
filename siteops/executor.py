@@ -34,6 +34,7 @@ from typing import Any, TextIO
 from siteops.diagnostics import (
     ARC_PROXY_EXIT_UNCONFIRMED,
     ARC_PROXY_STOP_FORCED,
+    CHECK_REFUSED,
     CLEANUP_INCOMPLETE,
     OTHER_FAILURE,
     ProviderFailure,
@@ -200,9 +201,11 @@ DEFAULT_DEPLOYMENT_SUBMIT_TIMEOUT_SECONDS = 300
 DEFAULT_DEPLOYMENT_POLL_INTERVAL_SECONDS = 20
 DEFAULT_DEPLOYMENT_SUBMIT_MAX_RETRIES = 3
 
-# Bound visibility checks after an accepted submission. If `show` never finds
-# the deployment, stop observing and report unknown completion rather than
-# inferring that Azure rejected the request.
+# Bound visibility checks after a submission. If `show` never finds the
+# deployment, stop observing and report unknown completion rather than
+# inferring that Azure rejected the request. After a submission that may have
+# reached ARM, every `show` in this window must report the deployment missing
+# before it is submitted again.
 DEPLOYMENT_NOTFOUND_GRACE_SECONDS = 120
 
 # Maximum continuous wall-clock time the poller tolerates being unable to OBSERVE the
@@ -295,6 +298,10 @@ def _cli_failure(stdout: str, stderr: str) -> ProviderFailure:
             return OTHER_FAILURE
     else:
         return arm_failure([envelope["error"]]) if type(envelope) is dict and "error" in envelope else OTHER_FAILURE
+    # An ARM code outranks Azure CLI prose, which a refusal's own message may quote.
+    code = _CLI_ERROR_CODE.match(text)
+    if code and (refusal := arm_failure([{"code": code["code"]}])) == CHECK_REFUSED:
+        return refusal
     if _is_subscription_not_visible(text):
         return ProviderFailure("subscription-not-visible")
     if _is_missing_parameter_prompt(stdout[:8192], text):
@@ -303,6 +310,34 @@ def _cli_failure(stdout: str, stderr: str) -> ProviderFailure:
     if match:
         return ProviderFailure("authorization-failed" if match[1] == "AuthorizationFailed" else "template-invalid")
     return OTHER_FAILURE
+
+
+# Azure CLI prints an ARM error response as `ERROR: (Code) Message`.
+_CLI_ERROR_CODE = re.compile(r"(?:ERROR:\s*)?\((?P<code>[A-Za-z][A-Za-z0-9.]{0,63})\)")
+
+
+def _provisioning_state(stdout: str) -> str | None:
+    """Return the provisioning state in a deployment `show` response, or None."""
+    try:
+        document = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    properties = document.get("properties") if isinstance(document, dict) else None
+    state = properties.get("provisioningState") if isinstance(properties, dict) else None
+    return state if isinstance(state, str) and state else None
+
+
+def _observation_reason(call: ToolCallResult | None) -> str:
+    """Say why a `show` could not confirm whether a deployment exists."""
+    if call is None:
+        return "its deadline passed first"
+    if call.success:
+        return "Azure returned no provisioning state"
+    code = _CLI_ERROR_CODE.match(call.stderr or "")
+    if code:
+        return f"Azure reported {code['code']}"
+    lines = (call.stderr or "").strip().splitlines()
+    return f"Azure CLI reported: {lines[0][:200]}" if lines else "Azure CLI reported no detail"
 
 
 def _provider_error_text(detail: str, failure: ProviderFailure = OTHER_FAILURE) -> str:
@@ -670,6 +705,8 @@ def _stopping(stop_requested: threading.Event | None) -> bool:
 
 
 def _wait_or_stop(seconds: float, stop_requested: threading.Event | None) -> bool:
+    # A wait computed from a deadline that has passed is negative. It waits no time.
+    seconds = max(0.0, seconds)
     if stop_requested is None:
         time.sleep(seconds)
         return False
@@ -1850,8 +1887,12 @@ class AzCliExecutor:
                     deployment_name=deployment_name,
                 )
 
+            # One deadline bounds every observation of this deployment, through
+            # submission retries and polling alike.
+            deadline = time.monotonic() + DEFAULT_AZ_TIMEOUT_SECONDS
             proceed, early_result = self._submit_deployment(
-                submit_args, deployment_name, step_name, site_name, stop_requested
+                submit_args, deployment_name, step_name, site_name, stop_requested,
+                show_args=show_args, deadline=deadline,
             )
             # ARM holds the parameters inline in the submit PUT now, and the
             # poll uses `show` (no params file), so delete it here rather than
@@ -1859,12 +1900,14 @@ class AzCliExecutor:
             if parameters:
                 self._discard_scratch_file(params_path)
             if not proceed:
-                if early_result is None:
+                if not isinstance(early_result, DeploymentResult):
                     raise RuntimeError("Submission stopped without a result.")
                 return early_result
 
             return self._poll_deployment(
-                show_args, ops_args, deployment_name, step_name, site_name, stop_requested
+                show_args, ops_args, deployment_name, step_name, site_name, stop_requested,
+                deadline=deadline,
+                observed=early_result if isinstance(early_result, ToolCallResult) else None,
             )
         finally:
             # Clean up the per-deploy params file. ARM has the parameters inline in the
@@ -1881,26 +1924,36 @@ class AzCliExecutor:
         step_name: str,
         site_name: str,
         stop_requested: threading.Event | None = None,
-    ) -> tuple[bool, DeploymentResult | None]:
-        """Submit the deployment with `--no-wait`, retrying transient submit failures.
+        *,
+        show_args: list[str] | None = None,
+        deadline: float | None = None,
+    ) -> tuple[bool, DeploymentResult | ToolCallResult | None]:
+        """Submit the deployment with `--no-wait`, retrying only once Azure confirms it absent.
 
         A `--no-wait` submit makes a synchronous ARM PUT and returns once the request is
         accepted. Bad template or parameter errors surface here and fail fast. A transient
-        network error retries (the timestamped deployment name makes the PUT idempotent).
-        A submit timeout is ambiguous because the request may have reached ARM, so it
-        falls through to polling, where the not-found grace catches a submit that never
-        registered.
+        failure may have reached ARM, so the deployment is observed by name first. It is
+        polled once Azure shows it, and submitted again only when every observation
+        through the not-found grace reports it missing. Any other observation leaves the
+        outcome unknown, and it is reported as unknown without another submission. A
+        submit timeout, or a transient failure on the last attempt, falls through to
+        polling, where the same grace decides.
 
         Args:
             submit_args: Full `az deployment ... create ... --no-wait` arguments.
             deployment_name: Name for the Azure deployment.
             step_name: Site Ops step name.
             site_name: Site Ops site name.
+            show_args: Matching `az deployment ... show` arguments. Without them a
+                transient failure is reported as unknown.
+            deadline: Monotonic time that bounds every observation, shared with polling.
+                Defaults to the poll budget from the first observation.
 
         Returns:
             A tuple `(proceed_to_poll, early_result)`. When `proceed_to_poll` is True,
-            `early_result` is None and the caller polls. When False, `early_result` is a
-            terminal DeploymentResult for a fail-fast submit error.
+            the caller polls, and `early_result` is None or the `show` that found the
+            deployment, which polling processes before it calls again. When False,
+            `early_result` is a terminal DeploymentResult for a fail-fast submit error.
         """
         last_error = ""
         last_failure = None
@@ -1919,16 +1972,37 @@ class AzCliExecutor:
                     stopped_before_start=attempt == 1,
                     failure=last_failure,
                 )
-            call = self._run_az(
-                submit_args,
-                timeout=DEFAULT_DEPLOYMENT_SUBMIT_TIMEOUT_SECONDS,
-                site_name=site_name,
-            )
+            timeout = DEFAULT_DEPLOYMENT_SUBMIT_TIMEOUT_SECONDS
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < 1:
+                    # A not-found read shows only that the deployment was not visible
+                    # then, so an earlier attempt that may have reached ARM stays unknown.
+                    return False, DeploymentResult(
+                        False, step_name, site_name, deployment_name,
+                        error=(
+                            f"Deployment '{deployment_name}' was not submitted because its "
+                            f"{DEFAULT_AZ_TIMEOUT_SECONDS // 60}m deadline passed."
+                            if attempt == 1 else
+                            f"Deployment '{deployment_name}' may have reached Azure, and it was not "
+                            f"submitted again because its {DEFAULT_AZ_TIMEOUT_SECONDS // 60}m deadline "
+                            "passed. Azure last reported DeploymentNotFound, which shows only that it was "
+                            "not visible then. Inspect it in Azure before you deploy again. The "
+                            f"submission reported: {last_error}"
+                        ),
+                        unconfirmed=UnconfirmedCompletion.DEADLINE_EXCEEDED if attempt > 1 else None,
+                        failure=ProviderFailure("timeout"),
+                    )
+                timeout = min(timeout, int(remaining))
+            call = self._run_az(submit_args, timeout=timeout, site_name=site_name)
             ok, stdout, stderr = call.success, call.stdout, call.stderr
             if ok:
                 return True, None
             last_failure = call.diagnostic or _cli_failure(stdout, stderr)
-            if _is_missing_parameter_prompt(stdout, stderr):
+            # A template's own refusal is a definite answer from ARM. Its code
+            # outranks Azure CLI prose that its message may quote.
+            refused = last_failure == CHECK_REFUSED
+            if not refused and _is_missing_parameter_prompt(stdout, stderr):
                 # Azure CLI names missing parameters before Azure Resource Manager
                 # validates the template, so no resource changed and this is definite.
                 return False, DeploymentResult(
@@ -1940,7 +2014,7 @@ class AzCliExecutor:
                     failure=ProviderFailure("template-invalid"),
                 )
             last_error = stderr
-            category = _classify_az_error(stderr)
+            category = "permanent" if refused else _classify_az_error(stderr)
             # Stopping must preserve a definitive response already received.
             if _stopping(stop_requested) and category not in {
                 "permanent", "resource_not_found",
@@ -1952,9 +2026,7 @@ class AzCliExecutor:
                     failure=last_failure,
                 )
 
-            if stderr == ENGINE_TIMEOUT_SENTINEL.format(
-                timeout=DEFAULT_DEPLOYMENT_SUBMIT_TIMEOUT_SECONDS
-            ):
+            if stderr == ENGINE_TIMEOUT_SENTINEL.format(timeout=timeout):
                 # The engine's own timeout, not an ARM error. The PUT may have
                 # reached ARM, so poll and let the not-found grace decide.
                 logger.warning(
@@ -1969,15 +2041,38 @@ class AzCliExecutor:
                 return True, None
 
             if category == "transient":
-                if attempt < DEFAULT_DEPLOYMENT_SUBMIT_MAX_RETRIES:
-                    _wait_or_stop(
-                        min(DEFAULT_DEPLOYMENT_POLL_INTERVAL_SECONDS, 5 * attempt),
-                        stop_requested,
+                if attempt == DEFAULT_DEPLOYMENT_SUBMIT_MAX_RETRIES:
+                    # The PUT may still have reached ARM. Poll and let the
+                    # not-found grace decide.
+                    return True, None
+                if show_args is None:
+                    presence, observed = "unknown", None
+                else:
+                    if deadline is None:
+                        deadline = time.monotonic() + DEFAULT_AZ_TIMEOUT_SECONDS
+                    presence, observed = self._observe_submission(
+                        show_args, site_name, stop_requested, deadline,
                     )
+                if presence == "absent":
                     continue
-                # Exhausted retries on a transient submit error. The PUT may still have
-                # reached ARM, so poll and let the not-found grace decide.
-                return True, None
+                if presence == "present":
+                    return True, observed
+                stopped = presence == "stopped"
+                return False, DeploymentResult(
+                    False, step_name, site_name, deployment_name,
+                    error=(
+                        "Stopped locally. An earlier submission may still be running."
+                        if stopped else
+                        f"Deployment '{deployment_name}' may have reached Azure, and Azure could not "
+                        f"confirm whether it exists: {_observation_reason(observed)}. Inspect it in "
+                        f"Azure before you deploy again. The submission reported: {last_error}"
+                    ),
+                    unconfirmed=(
+                        UnconfirmedCompletion.STOPPED_OBSERVING
+                        if stopped else UnconfirmedCompletion.SUBMIT_UNCLASSIFIED
+                    ),
+                    failure=last_failure,
+                )
 
             # Unclassified transport/tool errors cannot prove the PUT was rejected.
             return False, DeploymentResult(
@@ -1987,7 +2082,7 @@ class AzCliExecutor:
                 deployment_name=deployment_name,
                 error=(
                     _subscription_not_visible_message(last_error, submission=True)
-                    if _is_subscription_not_visible(last_error)
+                    if not refused and _is_subscription_not_visible(last_error)
                     else last_error
                 ),
                 unconfirmed=(
@@ -1999,6 +2094,57 @@ class AzCliExecutor:
 
         return True, None
 
+    def _observe_submission(
+        self,
+        show_args: list[str],
+        site_name: str,
+        stop_requested: threading.Event | None,
+        deadline: float,
+    ) -> tuple[str, ToolCallResult | None]:
+        """Observe a deployment by name after a submission that may have reached ARM.
+
+        Returns `present` with the `show` that reports a provisioning state, which
+        outranks a stop that arrives during that call. Returns `absent` only when every
+        `show` fails with ARM's `DeploymentNotFound` code and the last one started at or
+        after the end of the not-found grace. Returns `stopped` when a stop arrives, and
+        `unknown` for any other observation, with the `show` that caused it, or without
+        one when the deadline leaves no room for the next call, since registration can
+        lag and a failed read proves nothing. Each call is capped to the time left
+        before the deadline.
+        """
+        boundary = time.monotonic() + DEPLOYMENT_NOTFOUND_GRACE_SECONDS
+        while True:
+            if _stopping(stop_requested):
+                return "stopped", None
+            started = time.monotonic()
+            remaining = deadline - started
+            if remaining < 1:
+                return "unknown", None
+            call = self._run_az(
+                show_args,
+                timeout=min(DEFAULT_WAIT_POLL_AZ_TIMEOUT_SECONDS, int(remaining)),
+                site_name=site_name,
+            )
+            if call.success and _provisioning_state(call.stdout) is not None:
+                return "present", call
+            if _stopping(stop_requested):
+                return "stopped", None
+            # Only the deployment's own not-found code shows that it is missing. A
+            # missing resource group, a bare 404 or matching prose does not.
+            code = None if call.success else _CLI_ERROR_CODE.match(call.stderr)
+            if code is None or code["code"] != "DeploymentNotFound":
+                return "unknown", call
+            if started >= boundary:
+                return "absent", None
+            _wait_or_stop(
+                min(
+                    DEFAULT_DEPLOYMENT_POLL_INTERVAL_SECONDS,
+                    max(0.0, boundary - time.monotonic()),
+                    max(0.0, deadline - time.monotonic()),
+                ),
+                stop_requested,
+            )
+
     def _poll_deployment(
         self,
         show_args: list[str],
@@ -2007,6 +2153,9 @@ class AzCliExecutor:
         step_name: str,
         site_name: str,
         stop_requested: threading.Event | None = None,
+        *,
+        deadline: float | None = None,
+        observed: ToolCallResult | None = None,
     ) -> DeploymentResult:
         """Poll a submitted deployment to a terminal state with short `show` calls.
 
@@ -2024,12 +2173,16 @@ class AzCliExecutor:
             deployment_name: Name for the Azure deployment.
             step_name: Site Ops step name.
             site_name: Site Ops site name.
+            deadline: Monotonic time shared with submission retries. Each `show` is
+                capped to the time left. Defaults to the poll budget from now.
+            observed: A `show` already made, processed before any other call.
 
         Returns:
             DeploymentResult. On success, `outputs` carries `properties.outputs`.
         """
         start = time.monotonic()
-        deadline = start + DEFAULT_AZ_TIMEOUT_SECONDS
+        if deadline is None:
+            deadline = start + DEFAULT_AZ_TIMEOUT_SECONDS
         last_clean_obs = start
         ever_visible = False
         last_obs_error: str | None = None
@@ -2037,20 +2190,42 @@ class AzCliExecutor:
         last_state: str | None = None
         poll_count = 0
 
+        def deadline_exceeded() -> DeploymentResult:
+            return DeploymentResult(
+                success=False,
+                step_name=step_name,
+                site_name=site_name,
+                deployment_name=deployment_name,
+                unconfirmed=UnconfirmedCompletion.DEADLINE_EXCEEDED,
+                failure=ProviderFailure("timeout"),
+                error=(
+                    f"Deployment '{deployment_name}' did not reach a terminal state within "
+                    f"{DEFAULT_AZ_TIMEOUT_SECONDS // 60}m (last observed state: "
+                    f"{last_state or 'none'}). ARM was not canceled and may still be in "
+                    f"progress."
+                ),
+            )
+
         while True:
-            if _stopping(stop_requested):
-                return DeploymentResult(
-                    False, step_name, site_name, deployment_name,
-                    error="Stopped local observation. Azure was not cancelled.",
-                    unconfirmed=UnconfirmedCompletion.STOPPED_OBSERVING,
-                    failure=last_failure,
+            if observed is not None:
+                call, observed = observed, None
+            else:
+                if _stopping(stop_requested):
+                    return DeploymentResult(
+                        False, step_name, site_name, deployment_name,
+                        error="Stopped local observation. Azure was not cancelled.",
+                        unconfirmed=UnconfirmedCompletion.STOPPED_OBSERVING,
+                        failure=last_failure,
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining < 1:
+                    return deadline_exceeded()
+                call = self._run_az(
+                    show_args,
+                    timeout=min(DEFAULT_WAIT_POLL_AZ_TIMEOUT_SECONDS, int(remaining)),
+                    site_name=site_name,
                 )
             poll_count += 1
-            call = self._run_az(
-                show_args,
-                timeout=DEFAULT_WAIT_POLL_AZ_TIMEOUT_SECONDS,
-                site_name=site_name,
-            )
             ok, stdout, stderr = call.success, call.stdout, call.stderr
 
             deployment_obj: dict[str, Any] | None = None
@@ -2062,7 +2237,8 @@ class AzCliExecutor:
                     parsed = None
                 if isinstance(parsed, dict):
                     deployment_obj = parsed
-                    state = parsed.get("properties", {}).get("provisioningState")
+                    properties = parsed.get("properties")
+                    state = properties.get("provisioningState") if isinstance(properties, dict) else None
                     observed_state = state if isinstance(state, str) and state else None
 
             if observed_state is not None:
@@ -2096,7 +2272,7 @@ class AzCliExecutor:
                         (_format_arm_error(node), arm_failure([node]))
                         if _stopping(stop_requested)
                         else self._format_deployment_failure(
-                            deployment_obj, ops_args, site_name,
+                            deployment_obj, ops_args, site_name, deadline=deadline,
                         )
                     )
                     return DeploymentResult(
@@ -2156,20 +2332,7 @@ class AzCliExecutor:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return DeploymentResult(
-                    success=False,
-                    step_name=step_name,
-                    site_name=site_name,
-                    deployment_name=deployment_name,
-                    unconfirmed=UnconfirmedCompletion.DEADLINE_EXCEEDED,
-                    failure=ProviderFailure("timeout"),
-                    error=(
-                        f"Deployment '{deployment_name}' did not reach a terminal state within "
-                        f"{DEFAULT_AZ_TIMEOUT_SECONDS // 60}m (last observed state: "
-                        f"{last_state or 'none'}). ARM was not canceled and may still be in "
-                        f"progress."
-                    ),
-                )
+                return deadline_exceeded()
             _wait_or_stop(
                 min(DEFAULT_DEPLOYMENT_POLL_INTERVAL_SECONDS, remaining),
                 stop_requested,
@@ -2180,18 +2343,21 @@ class AzCliExecutor:
         deployment_obj: dict[str, Any],
         ops_args: list[str],
         site_name: str = "",
+        *,
+        deadline: float | None = None,
     ) -> tuple[str, ProviderFailure]:
         """Build a diagnostic for a Failed or Canceled deployment.
 
         The deployment's own `properties.error` is usually the shallow generic node ("At
         least one resource deployment operation failed"). The real per-resource cause
         lives in the deployment operations, so fetch those first and fall back to the
-        top-level error only when the operations cannot be read.
+        top-level error only when the operations cannot be read, or when no time is left
+        before `deadline` to read them.
         """
         properties = deployment_obj.get("properties", {})
         error_node = properties.get("error")
         root_failure = arm_failure([error_node])
-        detail, failure = self._fetch_failed_operations(ops_args, site_name)
+        detail, failure = self._fetch_failed_operations(ops_args, site_name, deadline=deadline)
         if failure is not None and "error" in properties:
             wrapper_only = (
                 type(error_node) is dict and error_node.get("code") == "DeploymentFailed"
@@ -2210,17 +2376,22 @@ class AzCliExecutor:
         self,
         ops_args: list[str],
         site_name: str = "",
+        *,
+        deadline: float | None = None,
     ) -> tuple[str | None, ProviderFailure | None]:
         """Fetch failed deployment operations and format their root-cause errors.
 
         Classify structured errors before private formatting. A failed enrichment
-        call supplies no evidence, so the caller can use the deployment root.
+        call supplies no evidence, so the caller can use the deployment root. The
+        call is capped to the time left before `deadline`, and skipped without it.
         """
-        call = self._run_az(
-            ops_args,
-            timeout=DEFAULT_WAIT_POLL_AZ_TIMEOUT_SECONDS,
-            site_name=site_name,
-        )
+        timeout = DEFAULT_WAIT_POLL_AZ_TIMEOUT_SECONDS
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining < 1:
+                return None, None
+            timeout = min(timeout, int(remaining))
+        call = self._run_az(ops_args, timeout=timeout, site_name=site_name)
         if not call.success or not call.stdout:
             return None, None
         try:
@@ -2469,6 +2640,9 @@ class AzCliExecutor:
         # Validate all files first
         resolved_files: list[str] = []
         for file_path in files:
+            if self.dry_run and "{{" in file_path:
+                # A preview leaves a path from an earlier step's output unresolved.
+                continue
             is_valid, error = self._validate_kubectl_file(file_path)
             if not is_valid:
                 return KubectlResult(

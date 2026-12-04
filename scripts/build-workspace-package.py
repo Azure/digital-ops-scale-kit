@@ -15,7 +15,7 @@ from source_snapshot import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from workspace_producer import build_committed_workspace  # noqa: E402
+from workspace_producer import build_committed_workspace, reportable_error  # noqa: E402
 
 from siteops import __version__  # noqa: E402
 from siteops.artifacts import ArtifactError, relative_artifact_path  # noqa: E402
@@ -59,7 +59,7 @@ def main() -> int:
             engine_version=args.target_engine_version, bicep_path=args.bicep,
         )
     except (ArtifactError, SourceSnapshotError) as error:
-        print(f"Error: {error}", file=sys.stderr)
+        print(f"Error: {reportable_error(error)}", file=sys.stderr)
         return 1
     print(json.dumps({
         "file": output.name, "sha256": result.sha256, "size": result.size,

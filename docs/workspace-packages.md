@@ -35,14 +35,16 @@ python scripts\build-workspace-package.py `
   --require-feature manifest/v1 `
   --require-feature composition/v1 `
   --require-feature manifest-selection/v1 `
-  --require-feature typed-input-maps/v1 `
-  --require-feature step-reports/v1 `
   --include docs `
   --include README.md `
   --license LICENSE `
   --license ThirdPartyNotices.txt `
   --output '<absolute-output-directory>\iot-operations.zip'
 ```
+
+The package also records each feature that its Manifests and input contracts
+need, such as `step-reports/v1` and `typed-input-maps/v1`, so `--require-feature`
+is needed only for features the content does not show.
 
 Use `--bicep <absolute-path>` when the provisioned Bicep binary managed by
 Azure CLI is outside the current Azure CLI configuration directory.
@@ -183,11 +185,11 @@ file's byte limit. Package names are unique portable ZIP filenames and reserve
 room for their proof names. Workspace and companion paths must exist
 in the selected commit. License paths must identify regular files. `include`
 is optional, and omitted `requiredFeatures` defaults to `manifest/v1`.
-The producer also records `compiled-templates/v1`. It rejects a workspace
-whose input contract declares a `stringMap` input unless `requiredFeatures`
-includes `typed-input-maps/v1`. It also rejects a workspace whose Manifest
-lists a feature in its own `requiredFeatures` that the package does not
-declare.
+The producer also records `compiled-templates/v1` and each feature that a
+packaged Manifest declares or needs by its syntax, or that an input contract
+needs. The release declaration must list every recorded feature except
+`compiled-templates/v1`, and the build stops, naming any feature it does not
+list.
 
 If a workspace contains either generated index file, both must be present and
 current for that exact source. Production preserves the existing generic or
@@ -303,11 +305,12 @@ The metadata file is excluded from its own payload inventory.
 
 Supported required features are `manifest/v1`, `composition/v1`,
 `manifest-selection/v1`, `typed-input-maps/v1` and `step-reports/v1`. Package
-production also requires `compiled-templates/v1`, `typed-input-maps/v1` when
-an input contract declares a `stringMap` input, and each feature that a
-Manifest lists in `requiredFeatures`. Unsupported required features and
-incompatible engine versions are rejected. Compatibility describes the declared engine
-contract, not deployment or workload qualification.
+production records the requested features, `compiled-templates/v1`, and each
+feature that a packaged Manifest declares or needs by its syntax or that an
+input contract needs, such as `typed-input-maps/v1` for a `stringMap` input.
+Unsupported required features and incompatible engine versions are rejected.
+Compatibility describes the declared engine contract, not deployment or
+workload qualification.
 
 ## Template mapping
 
