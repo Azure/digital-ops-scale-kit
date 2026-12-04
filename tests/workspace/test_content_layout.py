@@ -6,6 +6,8 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from siteops.browse import ContentReader
+from siteops.user_agent import RESERVED_MANIFEST_VALUES
 from tests.workspace.test_manifest_validation import _all_manifest_files
 
 
@@ -41,6 +43,16 @@ def test_every_manifest_name_is_unique_including_partials(workspace):
             f"of {owners[name].relative_to(workspace)}."
         )
         owners[name] = manifest
+
+
+def test_no_selectable_manifest_or_sample_takes_a_reserved_usage_data_value(workspace):
+    # Usage data reports these values in place of a Manifest name.
+    reader = ContentReader(workspace)
+    entries = reader.inventory()
+    assert reader.names_complete
+    assert {entry.path.split("/")[0] for entry in entries} >= {"manifests", "samples"}
+    reserved = [entry.path for entry in entries if entry.name in RESERVED_MANIFEST_VALUES]
+    assert not reserved, f"These names are reserved for usage data: {reserved}"
 
 
 def test_shared_sets_have_one_library_owner(workspace):

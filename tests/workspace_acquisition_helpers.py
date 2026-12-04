@@ -24,6 +24,17 @@ def identity(name, content):
     return ArtifactIdentity(name, len(content), hashlib.sha256(content).hexdigest())
 
 
+def release_evidence(revision, *, repository="Azure/digital-ops-scale-kit"):
+    """Verifier evidence like a GitHub attestation from a publisher's release workflows."""
+    uri = f"https://github.com/{repository}"
+    return json.dumps({"provider": "github-attestation/v1", "matches": [{"certificate": {
+        "sourceRepositoryURI": uri, "sourceRepositoryRef": "refs/heads/main",
+        "sourceRepositoryDigest": revision, "runnerEnvironment": "self-hosted",
+        "subjectAlternativeName": f"{uri}/.github/workflows/_workspace-distribution.yaml@refs/heads/main",
+        "buildConfigURI": f"{uri}/.github/workflows/release.yaml@refs/heads/main",
+    }}]}).encode("utf-8")
+
+
 class RecordingVerifier:
     def __init__(self):
         self.calls = []
@@ -55,17 +66,20 @@ class SourceFixture:
 
 def make_source(
     tmp_path, *, provider="example-registry/v1", reference="registry:example/storage",
-    revision="opaque:revision-7",
+    revision="opaque:revision-7", manifest_name="storage", extra_files=None,
 ):
     directory = tmp_path / "source"
     workspace = directory / "workspace"
     (workspace / "manifests").mkdir(parents=True)
     (workspace / "templates").mkdir()
     (workspace / "manifests" / "storage.yaml").write_text(
-        "apiVersion: siteops/v1\nkind: Manifest\nname: storage\nselector: name=one\nsteps:\n"
+        f"apiVersion: siteops/v1\nkind: Manifest\nname: {json.dumps(manifest_name)}\nselector: name=one\nsteps:\n"
         "  - name: storage\n    template: templates/main.json\n    scope: resourceGroup\n",
         encoding="utf-8",
     )
+    for name, text in (extra_files or {}).items():
+        (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / name).write_text(text, encoding="utf-8")
     (workspace / "templates" / "main.json").write_text(json.dumps({
         "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
         "contentVersion": "1.0.0.0", "resources": [],

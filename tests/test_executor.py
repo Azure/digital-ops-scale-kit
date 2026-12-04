@@ -67,7 +67,7 @@ from siteops.executor import (
     probe_azure_cli_extension,
 )
 from siteops.runtime import TEMP_DIR_ENV, RuntimePathError, RuntimePaths
-from siteops.user_agent import azure_cli_environment
+from siteops.user_agent import azure_cli_run
 from tests.process_doubles import StubbornProcess
 
 
@@ -1825,19 +1825,21 @@ class TestComputeProbePhaseBudget:
 class TestAzureCliUserAgent:
     """Each Azure CLI process names Site Ops without changing this process's environment."""
 
-    AGENT = f"siteops/{__version__}"
+    AGENT = f"siteops/{__version__} (ci=none; manifest=other)"
 
-    def test_the_child_environment_keeps_another_agent_and_adds_site_ops_once(self, monkeypatch):
-        monkeypatch.setenv("AZURE_HTTP_USER_AGENT", "other-tool/2.0")
+    @pytest.fixture(autouse=True)
+    def _local_process(self, monkeypatch):
+        for name in ("GITHUB_ACTIONS", "TF_BUILD", "CI", "TEAMCITY_VERSION", "SITEOPS_TELEMETRY_OPTOUT"):
+            monkeypatch.delenv(name, raising=False)
 
-        child = azure_cli_environment()
+    def test_every_azure_cli_call_site_carries_the_run_values(self, tmp_workspace, tmp_path, monkeypatch):
+        from siteops import arm_resources_azure_cli
+        from siteops.arm_resources import ArmResourceError
+        from siteops.compilation import TemplateCompilationSession
 
-        assert child["AZURE_HTTP_USER_AGENT"] == f"other-tool/2.0 {self.AGENT}"
-        assert azure_cli_environment(child) == child
-        assert os.environ["AZURE_HTTP_USER_AGENT"] == "other-tool/2.0"
-
-    def test_every_azure_cli_process_names_site_ops(self, tmp_workspace, monkeypatch):
         monkeypatch.delenv("AZURE_HTTP_USER_AGENT", raising=False)
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        caller = dict(os.environ)
         executor = AzCliExecutor(workspace=tmp_workspace)
         executor._az_path = "/usr/bin/az"
         completed = subprocess.CompletedProcess([], 0, "{}", "")
@@ -1847,26 +1849,56 @@ class TestAzureCliUserAgent:
         process.stdout = io.StringIO("")
         process.stderr = io.StringIO("")
         popen = MagicMock(return_value=process)
+        recorded = []
+        answers = {
+            ("version", "--output", "json"): '{"azure-cli": "2.87.0"}',
+            ("bicep", "version"): "Bicep CLI version 0.40.2 (abcdef1234)",
+        }
 
+        def compile_driver(argv, **options):
+            recorded.append(options["env"])
+            return subprocess.CompletedProcess(argv, 0, answers[tuple(argv[1:])], "")
+
+        def resource_reader(argv, **options):
+            recorded.append(options["env"])
+            raise OSError("not started")
+
+        class Supervisor:
+            def close(self):
+                pass
+
+        supervisor = "_WindowsJob" if os.name == "nt" else "_PosixProcessGroup"
+        compiler = TemplateCompilationSession(tool_resolver=lambda name: str(tmp_path / name))
         try:
-            with patch("siteops.executor.subprocess.run", return_value=completed) as run, \
-                 patch("siteops.executor.subprocess.Popen", popen), \
-                 patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
-                 patch("siteops.executor.os.killpg", create=True), \
-                 patch("siteops.executor.os.getpgid", create=True):
-                executor._run_az(["deployment", "group", "show"])
-                probe_azure_cli_extension("/usr/bin/az")
-                with executor._arc_proxy("cluster", "rg", "sub") as session:
-                    assert session.kubeconfig is not None
+            with azure_cli_run("aio-install"):
+                with patch("siteops.executor.subprocess.run", return_value=completed) as run, \
+                     patch("siteops.executor.subprocess.Popen", popen), \
+                     patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
+                     patch("siteops.executor.os.killpg", create=True), \
+                     patch("siteops.executor.os.getpgid", create=True):
+                    executor._run_az(["deployment", "group", "show"])
+                    probe_azure_cli_extension("/usr/bin/az")
+                    with executor._arc_proxy("cluster", "rg", "sub") as session:
+                        assert session.kubeconfig is not None
+                with patch("siteops.compilation.subprocess.run", side_effect=compile_driver):
+                    assert compiler.resolve_bicep_compiler().version is not None
+                with patch.object(arm_resources_azure_cli.subprocess, "Popen", resource_reader), \
+                     patch.object(arm_resources_azure_cli, supervisor, Supervisor):
+                    with pytest.raises(ArmResourceError):
+                        arm_resources_azure_cli._run_az(["az", "resource", "show"])
         finally:
             executor.close()
             with _arc_port_lock:
                 _allocated_arc_port_slots.clear()
 
-        environments = [call.kwargs["env"] for call in (*run.call_args_list, *popen.call_args_list)]
-        assert len(environments) == 3
-        assert all(env["AZURE_HTTP_USER_AGENT"] == self.AGENT for env in environments)
-        assert "AZURE_HTTP_USER_AGENT" not in os.environ
+        environments = [
+            call.kwargs["env"] for call in (*run.call_args_list, *popen.call_args_list)
+        ] + recorded
+        assert len(environments) == 6
+        assert {env["AZURE_HTTP_USER_AGENT"] for env in environments} == {
+            f"siteops/{__version__} (ci=github; manifest=aio-install)",
+        }
+        assert dict(os.environ) == caller
 
     @pytest.mark.parametrize("isolated", [False, True], ids=["inherited", "isolated"])
     def test_every_compiler_driver_call_names_site_ops_and_keeps_its_environment(
@@ -1902,6 +1934,31 @@ class TestAzureCliUserAgent:
         ] * 2
         assert dict(os.environ) == caller
         assert options is None or dict(options.environment) == explicit
+
+    def test_an_opt_out_in_the_compiler_environment_adds_nothing(self, tmp_path):
+        from siteops.compilation import BicepCompilationOptions, TemplateCompilationSession
+
+        explicit = {
+            "PATH": os.environ.get("PATH", ""), "AZURE_HTTP_USER_AGENT": "pipeline/1.0",
+            "SITEOPS_TELEMETRY_OPTOUT": "yes",
+        }
+        session = TemplateCompilationSession(
+            tool_resolver=lambda name: str(tmp_path / name),
+            bicep_options=BicepCompilationOptions(environment=tuple(sorted(explicit.items()))),
+        )
+        answers = {
+            ("version", "--output", "json"): '{"azure-cli": "2.87.0"}',
+            ("bicep", "version"): "Bicep CLI version 0.40.2 (abcdef1234)",
+        }
+
+        def run(argv, **options):
+            return subprocess.CompletedProcess(argv, 0, answers[tuple(argv[1:])], "")
+
+        with azure_cli_run("aio-install"), \
+             patch("siteops.compilation.subprocess.run", side_effect=run) as driver:
+            assert session.resolve_bicep_compiler().version is not None
+
+        assert [call.kwargs["env"] for call in driver.call_args_list] == [explicit] * 2
 
 
 class TestExecutionSettingsAreReadWhenUsed:

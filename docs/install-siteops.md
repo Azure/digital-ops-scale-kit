@@ -858,6 +858,48 @@ Uninstalling Site Ops does not authorize deleting shared uv storage, runtimes,
 tooling or approved sources. Diagnostics can contain local paths and
 environment detail. Keep them private and review them before sharing.
 
+## Usage data
+
+Site Ops makes every Azure call through Azure CLI. For each Azure CLI
+process it starts, Site Ops adds this value to `AZURE_HTTP_USER_AGENT`, and
+Azure CLI appends it to the user agent of its Azure requests:
+
+```text
+siteops/<version> (ci=<github|ado|other|none>; manifest=<official Manifest name|other>)
+```
+
+| Value | Meaning |
+|---|---|
+| `siteops/<version>` | The Site Ops version that made the request. |
+| `ci=github` | GitHub Actions runs the command. |
+| `ci=ado` | Azure Pipelines runs the command. |
+| `ci=other` | Another CI system runs the command, because `CI` holds a value other than `0`, `false`, `no` or `off`, or `TEAMCITY_VERSION` is set. |
+| `ci=none` | No recognized CI marker is set. |
+| `manifest=<name>` | You selected a Manifest or an official sample by its exact name, such as `aio-install` or `aio-with-opc-ua`, from a verified official Scale Kit release. |
+| `manifest=other` | Site Ops reports `other` for everything else, including your own Manifests, other publishers' packages, local workspaces, `-w`, explicit paths and names outside `[a-z0-9][a-z0-9-]{0,62}`. |
+
+Nothing else is added: no Site, resource or Manifest names from your
+content, no parameter values, and no paths or identifiers. Site Ops makes no
+extra calls for this data. It travels only with the Azure requests that the
+command already makes. An existing `AZURE_HTTP_USER_AGENT` value is kept,
+with the Site Ops value after it.
+
+To turn this off, set `SITEOPS_TELEMETRY_OPTOUT` to `1`, `true` or `yes`.
+Site Ops then adds nothing and leaves `AZURE_HTTP_USER_AGENT` unchanged.
+
+```bash
+export SITEOPS_TELEMETRY_OPTOUT=1
+```
+
+```powershell
+$env:SITEOPS_TELEMETRY_OPTOUT = "1"
+```
+
+Azure CLI collects its own usage data separately, with its own setting. Turn
+it off with `az config set core.collect_telemetry=no`, as
+[Azure CLI configuration](https://learn.microsoft.com/cli/azure/azure-cli-configuration)
+describes.
+
 ## Common problems
 
 | Symptom | Action |
