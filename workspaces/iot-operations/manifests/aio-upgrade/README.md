@@ -78,7 +78,9 @@ shows a warning that the path was not checked. The check and the extension
 update use the AIO extension at the cluster that hosts the instance, and the
 extension update applies the target that the check decided on and checks it
 again before it changes any extension. A target set only in a parameter file
-of `update-extensions` stops the upgrade before any change. To target an extension version or release train other than the
+of `update-extensions` stops the upgrade before any change, with a message
+that starts `update-extensions would apply AIO`. Set the AIO target on the
+Site, or on the `check-upgrade-path` step in custom content. To target an extension version or release train other than the
 AIO release's, see
 [Pin an extension version or train](../../../../docs/aio-releases.md#pin-an-extension-version-or-train).
 

@@ -14,7 +14,7 @@ Cause: `-w`, `--project`, `--approved-source`, `--trust-policy`,
 Nothing was read.
 
 Fix: Move those options before the command, for example
-`siteops --project ./factory plan aio-install`.
+`siteops --approved-source <source> --project ./factory plan aio-install -l name=<site-name>`.
 
 ### "Manifest not found"
 
@@ -61,17 +61,20 @@ Cause: `plan`, `deploy` or `validate` used `--source` without `--input`,
 `--input-file`, `--site-file` or `--project`. Example Sites inside a release
 are not deployment targets.
 
-Fix: Add `--input "cluster=<cluster-resource-ID>"`, a complete
-`--site-file`, or `--project` with the user's saved Sites.
+Fix: For one cluster, add `--input "cluster=<cluster-resource-ID>"` or a
+complete `--site-file`. For the user's saved Sites, run the command from
+their pinned project instead, with `--approved-source <source> --project "<project>"`
+before the command and without `--source`.
 
 ### "Workspace pin not found"
 
 Cause: The selected project has no `siteops.pin`, and the command named
 neither `--source` nor `-w`.
 
-Fix: Add `--source "<source>@<release>"`, or pin a release with
-`siteops project pin "<project>" --source "<source>@<release>"` after the
-user agrees.
+Fix: For saved Sites, pin a release in the project after the user agrees,
+with `siteops --approved-source <source> project pin "<project>" --release <release>`,
+then rerun the command with `--approved-source <source>` before it. For a
+one-off run, add `--source "<source>@<release>"` instead.
 
 ### "GitHub CLI 2.95 or newer is required"
 

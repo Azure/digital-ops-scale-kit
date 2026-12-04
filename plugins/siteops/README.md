@@ -14,12 +14,19 @@ Deploy AIO to my Arc cluster plant-one.
 |---|---|---|
 | `install-siteops` | Install, update or repair Site Ops from a verified release and enroll the official content source | "Install Site Ops." |
 | `deploy-aio` | Install AIO on one cluster or a fleet, with or without Secret Sync, or enable Secret Sync on an existing instance | "Install AIO with Secret Sync on plant-one." |
-| `upgrade-aio` | Upgrade saved Sites, or one existing instance from its resource ID, to a newer AIO release | "Upgrade plant-one and plant-two to AIO 2610." |
+| `upgrade-aio` | Upgrade saved Sites, or one existing instance from its resource ID, to a newer AIO release | "Upgrade plant-one and plant-two to AIO 2609." |
 | `explore-content` | See what a release can deploy, what a manifest needs and what its plan would change | "What can Site Ops deploy from the latest release?" |
 | `troubleshoot-siteops` | Diagnose a Site Ops error or a failed deployment | "Site Ops says the approved source policy has expired." |
 
 Copilot selects a skill from your request. You can also name one, for
 example "Use deploy-aio to install AIO on plant-one."
+
+`upgrade-aio` upgrades one instance from its resource ID when the Scale Kit
+release you choose offers typed `aio-upgrade` inputs. With v1.0.0b7, the
+skill saves a Site that describes the installation, then upgrades that
+Site. This needs an instance that Site Ops installed, with its Arc cluster
+in the instance's subscription and resource group. The skill supports
+v1.0.0b7 and later.
 
 ## How Copilot keeps deployments safe
 
@@ -51,8 +58,14 @@ does not roll back or delete resources after a failure.
 
 - An existing Kubernetes cluster connected to Azure Arc, with no AIO
   instance in its resource group yet.
-- Permission to deploy to that resource group, including role assignments:
-  Owner, or Contributor plus User Access Administrator.
+- Permission to deploy to that resource group. The deployment identity needs
+  Contributor and Role Based Access Control Administrator at the deployment
+  scope, with a condition that allows only the roles the content assigns.
+  Owner also works.
+  [Assign Azure roles](../../docs/ci-cd-setup.md#3-assign-azure-roles) lists
+  the roles and the condition. With v1.0.0b7, use the role setup in
+  [that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles),
+  because its `aio-install` also assigns Contributor on the schema registry.
 - Azure CLI 2.70 or newer, signed in with `az login`.
 - GitHub CLI 2.95 or newer, without a login. Site Ops uses it to verify
   published content.

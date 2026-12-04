@@ -141,7 +141,15 @@ parameters:
       issuerKind: ClusterIssuer
       configMapName: "<existing-trust-bundle-configmap>"
       configMapKey: "<certificate-key>"
+properties:
+  deployOptions:
+    enableCertManager: false
 ```
+
+Set `enableCertManager: false` when you installed cert-manager yourself, as
+Microsoft's
+[bring your own issuer](https://learn.microsoft.com/azure/iot-operations/deploy-iot-ops/howto-bring-your-own-issuer)
+guide does.
 
 `trustConfig` is a Site parameter, not a typed input. To use it on the guided
 route, save the Site as the next paragraph describes. Replacing the OPC UA
@@ -186,17 +194,11 @@ executing a saved copy of that preview.
 Installation can create or update Arc extensions, the AIO instance and
 children, a custom location, an ADR namespace, Schema Registry storage and
 role assignments. Optional capabilities add their own resources.
-Deployment can incur Azure charges and needs permission to create role assignments at
-the applicable scope, commonly Contributor plus Role Based Access Control
-Administrator with a condition that allows only the roles the content assigns.
-See [Assign Azure roles](../../../../docs/ci-cd-setup.md#3-assign-azure-roles).
-Set `parameters.skipSchemaRegistryRoleAssignment: true`, or the typed
-`skipSchemaRegistryRoleAssignment` input, only when the AIO extension identity
-already has Azure Device Registry Administrator, or an equivalent role, on the
-schema registry. The content then assigns the AIO extension no role on the
-schema registry. The schema registry's own Storage Blob Data Contributor
-grant on its storage account is still assigned. See
-[schema registry role](../../../../docs/migrating.md#schema-registry-role).
+Deployment can incur Azure charges. The deployment identity needs Contributor
+and Role Based Access Control Administrator at the deployment scope, with a
+condition that allows only the roles the content assigns. Owner also works.
+See [Assign Azure roles](../../../../docs/ci-cd-setup.md#3-assign-azure-roles)
+and [schema registry role](#schema-registry-role).
 
 An executable plan establishes local preparation, not Azure authorization
 or cluster readiness. Deployment success reports provider operations.
@@ -206,6 +208,40 @@ functional procedure.
 For a small workload, use [basic routing](../../samples/resource-set-basic/README.md)
 on the same Site. Its guide explains the `catalog-basic` route and reuse of a
 differently named existing instance.
+
+### Schema registry role
+
+Installation gives the AIO extension the Azure Device Registry Administrator
+role (`12675fd7-7f59-493f-9201-f7944860a2f1`) on the schema registry. Set
+`parameters.skipSchemaRegistryRoleAssignment: true`, or the typed
+`skipSchemaRegistryRoleAssignment` input, only when the AIO extension identity
+already has Azure Device Registry Administrator, or an equivalent role, on the
+schema registry, such as when installation fails with `RoleAssignmentExists`.
+The content then assigns the AIO extension no role on the schema registry.
+The schema registry's own Storage Blob Data Contributor grant on its storage
+account is still assigned.
+
+Installations from v1.0.0b7 and earlier gave the AIO extension Contributor
+on the schema registry instead, and `aio-upgrade` changes neither role. To
+replace Contributor, first give the extension the narrower role. Running
+installation again without the option adds it. Before you do, set
+`properties.aioRelease` to the AIO release the instance runs, or pass
+`--input aioRelease=<release>`, because installation applies the selected
+release's extension versions without checking the upgrade path. Installation
+can also replace extension settings, as
+[Arc extension settings](#arc-extension-settings) explains.
+
+Then an administrator confirms that the extension has Azure Device Registry
+Administrator, or another grant with the same access, at the schema
+registry, and that a new assignment has had time to take effect, before
+removing Contributor:
+
+```bash
+az k8s-extension show --cluster-type connectedClusters --cluster-name "<cluster>" --resource-group "<resource-group>" --name "<AIO-extension-name>" --query identity.principalId -o tsv
+az role assignment list --assignee "<AIO-extension-principal-ID>" --scope "<schema-registry-resource-ID>" --role "12675fd7-7f59-493f-9201-f7944860a2f1" --query "[].id" -o tsv
+az role assignment list --assignee "<AIO-extension-principal-ID>" --scope "<schema-registry-resource-ID>" --role "b24988ac-6180-42a0-ab88-20f7382dd24c" --query "[].id" -o tsv
+az role assignment delete --ids "<Contributor-role-assignment-ID>"
+```
 
 ## Removal
 

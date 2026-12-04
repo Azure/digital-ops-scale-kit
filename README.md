@@ -63,8 +63,11 @@ Before you start, have:
 
 This quickstart uses the recommended release,
 [v1.0.0b7](https://github.com/Azure/digital-ops-scale-kit/releases/tag/v1.0.0b7),
-a beta that includes Site Ops. Its release page has ready-to-copy install and
-deploy commands under **Install Site Ops** and **Workspace content**. To use
+a beta that includes Site Ops. For guides that match this release, use its
+[README at the release tag](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/README.md#quick-start),
+because links on this page open the guides on the main branch. The release
+page has install and deploy commands ready to copy under **Install Site Ops**
+and **Workspace content**. To use
 the commands below instead, replace `<release>` with that tag. Run them from
 your home directory or another directory that only you can change.
 

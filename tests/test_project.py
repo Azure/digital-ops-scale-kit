@@ -185,7 +185,7 @@ def test_project_show_without_a_pin_suggests_only_project_pin(tmp_path, monkeypa
     assert stopped.value.code == 1
     assert capsys.readouterr().err == (
         "Error: Workspace pin not found. Create one with "
-        "`siteops project pin DIRECTORY --source SOURCE@RELEASE`.\n"
+        "`siteops --approved-source NAME project pin DIRECTORY --release RELEASE`.\n"
     )
 
 

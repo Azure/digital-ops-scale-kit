@@ -70,7 +70,7 @@ executable preparation without deployment. Bare `validate` remains a
 structural check for library manifests that select no Sites. It also supports
 `--output json --projection publishable`, with its own
 [ValidationResult](run-output.md#validate-a-manifest).
-The [migration guide](migrating.md) lists replaced preview options.
+The [upgrade guide](migrating.md#removed-options) lists replaced preview options.
 
 A library manifest that selects no Sites can be checked with `validate`.
 Pass a selector to plan that library against specific Sites.

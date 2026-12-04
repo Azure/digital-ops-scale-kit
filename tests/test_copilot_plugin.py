@@ -14,7 +14,7 @@ import yaml
 
 from siteops import cli
 from siteops.guided_inputs import load_contract
-from tests.test_consumer_compatibility import RELEASE_COMMIT, _tagged_commit
+from tests.test_consumer_compatibility import RELEASE, RELEASE_COMMIT, _tagged_commit
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins" / "siteops"
@@ -88,7 +88,11 @@ def _slug(heading):
 
 
 def _anchors(path):
-    text = re.sub(r"```.*?```", "", path.read_text(encoding="utf-8"), flags=re.DOTALL)
+    return _heading_anchors(path.read_text(encoding="utf-8"))
+
+
+def _heading_anchors(text):
+    text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
     return {_slug(match) for match in re.findall(r"^#{1,6} (.+)$", text, re.MULTILINE)}
 
 
@@ -401,7 +405,18 @@ def test_readme_lists_every_skill_and_the_marketplace_install():
 
 @pytest.mark.parametrize("document", _plugin_documents(), ids=lambda path: path.relative_to(PLUGIN).as_posix())
 def test_plugin_links_resolve(document):
+    released = f"{REPOSITORY_URL}/blob/{RELEASE}/"
     for link in _links(document):
+        if link.startswith(released):
+            # Guidance that differs for the compatibility release links that release's own page.
+            path, _, anchor = link.removeprefix(released).partition("#")
+            shown = subprocess.run(
+                ["git", "-C", str(ROOT), "show", f"{_tagged_commit()}:{path}"],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            assert shown.returncode == 0, f"{document.name} links to a path missing at {RELEASE}: {link}"
+            assert not anchor or anchor in _heading_anchors(shown.stdout), f"{document.name}: {link}"
+            continue
         if link.startswith(REPOSITORY_URL):
             match = re.fullmatch(
                 re.escape(REPOSITORY_URL) + r"(?:/(?:blob|tree)/main/([^#]+))?(?:#(.+))?", link,
@@ -440,6 +455,17 @@ def test_skill_commands_parse_with_the_current_cli(monkeypatch, command):
     # --version prints and exits successfully during parsing. A usage error exits with 2.
     if stopped.type is SystemExit:
         assert stopped.value.code == 0
+
+
+def test_saved_sites_deploy_from_the_pinned_project():
+    """A project's Sites use the release its pin selects. A direct --source is for one Site or a one-off run."""
+    for command in _siteops_commands():
+        argv = _argv(command)
+        if "--project" not in argv:
+            continue
+        assert "--source" not in argv, command
+        if {"inputs", "plan", "deploy", "browse"} & set(argv):
+            assert "--approved-source" in argv, command
 
 
 def _without(command, verb):

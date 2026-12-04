@@ -19,8 +19,9 @@ and `--source`, `--offline-content`, `-l`, `--site-file`, `--input` and
 `--input-file` after it. Leave out the options the named command does not
 accept: `--yes`, which only `deploy` accepts, and for `validate` also `-p` and
 `--describe`. For example, after
-`siteops --project ops deploy aio-install -l site=munich --yes` reports a
-preparation diagnostic, run `siteops --project ops plan aio-install -l site=munich`.
+`siteops --approved-source official --project ops deploy aio-install -l site=munich --yes`
+reports a preparation diagnostic, run
+`siteops --approved-source official --project ops plan aio-install -l site=munich`.
 
 In CI, request `--output json --projection publishable`. Validation emits a
 `ValidationResult`. Planning and deployment retain their own document kinds and
@@ -40,14 +41,14 @@ local plain output retains detailed errors.
 ## content.duplicate-key
 
 Merge repeated YAML or JSON mapping entries, or rename one. The public diagnostic
-does not name the key. See [duplicate keys](migrating.md#every-file-siteops-reads).
+does not name the key. See [duplicate keys](migrating.md#duplicate-keys).
 
 ## content.unknown-field
 
 Use a supported field in its correct container. A Site's operator metadata belongs
 in `labels` or `properties`. That advice does not apply to Manifest fields.
 Unknown authored names are not published.
-See [Site fields](migrating.md#site-files).
+See [Site fields](site-configuration.md#what-a-site-file-is-checked-against).
 
 ## content.site-selector-misplaced
 
@@ -59,7 +60,7 @@ deprecated Manifest alias. Renaming a Site field alone does not repair it.
 ## content.invalid-type
 
 Use the type required by the configuration schema. Quote labels and other fields
-that must be text. See [Site fields](migrating.md#site-files).
+that must be text. See [Site fields](site-configuration.md#what-a-site-file-is-checked-against).
 
 ## content.required-value-empty
 
@@ -86,12 +87,12 @@ See [resource sets](migrating.md#resource-sets).
 ## content.condition-invalid
 
 Use a supported `when` expression. Omit `when` or use `null` for an unconditional
-operation. See [empty conditions](migrating.md#empty-conditions).
+operation. See [conditions](manifest-reference.md#supported-syntax).
 
 ## content.path-invalid
 
 Keep dynamic paths within the workspace. Use HTTPS where remote inputs are
-permitted. See [parameter file selection](migrating.md#parameter-file-selection).
+permitted. See [dynamic parameter paths](parameter-resolution.md#dynamic-parameter-paths).
 
 ## content.file-missing
 
@@ -435,8 +436,7 @@ project's pin with `siteops project show`, the approved source with
 number from 1 to 999999999, and an operation in the deployment reads it.
 `deploy` checks these settings before it submits anything, so nothing was
 submitted. The error on stderr names the variable and its default. Correct the
-value, or unset it to use the default. See
-[execution settings](migrating.md#execution-settings).
+value, or unset it to use the default.
 
 ## provider.subscription-not-visible
 
