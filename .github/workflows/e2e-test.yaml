@@ -13,6 +13,10 @@
 #                           resources created during this run (delta vs. the
 #                           pre-run RG snapshot) are deleted. Requires
 #                           RG-level Owner on the SP.
+#   - pool:                 With an empty `resource-group` and the
+#                           E2E_SITE_RESOURCE_GROUPS secret set, each cell runs
+#                           as a persistent run on the pool member assigned to
+#                           its attempt and holds that member's lock.
 #
 # The E2E site itself is rendered at runtime via scripts/render-e2e-site.py
 # into $RUNNER_TEMP/e2e-sites/ and picked up by the orchestrator through
@@ -21,8 +25,9 @@
 # Release acceptance runs the three single Site cases and the two Site fleet
 # for one exact candidate in parallel. Each scenario selects ephemeral or
 # persistent groups from its own environment secret. Ephemeral Site cases run
-# in parallel, each in a new group named for its run attempt. Persistent Site
-# cases share the E2E_SITE_RESOURCE_GROUP group and run one after another.
+# in parallel, each in a new group named for its run attempt. Pool Site cases
+# run in parallel, one per member. Otherwise persistent Site cases share the
+# E2E_SITE_RESOURCE_GROUP group and run one after another.
 # A failed Site case can be rerun alone. The fleet reruns as a unit.
 
 name: E2E Tests
@@ -49,7 +54,7 @@ on:
         type: string
         default: "eastus2"
       resource-group:
-        description: Pre-existing RG (persistent mode). Empty = ephemeral mode.
+        description: Pre-existing RG (persistent mode). Empty selects the E2E_SITE_RESOURCE_GROUPS pool when it is set, otherwise ephemeral mode.
         type: string
         default: ""
       cluster-name:
@@ -158,9 +163,10 @@ jobs:
 
   fleet:
     name: Fleet
-    # Release acceptance starts the fleet only after the Site case inputs are also admitted.
-    needs: [fleet-request, prep]
-    if: ${{ !cancelled() && needs.fleet-request.result == 'success' && (inputs.scenario == 'fleet' || (inputs.scenario == 'release-acceptance' && needs.prep.result == 'success')) }}
+    # Release acceptance starts the fleet only after the Site case inputs and resource groups are also admitted.
+    # Standalone fleet runs do not select Site groups.
+    needs: [fleet-request, prep, site-groups]
+    if: ${{ !cancelled() && needs.fleet-request.result == 'success' && (inputs.scenario == 'fleet' || (inputs.scenario == 'release-acceptance' && needs.prep.result == 'success' && needs.site-groups.result == 'success')) }}
     uses: ./.github/workflows/_fleet-acceptance.yaml
     permissions:
       contents: read
@@ -177,6 +183,7 @@ jobs:
       CUSTOM_LOCATIONS_OID: ${{ secrets.CUSTOM_LOCATIONS_OID }}
       E2E_FLEET_RESOURCE_GROUPS: ${{ secrets.E2E_FLEET_RESOURCE_GROUPS }}
       E2E_SITE_RESOURCE_GROUP: ${{ secrets.E2E_SITE_RESOURCE_GROUP }}
+      E2E_SITE_RESOURCE_GROUPS: ${{ secrets.E2E_SITE_RESOURCE_GROUPS }}
 
   fleet-cleanup:
     name: Owned resource reconciliation
@@ -199,6 +206,7 @@ jobs:
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       E2E_SITE_RESOURCE_GROUP: ${{ secrets.E2E_SITE_RESOURCE_GROUP }}
       E2E_FLEET_RESOURCE_GROUPS: ${{ secrets.E2E_FLEET_RESOURCE_GROUPS }}
+      E2E_SITE_RESOURCE_GROUPS: ${{ secrets.E2E_SITE_RESOURCE_GROUPS }}
 
   windows-installer-preflight:
     if: inputs.scenario == 'windows-installer-preflight'
@@ -409,6 +417,11 @@ jobs:
               sys.exit("Workflow target inputs must be text.")
           rg_in = output_token(rg_in.strip(), "resource-group")
           cl_in = output_token(cl_in.strip(), "cluster-name")
+          # Both names reach Azure Resource Manager request paths, so a path separator, query,
+          # fragment, escape or dot segment could address a resource outside the locked group.
+          for value, label in ((rg_in, "resource-group"), (cl_in, "cluster-name")):
+              if value in {".", ".."} or any(character in "/\\?#%" for character in value):
+                  sys.exit(f"{label} must be one resource name, without / \\ ? # or %.")
           upgrade_to = output_token(
               os.environ["INPUT_UPGRADE_TO"].strip(), "upgrade-to", maximum=64,
           )
@@ -648,11 +661,12 @@ jobs:
           print(f"rg_key={rg_key}")
           PY
 
-  # Persistent Site cases share one group, so the matrix must know the mode
-  # before it starts. Only the mode and a hash of the group leave this job.
+  # The matrix must know each cell's group mode and lock before it starts. Only
+  # modes and hashes of group names leave this job, never the names.
   site-groups:
     name: Select Site case resource groups
-    if: inputs.candidate != '' && (inputs.scenario == 'aio' || inputs.scenario == 'release-acceptance')
+    needs: prep
+    if: ${{ !cancelled() && needs.prep.result == 'success' && (inputs.scenario == 'aio' || inputs.scenario == 'release-acceptance') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: ${{ inputs.environment }}
@@ -661,34 +675,81 @@ jobs:
       groups: ${{ steps.groups.outputs.groups }}
       rg-key: ${{ steps.groups.outputs.rg_key }}
       max-parallel: ${{ steps.groups.outputs.max_parallel }}
+      pool: ${{ steps.groups.outputs.pool }}
+      members: ${{ steps.groups.outputs.members }}
     steps:
-      - name: Select ephemeral or persistent Site groups
+      - name: Select ephemeral, persistent or pool Site groups
         id: groups
         shell: python
         env:
           SITE_GROUP: ${{ secrets.E2E_SITE_RESOURCE_GROUP }}
           FLEET_GROUPS: ${{ secrets.E2E_FLEET_RESOURCE_GROUPS }}
+          POOL_GROUPS: ${{ secrets.E2E_SITE_RESOURCE_GROUPS }}
+          CANDIDATE_MODE: ${{ needs.prep.outputs.candidate-mode }}
+          VERSIONS: ${{ needs.prep.outputs.versions }}
+          SECRET_SYNC_MODES: ${{ needs.prep.outputs.secret-sync-modes }}
+          OPCUA_MODES: ${{ needs.prep.outputs.opcua-modes }}
+          MAX_PARALLEL: ${{ needs.prep.outputs.max-parallel }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          import hashlib, os, re
+          import hashlib, json, os, re
           name = re.compile(r"[A-Za-z0-9._()-]{0,89}[A-Za-z0-9_()-]")
-          site, fleet = os.environ["SITE_GROUP"], os.environ["FLEET_GROUPS"]
-          if site and name.fullmatch(site) is None:
+
+          def key(group):
+              return hashlib.sha256(group.casefold().encode("utf-8")).hexdigest()
+
+          site, fleet, pool = os.environ["SITE_GROUP"], os.environ["FLEET_GROUPS"], os.environ["POOL_GROUPS"]
+          candidate = os.environ["CANDIDATE_MODE"] == "true"
+          members = pool.split(",") if pool else []
+          if (candidate or members) and site and name.fullmatch(site) is None:
               raise SystemExit("E2E_SITE_RESOURCE_GROUP must name one resource group.")
-          if site and site.casefold() in {value.casefold() for value in fleet.split(",")}:
-              raise SystemExit("The single Site group must differ from both fleet groups.")
-          # The persistent key matches persistent E2E for the same group, so both serialize.
-          key = ("persistent-" + hashlib.sha256(site.casefold().encode("utf-8")).hexdigest()
-                 if site else "ephemeral-" + os.environ["RUN_ID"])
-          mode = "persistent" if site else "ephemeral"
+          if any(name.fullmatch(member) is None for member in members):
+              raise SystemExit("E2E_SITE_RESOURCE_GROUPS must name resource groups separated by commas.")
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
+              development = str(json.load(stream).get("inputs", {}).get("resource-group", "")).strip()
+          if members:
+              # Each group serves one assignment, so no two runs can share it through different roles.
+              assigned = [*members, *filter(None, [site, development]), *filter(None, fleet.split(","))]
+              if len({group.casefold() for group in assigned}) != len(assigned):
+                  raise SystemExit(
+                      "The pool members, the single Site group, the fleet groups and the resource-group input "
+                      "must all name different resource groups."
+                  )
+          elif {group.casefold() for group in (site, development) if group} & {
+              value.casefold() for value in fleet.split(",") if value
+          }:
+              # Fleet groups serve only fleet runs, whose lock differs from the Site case lock. Without a
+              # pool, a resource-group input may still name the single Site group.
+              raise SystemExit(
+                  "Fleet groups serve only fleet runs, so the single Site group and the resource-group input "
+                  "must differ from both fleet groups."
+              )
+          values = {}
+          if members and not development:
+              # Each retry of a cell takes the next member, so a rerun lands on another group.
+              cells = [f"{release}|{mode}|{opcua}" for release in json.loads(os.environ["VERSIONS"])
+                       for mode in json.loads(os.environ["SECRET_SYNC_MODES"])
+                       for opcua in json.loads(os.environ["OPCUA_MODES"])]
+              assignments = {
+                  cell: {str(attempt): key(members[(index + attempt - 1) % len(members)]) for attempt in range(1, 11)}
+                  for index, cell in enumerate(cells)
+              }
+              values = {"groups": "persistent", "pool": "true", "members": json.dumps(assignments, separators=(",", ":")),
+                        "max_parallel": str(min(len(members), int(os.environ["MAX_PARALLEL"])))}
+          elif candidate:
+              # The persistent key matches persistent E2E for the same group, so both serialize.
+              values = {"groups": "persistent" if site else "ephemeral",
+                        "rg_key": f"persistent-{key(site)}" if site else "ephemeral-" + os.environ["RUN_ID"],
+                        "max_parallel": "1" if site else "3"}
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"groups={mode}\nrg_key={key}\nmax_parallel={1 if site else 3}\n")
+              output.writelines(f"{field}={value}\n" for field, value in values.items())
+          mode = "pool" if values.get("pool") else values.get("groups", "requested")
           print(f"Site cases use {mode} resource groups.")
 
   e2e:
     name: ${{ needs.prep.outputs.candidate-mode == 'true' && format('Site case ({0})', fromJSON('{"disabled":"site-aio","enabled":"site-combined","existing":"site-existing-secretsync"}')[matrix.secret-sync-mode]) || format('e2e ({0}, {1}{2})', matrix.aio-release, matrix.secret-sync-mode, matrix.opcua-mode == 'Disabled' && ', OPC UA Disabled' || '') }}
     needs: [prep, site-groups]
-    if: ${{ !cancelled() && needs.prep.result == 'success' && (needs.prep.outputs.candidate-mode != 'true' || needs.site-groups.result == 'success') }}
+    if: ${{ !cancelled() && needs.prep.result == 'success' && needs.site-groups.result == 'success' }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     permissions:
@@ -706,8 +767,12 @@ jobs:
       # Ephemeral: rg_key is per-run and the release suffix distinguishes
       # cells, so matrix fan-out runs in parallel.
       # Candidate cases take both values from site-groups.
-      group: e2e-${{ needs.site-groups.outputs.rg-key || needs.prep.outputs.rg-key }}${{ (needs.prep.outputs.persistent == 'true' || needs.site-groups.outputs.groups == 'persistent') && '-persistent' || format('-{0}-secretsync-{1}-opcua-{2}', matrix.aio-release, matrix.secret-sync-mode, matrix.opcua-mode) }}
+      # Pool: each cell takes the lock of the member assigned to its attempt,
+      # the same lock as a persistent run on that group, and holds it through cleanup.
+      # `queue: max` keeps every waiting cell queued rather than cancelling a pending one.
+      group: e2e-${{ needs.site-groups.outputs.pool == 'true' && format('persistent-{0}', fromJSON(needs.site-groups.outputs.members)[format('{0}|{1}|{2}', matrix.aio-release, matrix.secret-sync-mode, matrix.opcua-mode)][github.run_attempt]) || needs.site-groups.outputs.rg-key || needs.prep.outputs.rg-key }}${{ (needs.prep.outputs.persistent == 'true' || needs.site-groups.outputs.groups == 'persistent') && '-persistent' || format('-{0}-secretsync-{1}-opcua-{2}', matrix.aio-release, matrix.secret-sync-mode, matrix.opcua-mode) }}
       cancel-in-progress: false
+      queue: max
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(needs.site-groups.outputs.max-parallel || needs.prep.outputs.max-parallel) }}
@@ -716,7 +781,9 @@ jobs:
         secret-sync-mode: ${{ fromJSON(needs.prep.outputs.secret-sync-modes) }}
         opcua-mode: ${{ fromJSON(needs.prep.outputs.opcua-modes) }}
     env:
-      PERSISTENT_RG: ${{ needs.prep.outputs.persistent }}
+      # A source cell on a pool member runs as a persistent run on that group.
+      PERSISTENT_RG: ${{ (needs.prep.outputs.persistent == 'true' || (needs.site-groups.outputs.pool == 'true' && needs.prep.outputs.candidate-mode != 'true')) && 'true' || 'false' }}
+      POOL_MEMBER_SHA: ${{ needs.site-groups.outputs.pool == 'true' && fromJSON(needs.site-groups.outputs.members)[format('{0}|{1}|{2}', matrix.aio-release, matrix.secret-sync-mode, matrix.opcua-mode)][github.run_attempt] || '' }}
       PUBLISHED_JOURNEY: ${{ needs.prep.outputs.published-journey }}
       E2E_SECRET_SYNC_STEPS: ${{ needs.prep.outputs.secret-sync-steps }}
       CANDIDATE_MODE: ${{ needs.prep.outputs.candidate-mode }}
@@ -773,6 +840,41 @@ jobs:
               for name, value in values.items():
                   print(f"{name}={value}", file=output)
           PY
+
+      # The clock starts when the runner set up the job, so each later cutoff leaves teardown its window.
+      - name: Start the job clock
+        id: clock
+        shell: bash
+        env:
+          JOB_TIMEOUT_MINUTES: ${{ (inputs.keep-cluster-alive-minutes > 0 || inputs.upgrade-to != '') && 360 || (needs.prep.outputs.candidate-mode == 'true' && 240 || 180) }}
+        run: |
+          set -euo pipefail
+          now=$(date +%s)
+          # The runner writes the event file while it sets up the job, before the first step.
+          started=$(stat -c %Y "$GITHUB_EVENT_PATH")
+          (( started <= now )) || started=$now
+          echo "started=$started" >> "$GITHUB_OUTPUT"
+          # Work before teardown stops 40 minutes before the job limit.
+          echo "E2E_PRE_TEARDOWN_DEADLINE=$(( started + JOB_TIMEOUT_MINUTES * 60 - 2400 ))" >> "$GITHUB_ENV"
+
+      # The cell knows its member only by hash, so the name stays in the environment secret.
+      - name: Select the pool member
+        if: needs.site-groups.outputs.pool == 'true'
+        shell: python
+        env:
+          POOL_GROUPS: ${{ secrets.E2E_SITE_RESOURCE_GROUPS }}
+        run: |
+          import hashlib, os
+          member = os.environ["POOL_MEMBER_SHA"]
+          names = [name for name in os.environ["POOL_GROUPS"].split(",")
+                   if hashlib.sha256(name.casefold().encode("utf-8")).hexdigest() == member]
+          if len(names) != 1:
+              raise SystemExit("This attempt has no member of E2E_SITE_RESOURCE_GROUPS. A cell runs at most 10 attempts.")
+          # Workflow commands decode percent sequences before registering masks.
+          print("::add-mask::" + names[0].replace("%", "%25"), flush=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
+              stream.write(f"E2E_POOL_MEMBER={names[0]}\n")
+          print("The cell runs on its assigned pool member.")
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -894,14 +996,13 @@ jobs:
             RESOURCE_SUFFIX="${RESOURCE_SUFFIX}-opcua-off"
           fi
           # Candidate cases use the masked names owned by their run attempt.
-          RG="${RG_IN:-${FLEET_RESOURCE_GROUP:-rg-e2e-$LONG_SUFFIX}}"
+          RG="${RG_IN:-${FLEET_RESOURCE_GROUP:-${E2E_POOL_MEMBER:-rg-e2e-$LONG_SUFFIX}}}"
           CL="${CL_IN:-${FLEET_CLUSTER_NAME:-e2e-$RESOURCE_SUFFIX}}"
           SN="e2e-$RESOURCE_SUFFIX"
           echo "::add-mask::$SN"
           echo "rg=$RG" >> "$GITHUB_OUTPUT"
           echo "cluster=$CL" >> "$GITHUB_OUTPUT"
           echo "site_name=$SN" >> "$GITHUB_OUTPUT"
-          echo "job_start_epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/setup-published-siteops
         if: needs.prep.outputs.published-mode == 'true' && env.CANDIDATE_MODE != 'true'
@@ -1124,7 +1225,11 @@ jobs:
           set -euo pipefail
           umask 077
           root="$RUNNER_TEMP/fleet"
-          "$FLEET_PYTHON" -B scripts/manage-release-fleet.py preflight --kind site --slot "$SLOT" \
+          baseline=()
+          if [[ -n "${E2E_POOL_MEMBER:-}" ]]; then
+            baseline=(--baseline)
+          fi
+          "$FLEET_PYTHON" -B scripts/manage-release-fleet.py preflight --kind site --slot "$SLOT" "${baseline[@]}" \
             --admission "$root/admission/receipt.json" --expected-admission-sha "$ADMISSION_SHA" \
             --allocation-state "$root/allocation.json" \
             --private-logs "$root/preflight-private" --output "$root/ownership.json"
@@ -1143,7 +1248,7 @@ jobs:
 
       - name: Prepare the Site resource group
         if: env.CANDIDATE_MODE == 'true'
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           ADMISSION_SHA: ${{ steps.select.outputs.admission-sha }}
           OWNERSHIP_SHA: ${{ steps.site-preflight.outputs.ownership-sha }}
@@ -1161,23 +1266,52 @@ jobs:
 
       - name: Snapshot RG resources (persistent mode)
         if: env.PERSISTENT_RG == 'true' || env.CANDIDATE_MODE == 'true'
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           RG: "${{ steps.names.outputs.rg }}"
         # Snapshot BEFORE any Azure-side creation (connect-arc, AIO deploy,
         # etc.) so every resource this run creates is in the teardown delta.
         # This keeps resources created by the run inside the teardown delta.
-        # Atomic write guards against a truncated snapshot.
         run: |
           set -euo pipefail
           umask 077
           mkdir -p "$RUNNER_TEMP/e2e-teardown"
-          TMP="$RUNNER_TEMP/e2e-teardown/pre-ids.txt.partial"
-          if ! az resource list -g "$RG" --query "[].id" -o tsv \
-            > "$TMP" 2> "$RUNNER_TEMP/e2e-teardown/snapshot.err"; then
+          # A pool member may hold only resources the operator tagged as its baseline, and no
+          # deployment that may still run. The harness never writes that tag, so leftovers from an
+          # earlier run keep it refused. Deployments are checked first, and one listing gives both
+          # the baseline check and the snapshot, so nothing created in between counts as pre-existing.
+          POOL_MEMBER=false
+          if [[ -n "${E2E_POOL_MEMBER:-}" && "$CANDIDATE_MODE" != "true" ]]; then
+            POOL_MEMBER=true
+            # A state outside the terminal ones, in any spelling, or no state at all may still change the group.
+            if ! STATES=$(az deployment group list -g "$RG" -o tsv \
+              --query "[].[properties.provisioningState || 'none']" \
+              2> "$RUNNER_TEMP/e2e-teardown/deployments.err"); then
+              echo "::error::The deployments of the pool member could not be checked."
+              exit 1
+            fi
+            RUNNING=$(printf '%s' "$STATES" | awk '{ state = tolower($0) }
+              state != "succeeded" && state != "failed" && state != "canceled" { running++ }
+              END { print running + 0 }')
+            if [[ "$RUNNING" != "0" ]]; then
+              echo "::error::The pool member has a deployment that is running or in an unknown state, so it is refused until it ends."
+              exit 1
+            fi
+          fi
+          LISTING="$RUNNER_TEMP/e2e-teardown/listing.tsv"
+          if ! az resource list -g "$RG" -o tsv \
+            --query "[].[id, tags.\"siteops-e2e-baseline\" || '']" \
+            > "$LISTING" 2> "$RUNNER_TEMP/e2e-teardown/snapshot.err"; then
             echo "::error::The selected resource group snapshot could not be captured."
             exit 1
           fi
+          if [[ "$POOL_MEMBER" == "true" ]] && awk -F '\t' '$2 != "true" { found = 1 } END { exit !found }' "$LISTING"; then
+            echo "::error::The pool member holds resources outside its baseline, so it is refused until they are removed."
+            exit 1
+          fi
+          # Atomic write guards against a truncated snapshot.
+          TMP="$RUNNER_TEMP/e2e-teardown/pre-ids.txt.partial"
+          cut -f 1 "$LISTING" > "$TMP"
           mv "$TMP" "$RUNNER_TEMP/e2e-teardown/pre-ids.txt"
           count=$(wc -l < "$RUNNER_TEMP/e2e-teardown/pre-ids.txt")
           echo "Snapshot: $count pre-existing resource(s) will be preserved."
@@ -1185,7 +1319,7 @@ jobs:
       - name: Create resource group (ephemeral mode)
         id: create-rg
         if: env.PERSISTENT_RG != 'true' && env.CANDIDATE_MODE != 'true'
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           RG: ${{ steps.names.outputs.rg }}
           LOCATION: ${{ inputs.location }}
@@ -1212,7 +1346,7 @@ jobs:
 
       - name: Resolve E2E_LOCATION
         id: loc
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           AUTO_LOC: ${{ inputs.location }}
           RG: ${{ steps.names.outputs.rg }}
@@ -1230,7 +1364,7 @@ jobs:
 
       - name: Render and plan the published-package operator Site
         if: needs.prep.outputs.published-mode == 'true' && needs.prep.outputs.published-journey == 'configured'
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           E2E_SITE_NAME: ${{ steps.names.outputs.site_name }}
           E2E_SUBSCRIPTION: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
@@ -1319,7 +1453,7 @@ jobs:
 
       - name: Preflight Arc cluster name is unused (persistent mode)
         if: env.PERSISTENT_RG == 'true'
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           RG: ${{ steps.names.outputs.rg }}
           CLUSTER: ${{ steps.names.outputs.cluster }}
@@ -1343,7 +1477,14 @@ jobs:
             exit 1
           fi
 
+      # From the first Azure write to the tests, each step stops at the pre-teardown deadline. A composite
+      # action takes its limit from the minutes left, so it also ends by the deadline.
+      - name: Bound the Arc connection by the pre-teardown deadline
+        id: arc-budget
+        run: bash scripts/minutes-before-teardown.sh 25
+
       - uses: ./.github/actions/connect-arc
+        timeout-minutes: ${{ fromJSON(steps.arc-budget.outputs.minutes) }}
         with:
           cluster-name: ${{ steps.names.outputs.cluster }}
           resource-group: ${{ steps.names.outputs.rg }}
@@ -1358,7 +1499,7 @@ jobs:
         id: guided
         if: needs.prep.outputs.published-mode == 'true' && needs.prep.outputs.published-journey == 'guided'
         timeout-minutes: 20
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           E2E_SITE_NAME: ${{ steps.names.outputs.site_name }}
           E2E_SUBSCRIPTION: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
@@ -1561,7 +1702,7 @@ jobs:
         id: routes
         if: needs.prep.outputs.published-mode == 'true' && needs.prep.outputs.published-journey == 'guided' && matrix.secret-sync-mode == 'disabled'
         timeout-minutes: 20
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           E2E_SITE_NAME: ${{ steps.names.outputs.site_name }}
           E2E_SUBSCRIPTION: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
@@ -1737,7 +1878,7 @@ jobs:
       - name: Check for kubectl manifest steps
         id: rbac-check
         if: needs.prep.outputs.published-mode != 'true'
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         # Any `type: kubectl` step in the workspace will dispatch through the
         # Arc proxy and need namespace RBAC for the workflow SP. Skip the
         # binding when no such step exists. Walks manifests/ and samples/
@@ -1752,7 +1893,7 @@ jobs:
 
       - name: Grant SP namespace-admin on azure-iot-operations (e2e bootstrap)
         if: steps.rbac-check.outputs.needed == 'true'
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_OID: ${{ secrets.AZURE_CLIENT_OID }}
@@ -1786,7 +1927,7 @@ jobs:
 
       - name: Grant debug user cluster-admin on k3s (Arc proxy access)
         if: env.DEBUG_USER_OID != '' && env.CANDIDATE_MODE != 'true'
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         # Bind a human user (or group) to cluster-admin so they can inspect
         # the k3s cluster via `az connectedk8s proxy`. Cluster-admin is
         # appropriate for live debugging because the cluster is ephemeral. Set the
@@ -1798,14 +1939,20 @@ jobs:
             --user="$DEBUG_USER_OID" \
             --dry-run=client -o yaml | kubectl apply -f -
 
+      - name: Bound the engine setup by the pre-teardown deadline
+        id: setup-budget
+        if: needs.prep.outputs.published-mode != 'true'
+        run: bash scripts/minutes-before-teardown.sh 15
+
       - uses: ./.github/actions/setup-siteops
         if: needs.prep.outputs.published-mode != 'true'
+        timeout-minutes: ${{ fromJSON(steps.setup-budget.outputs.minutes) }}
         with:
           install-dev: "true"
 
       - name: Render E2E site
         if: needs.prep.outputs.published-mode != 'true'
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           E2E_SITE_NAME: ${{ steps.names.outputs.site_name }}
           E2E_SUBSCRIPTION: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
@@ -1847,27 +1994,39 @@ jobs:
           # ~/.kube/config after each deploy step exits. The k3s admin
           # file is created with mode 0644 by create-k3s-cluster.
           SITEOPS_TEST_KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+          # The masker reads the configured groups from the environment, never the command line.
+          MASK_RESOURCE_GROUPS: ${{ format('{0},{1},{2},{3}', secrets.E2E_SITE_RESOURCE_GROUP, secrets.E2E_SITE_RESOURCE_GROUPS, secrets.E2E_FLEET_RESOURCE_GROUPS, steps.names.outputs.rg) }}
+          # The Arc cluster name can be an operator input, and resource IDs in failures carry it.
+          MASK_VALUES: ${{ steps.names.outputs.cluster }}
         # AIO_RELEASE is routed through env (not ${{ }} interpolated into the
         # shell line) so a workflow_dispatch input containing shell metachars
         # cannot break out of the command. PYTEST_PATHS comes from prep, which
         # validated it against a known test-phase allowlist.
         run: |
           set -euo pipefail
-          pytest $PYTEST_PATHS -v -m integration --tb=long \
-            --junitxml="e2e-results-${AIO_RELEASE}-secretsync-${SECRET_SYNC_MODE}-opcua-${E2E_OPCUA_MODE}.xml"
+          # pytest stops at the pre-teardown deadline, and a hung run ends two minutes later.
+          remaining=$(( E2E_PRE_TEARDOWN_DEADLINE - $(date +%s) ))
+          if (( remaining <= 0 )); then
+            echo "::error::No time is left for tests before teardown."
+            exit 1
+          fi
+          timeout --signal=INT --kill-after=120 "$remaining" pytest $PYTEST_PATHS -v -m integration --tb=long \
+            --junitxml="$RUNNER_TEMP/test-reports/e2e-results-${AIO_RELEASE}-secretsync-${SECRET_SYNC_MODE}-opcua-${E2E_OPCUA_MODE}.xml" \
+            2>&1 | python3 -I -S -B scripts/mask-test-output.py stream
 
+      # Deployment steps stop at the pre-teardown deadline, so cleanup keeps its window.
       - name: Deploy AIO through the published engine and package
         id: deploy
         if: needs.prep.outputs.published-mode == 'true'
         timeout-minutes: 90
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           RELEASE: ${{ needs.prep.outputs.published-release }}
           SOURCE_SHA: ${{ env.CANDIDATE_MODE == 'true' && github.sha || needs.prep.outputs.published-source-sha }}
           SITE_NAME: ${{ steps.names.outputs.site_name }}
           E2E_JOURNEY: ${{ needs.prep.outputs.published-journey }}
           E2E_RESOURCE_GROUP: ${{ steps.names.outputs.rg }}
-          JOB_START_EPOCH: ${{ steps.names.outputs.job_start_epoch }}
+          JOB_START_EPOCH: ${{ steps.clock.outputs.started }}
         run: |
           set -euo pipefail
           target_args=(-l "name=$SITE_NAME")
@@ -2003,7 +2162,7 @@ jobs:
         id: existing-vault
         if: env.CANDIDATE_MODE == 'true' && matrix.secret-sync-mode == 'existing'
         timeout-minutes: 10
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           RG: ${{ steps.names.outputs.rg }}
           LOCATION: ${{ steps.loc.outputs.location }}
@@ -2060,7 +2219,7 @@ jobs:
         id: existing-enable
         if: env.CANDIDATE_MODE == 'true' && matrix.secret-sync-mode == 'existing'
         timeout-minutes: 45
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           E2E_SITE_NAME: ${{ steps.names.outputs.site_name }}
           E2E_RESOURCE_GROUP: ${{ steps.names.outputs.rg }}
@@ -2160,7 +2319,7 @@ jobs:
         id: readiness
         if: needs.prep.outputs.published-mode == 'true'
         timeout-minutes: 20
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           RG: ${{ steps.names.outputs.rg }}
           E2E_JOURNEY: ${{ needs.prep.outputs.published-journey }}
@@ -2372,14 +2531,32 @@ jobs:
           )
           PY
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # Failures, warnings and properties can carry identifiers. pytest writes the raw report outside the
+      # workspace, and only the masked copy is uploaded, also when the tests fail. Report publication and the
+      # upgrade setup that follow have limits that fit the 40 minute reserve before teardown.
+      - name: Mask the E2E test report
+        id: mask-report
         if: always() && needs.prep.outputs.published-mode != 'true'
+        timeout-minutes: 2
+        shell: bash
+        env:
+          REPORT: e2e-results-${{ matrix.aio-release }}-secretsync-${{ matrix.secret-sync-mode }}-opcua-${{ matrix.opcua-mode }}.xml
+          MASK_RESOURCE_GROUPS: ${{ format('{0},{1},{2},{3}', secrets.E2E_SITE_RESOURCE_GROUP, secrets.E2E_SITE_RESOURCE_GROUPS, secrets.E2E_FLEET_RESOURCE_GROUPS, steps.names.outputs.rg) }}
+          # The Arc cluster name can be an operator input, and resource IDs in failures carry it.
+          MASK_VALUES: ${{ steps.names.outputs.cluster }}
+          INTEGRATION_SELECTOR: name=${{ steps.names.outputs.site_name }}
+        run: python3 -I -S -B scripts/mask-test-output.py junit "$RUNNER_TEMP/test-reports/$REPORT" "$REPORT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && needs.prep.outputs.published-mode != 'true' && steps.mask-report.outcome == 'success'
+        timeout-minutes: 3
         with:
           name: e2e-results-${{ matrix.aio-release }}-secretsync-${{ matrix.secret-sync-mode }}-opcua-${{ matrix.opcua-mode }}
           path: e2e-results-${{ matrix.aio-release }}-secretsync-${{ matrix.secret-sync-mode }}-opcua-${{ matrix.opcua-mode }}.xml
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && needs.prep.outputs.published-mode == 'true' && env.CANDIDATE_MODE != 'true'
+        timeout-minutes: 3
         with:
           name: published-e2e-${{ matrix.aio-release }}-${{ matrix.secret-sync-mode }}-${{ needs.prep.outputs.published-journey }}
           path: |
@@ -2393,12 +2570,13 @@ jobs:
       - name: Install the checkout engine for the upgrade phase
         uses: ./.github/actions/setup-siteops
         if: success() && needs.prep.outputs.published-mode == 'true' && needs.prep.outputs.upgrade-to != '' && needs.prep.outputs.upgrade-to != matrix.aio-release
+        timeout-minutes: 7
         with:
           install-dev: "true"
 
       - name: Require the checkout engine for the upgrade phase
         if: success() && needs.prep.outputs.published-mode == 'true' && needs.prep.outputs.upgrade-to != '' && needs.prep.outputs.upgrade-to != matrix.aio-release
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         run: |
           set -euo pipefail
           python -I - "$GITHUB_WORKSPACE" <<'PY'
@@ -2414,7 +2592,7 @@ jobs:
       - name: Re-render E2E site at upgrade-to
         id: upgrade_render
         if: success() && needs.prep.outputs.upgrade-to != '' && needs.prep.outputs.upgrade-to != matrix.aio-release
-        shell: bash
+        shell: bash scripts/run-before-teardown.sh {0}
         env:
           E2E_SITE_NAME: ${{ steps.names.outputs.site_name }}
           E2E_SUBSCRIPTION: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
@@ -2454,6 +2632,9 @@ jobs:
           PYTEST_PATHS: ${{ needs.prep.outputs.pytest-paths }}
           # See the comment on the prior "Run E2E integration tests" step.
           SITEOPS_TEST_KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+          MASK_RESOURCE_GROUPS: ${{ format('{0},{1},{2},{3}', secrets.E2E_SITE_RESOURCE_GROUP, secrets.E2E_SITE_RESOURCE_GROUPS, secrets.E2E_FLEET_RESOURCE_GROUPS, steps.names.outputs.rg) }}
+          # The Arc cluster name can be an operator input, and resource IDs in failures carry it.
+          MASK_VALUES: ${{ steps.names.outputs.cluster }}
         # SITEOPS_E2E_UPGRADE_PHASE is the contract with conftest.py:
         #   - aio_install_result becomes a sentinel (re-running install on
         #     an existing instance at a new release is unsupported).
@@ -2461,11 +2642,32 @@ jobs:
         #     test classes that operate purely on upgrade-step outputs.
         run: |
           set -euo pipefail
-          pytest $PYTEST_PATHS -v -m integration --tb=long \
-            --junitxml="e2e-results-${AIO_RELEASE_FROM}-to-${AIO_RELEASE_TO}-secretsync-${SECRET_SYNC_MODE}-opcua-${E2E_OPCUA_MODE}.xml"
+          # pytest stops at the pre-teardown deadline, and a hung run ends two minutes later.
+          remaining=$(( E2E_PRE_TEARDOWN_DEADLINE - $(date +%s) ))
+          if (( remaining <= 0 )); then
+            echo "::error::No time is left for tests before teardown."
+            exit 1
+          fi
+          timeout --signal=INT --kill-after=120 "$remaining" pytest $PYTEST_PATHS -v -m integration --tb=long \
+            --junitxml="$RUNNER_TEMP/test-reports/e2e-results-${AIO_RELEASE_FROM}-to-${AIO_RELEASE_TO}-secretsync-${SECRET_SYNC_MODE}-opcua-${E2E_OPCUA_MODE}.xml" \
+            2>&1 | python3 -I -S -B scripts/mask-test-output.py stream
+
+      - name: Mask the E2E upgrade test report
+        id: mask-upgrade-report
+        if: always() && needs.prep.outputs.upgrade-to != '' && needs.prep.outputs.upgrade-to != matrix.aio-release
+        timeout-minutes: 2
+        shell: bash
+        env:
+          REPORT: e2e-results-${{ matrix.aio-release }}-to-${{ needs.prep.outputs.upgrade-to }}-secretsync-${{ matrix.secret-sync-mode }}-opcua-${{ matrix.opcua-mode }}.xml
+          MASK_RESOURCE_GROUPS: ${{ format('{0},{1},{2},{3}', secrets.E2E_SITE_RESOURCE_GROUP, secrets.E2E_SITE_RESOURCE_GROUPS, secrets.E2E_FLEET_RESOURCE_GROUPS, steps.names.outputs.rg) }}
+          # The Arc cluster name can be an operator input, and resource IDs in failures carry it.
+          MASK_VALUES: ${{ steps.names.outputs.cluster }}
+          INTEGRATION_SELECTOR: name=${{ steps.names.outputs.site_name }}
+        run: python3 -I -S -B scripts/mask-test-output.py junit "$RUNNER_TEMP/test-reports/$REPORT" "$REPORT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && needs.prep.outputs.upgrade-to != '' && needs.prep.outputs.upgrade-to != matrix.aio-release
+        if: always() && needs.prep.outputs.upgrade-to != '' && needs.prep.outputs.upgrade-to != matrix.aio-release && steps.mask-upgrade-report.outcome == 'success'
+        timeout-minutes: 3
         with:
           name: e2e-results-${{ matrix.aio-release }}-to-${{ needs.prep.outputs.upgrade-to }}-secretsync-${{ matrix.secret-sync-mode }}-opcua-${{ matrix.opcua-mode }}
           path: e2e-results-${{ matrix.aio-release }}-to-${{ needs.prep.outputs.upgrade-to }}-secretsync-${{ matrix.secret-sync-mode }}-opcua-${{ matrix.opcua-mode }}.xml
@@ -2477,43 +2679,44 @@ jobs:
           HOLD_MIN: "${{ inputs.keep-cluster-alive-minutes }}"
           RG: "${{ steps.names.outputs.rg }}"
           CLUSTER: "${{ steps.names.outputs.cluster }}"
-          JOB_START_EPOCH: "${{ steps.names.outputs.job_start_epoch }}"
-          JOB_BUDGET_MIN: "${{ (inputs.keep-cluster-alive-minutes > 0 || inputs.upgrade-to != '') && 360 || 180 }}"
         # Sleep so the runner (and its k3s cluster + Arc connection) remain
-        # reachable for interactive debugging before teardown. The hold is
-        # capped by what is left of the job budget, not by a fixed ceiling: a
-        # hold that outlasts the budget is cancelled mid-sleep, which skips
-        # teardown and leaks the resource group. Cancel the run to exit early,
-        # since teardown still runs via `if: always()`.
+        # reachable for interactive debugging before teardown. The hold ends
+        # at the pre-teardown deadline, not at a fixed ceiling: a hold that
+        # outlasts the job budget is cancelled mid-sleep, which skips teardown
+        # and leaks the resource group. Cancel the run to exit early, since
+        # teardown still runs via `if: always()`.
         run: |
           set -euo pipefail
-          RESERVE_MIN=20
-          ELAPSED_MIN=$(( ( $(date +%s) - JOB_START_EPOCH ) / 60 ))
-          REMAINING_MIN=$(( JOB_BUDGET_MIN - ELAPSED_MIN - RESERVE_MIN ))
-          MINS=$HOLD_MIN
-          if (( MINS > REMAINING_MIN )); then
-            echo "::warning::Requested ${MINS}m hold exceeds the ${REMAINING_MIN}m left in the job budget after ${ELAPSED_MIN}m elapsed. Holding ${REMAINING_MIN}m so teardown still runs."
-            MINS=$REMAINING_MIN
+          REMAINING=$(( E2E_PRE_TEARDOWN_DEADLINE - $(date +%s) ))
+          HOLD=$(( HOLD_MIN * 60 ))
+          if (( HOLD > REMAINING )); then
+            echo "::warning::Requested ${HOLD_MIN}m hold exceeds the ${REMAINING}s left before teardown must start. Holding ${REMAINING}s so teardown keeps its window."
+            HOLD=$REMAINING
           fi
-          if (( MINS <= 0 )); then
-            echo "::warning::No budget left to hold after ${ELAPSED_MIN}m elapsed. Proceeding to teardown."
+          if (( HOLD <= 0 )); then
+            echo "::warning::No time is left to hold before teardown. Proceeding to teardown."
             exit 0
           fi
-          echo "Holding for $MINS minute(s) before teardown. Arc cluster: $CLUSTER in RG: $RG."
-          echo "- Keep-alive: holding cluster \`$CLUSTER\` for ${MINS}m before teardown" >> "$GITHUB_STEP_SUMMARY"
-          for ((i=1; i<=MINS; i++)); do
-            sleep 60
-            echo "keep-alive heartbeat: ${i}/${MINS} minute(s) elapsed"
+          echo "Holding for ${HOLD}s before teardown. Arc cluster: $CLUSTER in RG: $RG."
+          echo "- Keep-alive: holding cluster \`$CLUSTER\` for ${HOLD}s before teardown" >> "$GITHUB_STEP_SUMMARY"
+          while (( HOLD > 0 )); do
+            PAUSE=$(( HOLD < 60 ? HOLD : 60 ))
+            sleep "$PAUSE"
+            HOLD=$(( HOLD - PAUSE ))
+            echo "keep-alive heartbeat: ${HOLD}s left"
           done
 
       - name: Teardown (ephemeral mode, delete RG)
         if: always() && env.PERSISTENT_RG != 'true' && env.CANDIDATE_MODE != 'true' && !inputs.skip-teardown
+        timeout-minutes: 25
         shell: bash
         env:
           RG: "${{ steps.names.outputs.rg }}"
           EXPECTED_RUN_ID: "${{ github.run_id }}"
           EXPECTED_RUN_ATTEMPT: "${{ github.run_attempt }}"
           RG_CREATED: "${{ steps.create-rg.outcome }}"
+          DELETE_BUDGET_SECONDS: "1200"
+          DELETE_POLL_SECONDS: "30"
         # Layered defense against ever deleting a non-ephemeral RG:
         #   1. Name must match `rg-e2e-<run_id>-<attempt>-*`, the exact
         #      shape `Compute names` emits in ephemeral mode.
@@ -2580,9 +2783,34 @@ jobs:
           fi
           echo "Guards passed, deleting ephemeral RG '$RG'."
           if ! az group delete --name "$RG" --yes --no-wait; then
-            echo "::warning::Ephemeral RG delete failed, so RG $RG may linger."
+            echo "::error::Ephemeral RG delete failed, so RG $RG may linger."
             echo "- Ephemeral RG delete failed: \`$RG\`" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
+          # Azure accepts the delete before it completes. Check before each wait, within the budget,
+          # and fail when the RG remains or its absence cannot be confirmed.
+          DEADLINE=$(( SECONDS + DELETE_BUDGET_SECONDS ))
+          while :; do
+            # Each check ends by the deadline, so a slow response cannot extend the wait. A check gets at least
+            # one second.
+            LEFT=$(( DEADLINE - SECONDS ))
+            if ! EXISTS=$(timeout "$(( LEFT > 1 ? LEFT : 1 ))" az group exists --name "$RG" -o tsv --only-show-errors \
+              2>/dev/null); then
+              OBSERVED="could not be checked"
+            elif [[ "$EXISTS" == "false" ]]; then
+              echo "RG '$RG' is deleted."
+              echo "- Ephemeral RG deleted: \`$RG\`" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            else
+              OBSERVED="still exists"
+            fi
+            REMAINING=$(( DEADLINE - SECONDS ))
+            (( REMAINING > 0 )) || break
+            sleep $(( REMAINING < DELETE_POLL_SECONDS ? REMAINING : DELETE_POLL_SECONDS ))
+          done
+          echo "::error::RG '$RG' $OBSERVED after the deletion budget, so it may linger. Delete it by hand."
+          echo "- Ephemeral RG $OBSERVED after deletion, delete by hand: \`$RG\`" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
 
       - name: Teardown (persistent mode, delta cleanup, keep RG)
         if: always() && env.PERSISTENT_RG == 'true' && !inputs.skip-teardown
@@ -2649,7 +2877,17 @@ jobs:
           else
             delete_arc_cluster_arm "$RG" "$CLUSTER"
           fi
+          # ARM resource IDs compare without regard to case, and a listing can spell one differently than the
+          # snapshot did. The delta compares lower-case IDs without a trailing slash, and prints each ID as the
+          # current listing spells it, which the delete then uses.
+          created_ids() {
+            awk -v snapshot="$PRE_FILE" '
+              BEGIN { while ((getline id < snapshot) > 0) { key = tolower(id); sub(/\/+$/, "", key); before[key] } }
+              { key = tolower($0); sub(/\/+$/, "", key) }
+              key != "" && !(key in before) && !(key in seen) { seen[key]; print }'
+          }
           LIST_OK=0
+          CLEAN=0
           for i in 1 2 3 4 5; do
             LIST_ERR="$RUNNER_TEMP/e2e-teardown/list-err-$i.log"
             POST_IDS=$(az resource list -g "$RG" --query "[].id" -o tsv 2>"$LIST_ERR")
@@ -2659,8 +2897,11 @@ jobs:
               continue
             fi
             LIST_OK=1
-            DELTA=$(comm -23 <(printf '%s\n' "$POST_IDS" | sort -u) <(sort -u "$PRE_FILE") | sed '/^$/d')
-            [[ -z "$DELTA" ]] && break
+            DELTA=$(printf '%s\n' "$POST_IDS" | created_ids)
+            if [[ -z "$DELTA" ]]; then
+              CLEAN=1
+              break
+            fi
             count=$(printf '%s\n' "$DELTA" | wc -l)
             echo "::group::Teardown pass $i: deleting $count resource(s) in parallel"
             echo "::endgroup::"
@@ -2694,24 +2935,37 @@ jobs:
             ' _ {} "$i"
             sleep 30
           done
+          # Residual or unknown state fails the cell, so a dirty group is never reused silently.
           if [[ $LIST_OK -eq 0 ]]; then
-            echo "::warning::Persistent-mode teardown could not enumerate the selected RG. Delta cleanup did not run; inspect it privately."
+            echo "::error::Persistent-mode teardown could not enumerate the selected RG. Delta cleanup did not run. Inspect it privately."
             echo "- Persistent-mode teardown unable to enumerate the selected RG" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            exit 1
           fi
-          FINAL_ERR="$RUNNER_TEMP/e2e-teardown/list-err-final.log"
-          POST_IDS=$(az resource list -g "$RG" --query "[].id" -o tsv 2>"$FINAL_ERR")
-          if [[ $? -ne 0 ]]; then
-            echo "::warning::Final residual check: az resource list failed, so residual state is unknown."
+          # A listing with no resources from this run confirms cleanup. When the last pass still
+          # deleted resources, list again with bounded retries until one listing succeeds.
+          for (( attempt = 1; CLEAN == 0 && attempt <= 3; attempt++ )); do
+            FINAL_ERR="$RUNNER_TEMP/e2e-teardown/list-err-final-$attempt.log"
+            POST_IDS=$(az resource list -g "$RG" --query "[].id" -o tsv 2>"$FINAL_ERR")
+            if [[ $? -ne 0 ]]; then
+              echo "::warning::Final residual check $attempt: resource enumeration failed. Private diagnostic retained."
+              sleep 30
+              continue
+            fi
+            FINAL_DELTA=$(printf '%s\n' "$POST_IDS" | created_ids)
+            if [[ -n "$FINAL_DELTA" ]]; then
+              residual=$(printf '%s\n' "$FINAL_DELTA" | wc -l)
+              echo "::error::Persistent-mode teardown left $residual resource(s) created by this run in the selected RG."
+              echo "- Persistent-mode teardown incomplete ($residual residual resource(s))" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            CLEAN=1
+          done
+          if [[ $CLEAN -eq 0 ]]; then
+            echo "::error::Final residual check: az resource list failed, so residual state is unknown."
             echo "- Persistent-mode teardown final check failed for the selected RG" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            exit 1
           fi
-          FINAL_DELTA=$(comm -23 <(printf '%s\n' "$POST_IDS" | sort -u) <(sort -u "$PRE_FILE") | sed '/^$/d')
-          if [[ -n "$FINAL_DELTA" ]]; then
-            residual=$(printf '%s\n' "$FINAL_DELTA" | wc -l)
-            echo "::warning::Persistent-mode teardown left $residual resource(s) created by this run in the selected RG."
-            echo "- Persistent-mode teardown incomplete ($residual residual resource(s))" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          echo "Persistent-mode teardown removed every resource this run created."
 
       # Runs after any failure. An ephemeral case deletes its own group. A
       # persistent case deletes only resources outside its committed snapshot

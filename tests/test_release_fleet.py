@@ -12,6 +12,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+import yaml
+
+from tests.shell_helpers import run_script
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -24,12 +27,17 @@ from release_fleet import (  # noqa: E402
     FleetScope,
     cleanup,
     create,
+    deployment_running,
     preflight,
     validate_ownership,
 )
 
 SUBSCRIPTION = "00000000-0000-0000-0000-000000000001"
 OWNERS = {"one": "siteops-fleet-" + "1" * 64, "two": "siteops-fleet-" + "2" * 64}
+
+
+# The deployment state parity test runs one workflow step's shell, whose Azure CLI is a shell function.
+_POPEN = subprocess.Popen
 
 
 @pytest.fixture(autouse=True)
@@ -792,6 +800,51 @@ def test_site_kind_and_slot_are_required_together(tmp_path, monkeypatch, argumen
     assert caught.value.code == 2
 
 
+@pytest.mark.parametrize("baseline", [True, False])
+def test_the_workflow_baseline_flag_refuses_a_dirty_pool_member(tmp_path, monkeypatch, capsys, baseline):
+    spec = importlib.util.spec_from_file_location("manage_pool_entry", ROOT / "scripts" / "manage-release-fleet.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    admission = tmp_path / "admission.json"
+    admission.write_text(json.dumps({
+        "apiVersion": "siteops.release.acceptance/v1", "kind": "CandidateInputAdmission", "status": "admitted",
+        "source": {"repository": "example/repository", "commit": "a" * 40, "ref": "refs/heads/main"},
+        "run": 40, "attempt": 1, "caller": ".github/workflows/release.yaml", "preview": False,
+        "artifacts": {"plan": 11, "inventory": 12, "payload": 13}, "planSha256": "d" * 64, "inventorySha256": "c" * 64,
+        "subjects": {"engine": 4, "workspace": 1}, "installation": "not-run", "deployment": "not-run",
+    }))
+    for key, value in {"GITHUB_REPOSITORY": "example/repository", "FLEET_RUN_ID": "42", "FLEET_RUN_ATTEMPT": "3",
+                       "AZURE_SUBSCRIPTION_ID": SUBSCRIPTION, "E2E_POOL_MEMBER": "rg-pool-member",
+                       "E2E_SITE_RESOURCE_GROUP": "rg-single-site", "E2E_FLEET_RESOURCE_GROUPS": ""}.items():
+        monkeypatch.setenv(key, value)
+    selected = []
+
+    def groups(scope, _logs, *, owners=None):
+        assert scope.groups == ("rg-pool-member",)
+        selected.append(PersistentGroups(scope, EXISTING))
+        return selected[0]
+
+    monkeypatch.setattr(module, "AzureGroups", groups)
+    monkeypatch.setattr(sys, "argv", [
+        "manage-release-fleet.py", "preflight", "--kind", "site", "--slot", "existing", *(["--baseline"] * baseline),
+        "--admission", str(admission), "--expected-admission-sha", hashlib.sha256(admission.read_bytes()).hexdigest(),
+        "--output", str(tmp_path / "ownership.json"), "--private-logs", str(tmp_path / "logs"),
+        "--allocation-state", str(tmp_path / "allocation.json"),
+    ])
+    assert module.main() == (1 if baseline else 0)
+    assert (("deployments", "existing") in selected[0].calls) is baseline
+    assert ("pool-member-not-clean" in capsys.readouterr().err) is baseline
+    monkeypatch.setattr(sys, "argv", [
+        "manage-release-fleet.py", "cleanup", "--baseline", "--admission", str(admission),
+        "--expected-admission-sha", "0" * 64, "--output", str(tmp_path / "cleanup.json"),
+        "--private-logs", str(tmp_path / "cleanup-logs"),
+    ])
+    with pytest.raises(SystemExit) as caught:
+        module.main()
+    assert caught.value.code == 2
+    assert "Only preflight accepts --baseline." in capsys.readouterr().err
+
+
 PERSISTENT = {"site": ("rg-PersistentSite.one",), "fleet": ("rg-fleet-one", "rg-fleet-two")}
 
 
@@ -811,6 +864,7 @@ class PersistentGroups:
         self.items = {slot: [] for slot in scope.slots}
         self.sticky, self.failures, self.list_errors, self.purge_errors = set(), {}, {}, set()
         self.deleted_vaults, self.calls, self.owners = {}, [], None
+        self.baselines = {}
         self.deployment_rows = {slot: [] for slot in scope.slots}
         for slot in scope.slots:
             for kind, name in existing:
@@ -840,11 +894,15 @@ class PersistentGroups:
     def delete(self, slot):
         pytest.fail("A persistent group must never be deleted.")
 
-    def resources(self, slot):
+    def resources(self, slot, baseline=False):
         self.calls.append(("resources", slot))
         if slot in self.list_errors:
             raise self.list_errors[slot]
-        return [dict(item) for item in self.items[slot]]
+        return [{**item, **({"baseline": self.baselines.get(item["id"])} if baseline else {})}
+                for item in self.items[slot]]
+
+    def tag_baseline(self):
+        self.baselines.update({item["id"]: "true" for items in self.items.values() for item in items})
 
     def deployments(self, slot):
         self.calls.append(("deployments", slot))
@@ -932,6 +990,142 @@ def test_persistent_preflight_commits_a_private_snapshot_and_refuses_collisions(
     assert validate_ownership(scope, lease) == lease["slots"]
     assert {call[0] for call in groups.calls} == {"exists", "show", "resources"}
 
+
+@pytest.mark.parametrize("tagged", [True, False])
+def test_a_pool_member_preflight_refuses_resources_outside_its_baseline(tagged):
+    scope = persistent_scope("site")
+    groups = PersistentGroups(scope, EXISTING)
+    if tagged:
+        groups.tag_baseline()
+        assert preflight(scope, groups, baseline=True)["slots"][scope.slots[0]]["snapshot"]
+    else:
+        with pytest.raises(FleetError, match="pool-member-not-clean"):
+            preflight(scope, groups, baseline=True)
+    reads = [call for call in groups.calls if call[0] in {"deployments", "resources"}]
+    assert reads == [("deployments", scope.slots[0]), ("resources", scope.slots[0])]
+
+
+class RacingGroups(PersistentGroups):
+    """After the first read, a deployment finishes and leaves an untagged resource."""
+
+    def __init__(self, scope, existing, *, running):
+        super().__init__(scope, existing)
+        self.tag_baseline()
+        self.finished = False
+        self.deployment_rows = {slot: [{"name": "deployment-private", "timestamp": "2026-10-09T12:40:00Z",
+                                        "duration": "PT5M", "state": "Running" if running else "Succeeded"}]
+                                for slot in scope.slots}
+
+    def _after_read(self, slot):
+        if not self.finished:
+            self.finished = True
+            self.deployment_rows[slot][0]["state"] = "Succeeded"
+            self.add(slot, "Microsoft.Storage/storageAccounts", "leftover")
+
+    def deployments(self, slot):
+        rows = super().deployments(slot)
+        self._after_read(slot)
+        return rows
+
+    def resources(self, slot, baseline=False):
+        rows = super().resources(slot, baseline)
+        self._after_read(slot)
+        return rows
+
+    def unapproved(self, slot):
+        # The count that a separate baseline read before the deployment check returned.
+        count = sum(self.baselines.get(item["id"]) != "true" for item in self.items[slot])
+        self._after_read(slot)
+        return count
+
+
+@pytest.mark.parametrize("running", [True, False], ids=["running-at-first-read", "finished-after-first-read"])
+def test_a_resource_left_between_pool_member_reads_is_never_snapshotted(running):
+    scope = persistent_scope("site")
+    groups = RacingGroups(scope, EXISTING, running=running)
+    with pytest.raises(FleetError, match="pool-member-deploying" if running else "pool-member-not-clean"):
+        preflight(scope, groups, baseline=True)
+
+@pytest.mark.parametrize(("state", "refused"), [
+    ("Succeeded", False), ("canceled", False), ("Failed", False), ("Running", True), ("Accepted", True), ("Unknown", True),
+])
+def test_a_pool_member_preflight_refuses_a_deployment_that_may_still_run(state, refused):
+    scope = persistent_scope("site")
+    groups = PersistentGroups(scope, EXISTING)
+    groups.tag_baseline()
+    groups.deployment_rows = {slot: [{"name": "deployment-private", "timestamp": "2026-10-09T12:40:00Z",
+                                      "duration": "PT5M", "state": state}] for slot in scope.slots}
+    if refused:
+        with pytest.raises(FleetError, match="pool-member-deploying"):
+            preflight(scope, groups, baseline=True)
+        assert not any(call[0] == "resources" for call in groups.calls)
+    else:
+        assert preflight(scope, groups, baseline=True)["slots"][scope.slots[0]]["snapshot"]
+    # Without a pool, a supplied group keeps the checks it had.
+    groups.calls.clear()
+    preflight(scope, groups)
+    assert not any(call[0] == "deployments" for call in groups.calls)
+
+
+_SOURCE_AZ = """az() {
+  case "$1 $2 $3" in
+    "deployment group list") printf '%s' "$FAKE_STATES" ;;
+    "resource list -g") return 0 ;;
+    *) return 99 ;;
+  esac
+}"""
+
+
+@pytest.mark.parametrize("states", [
+    ["Canceled"], ["canceled"], ["Running"], [None], ["Unknown"], [""], ["Succeeded", "FAILED"], [],
+], ids=["canceled", "lower-case", "running", "null", "unknown", "empty", "terminal-mixed-case", "none"])
+def test_source_and_candidate_pool_members_admit_the_same_deployment_states(tmp_path, monkeypatch, states):
+    rows = [{"name": f"deployment-{index}", "timestamp": "2026-10-09T12:40:00Z", "duration": "PT5M", "state": state}
+            for index, state in enumerate(states)]
+    scope = persistent_scope("site")
+    groups = AzureGroups(scope, tmp_path / "logs", runner=lambda arguments: (0, json.dumps(rows).encode(), b""))
+    try:
+        candidate = not deployment_running(groups.deployments(scope.slots[0]))
+    except FleetError:
+        candidate = False
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "e2e-test.yaml").read_text(encoding="utf-8"))
+    run = next(step["run"] for step in workflow["jobs"]["e2e"]["steps"]
+               if step.get("name") == "Snapshot RG resources (persistent mode)")
+    # The source query writes `none` for a missing or empty state, as JMESPath `||` does.
+    assert '--query "[].[properties.provisioningState || \'none\']"' in run
+    monkeypatch.setattr(subprocess, "Popen", _POPEN)
+    result = run_script(run, tmp_path, {
+        "RG": "rg-pool-member", "RUNNER_TEMP": tmp_path.as_posix(), "E2E_POOL_MEMBER": "rg-pool-member",
+        "CANDIDATE_MODE": "false", "FAKE_STATES": "".join(f"{state or 'none'}\n" for state in states),
+    }, functions=_SOURCE_AZ)
+    assert (result.returncode == 0) is candidate, result.stdout + result.stderr
+
+@pytest.mark.parametrize(("baseline", "valid"), [("true", True), (None, True), ("false", True), (1, False),
+                                                 ("missing", False)])
+def test_a_pool_member_listing_carries_each_baseline_tag(tmp_path, baseline, valid):
+    scope = persistent_scope("site")
+    slot = scope.slots[0]
+    item = {"id": f"{scope.group_id(slot)}/providers/Microsoft.Storage/storageAccounts/kept", "type": "x",
+            "name": "kept", "createdTime": None, "baseline": baseline}
+    if baseline == "missing":
+        del item["baseline"]
+    calls = []
+
+    def runner(arguments):
+        calls.append(arguments)
+        return 0, json.dumps([item]).encode(), b""
+
+    groups = AzureGroups(scope, tmp_path / "logs", runner=runner)
+    if valid:
+        assert groups.resources(slot, baseline=True) == [item]
+    else:
+        with pytest.raises(FleetError, match="invalid-resource-response"):
+            groups.resources(slot, baseline=True)
+    arguments = calls[0]
+    assert arguments[:5] == ["az", "resource", "list", "--resource-group", scope.group(slot)]
+    assert arguments[arguments.index("--query") + 1] == (
+        "[].{id:id,type:type,name:name,createdTime:createdTime,baseline:tags.\"siteops-e2e-baseline\"}")
+    assert arguments[arguments.index("--subscription") + 1] == SUBSCRIPTION
 
 @pytest.mark.parametrize("change", ["snapshot", "ephemeral-scope", "other-groups", "ephemeral-row"])
 def test_persistent_ownership_binds_its_mode_groups_and_snapshot(change):

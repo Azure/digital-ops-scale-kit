@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.ado_helpers import TEMPLATES
+from tests.ado_helpers import TEMPLATES, nodes
 from tests.ado_helpers import step as _step
 from tests.native_uv_consumers import _required, _unavailable
 from tests.shell_helpers import bash_path, run_script, write_executable
@@ -304,7 +304,8 @@ def test_integration_masking_accepts_an_empty_string_value(tmp_path):
 def test_github_ci_runs_for_ado_definition_changes(event):
     data = cached_safe_load((ROOT / ".github" / "workflows" / "ci.yaml").read_text())
     triggers = data.get("on", data.get(True))
-    assert ".pipelines/**" in triggers[event]["paths"]
+    # Pull requests run CI without a path filter.
+    assert ".pipelines/**" in triggers[event].get("paths", [".pipelines/**"])
 
 
 def test_ado_unit_lane_requires_the_shared_native_linux_fixtures():
@@ -340,6 +341,77 @@ def test_test_publication_requires_results_and_preserves_failure(pipeline):
     inputs = _step(pipeline, "Publish test results")["inputs"]
     assert inputs["failTaskOnFailedTests"] is True
     assert inputs["failTaskOnMissingResultsFile"] is True
+
+
+def test_integration_pipeline_masks_live_output_and_publishes_only_the_masked_report():
+    tests = _step(INTEGRATION, "Run integration tests")
+    run, raw = tests["inputs"]["inlineScript"], tests["env"]["RESULTS_DIRECTORY"]
+    assert "set -euo pipefail" in run
+    assert run.rstrip().endswith("2>&1 | python3 -I -S -B scripts/mask-test-output.py stream")
+    # pytest writes the raw report to the agent temporary directory, which is never published.
+    assert raw == "$(Agent.TempDirectory)/test-reports"
+    assert '--junitxml="$RESULTS_DIRECTORY/integration-results.xml"' in run
+    mask, publish = _step(INTEGRATION, "Mask test results"), _step(INTEGRATION, "Publish test results")
+    published = publish["inputs"]["testResultsFiles"]
+    assert published.startswith("$(Build.ArtifactStagingDirectory)/")
+    # The report is published only when its masking step set the variable, whatever the test result.
+    assert mask["condition"] == "always()"
+    assert publish["condition"] == "and(succeededOrFailed(), eq(variables.testReportMasked, 'true'))"
+    assert mask["script"] == (
+        "set -euo pipefail\n"
+        f'python3 -I -S -B scripts/mask-test-output.py junit "{raw}/integration-results.xml" "{published}"\n'
+        'echo "##vso[task.setvariable variable=testReportMasked]true"\n'
+    )
+    assert tests["env"]["SITE_OVERRIDES"] == mask["env"]["SITE_OVERRIDES"] == "$(SITE_OVERRIDES)"
+    # The report masker also hides the selector, which a fixture error can carry into the report.
+    assert tests["env"]["INTEGRATION_SELECTOR"] == mask["env"]["INTEGRATION_SELECTOR"] == "${{ parameters.selector }}"
+    order = [node.get("displayName") for node in nodes(INTEGRATION)]
+    assert order.index("Mask test results") < order.index("Publish test results")
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_integration_pipeline_publishes_only_a_report_it_masked(tmp_path, code):
+    mask = _step(INTEGRATION, "Mask test results")
+    (tmp_path / "bin").mkdir()
+    write_executable(tmp_path / "bin" / "python3", f"#!/usr/bin/env bash\nexit {code}\n")
+    script = mask["script"].replace("$(Agent.TempDirectory)", "raw").replace("$(Build.ArtifactStagingDirectory)", "out")
+    result = run_script(script, tmp_path, {}, shell_options=())
+    assert result.returncode == code
+    assert ("##vso[task.setvariable variable=testReportMasked]true" in result.stdout) is (code == 0)
+
+
+def test_integration_pipeline_refuses_a_selector_with_a_dollar_sign_at_compile_time(tmp_path):
+    # Azure Pipelines expands a macro in the inserted selector before any step reads it, so the template refuses it.
+    steps = yaml.safe_load(INTEGRATION.read_text(encoding="utf-8"))["jobs"][0]["strategy"]["runOnce"]["deploy"]["steps"]
+    condition = "${{ if contains(parameters.selector, '$') }}"
+    index = next(index for index, step in enumerate(steps) if condition in step)
+    names = [step.get("displayName") for step in steps]
+    assert index < names.index("Validate the selector") < names.index("Run integration tests")
+    (refusal,) = steps[index][condition]
+    assert refusal["displayName"] == "Refuse a selector with a dollar sign" and "env" not in refusal
+    assert "parameters" not in refusal["script"] and "$(" not in refusal["script"]
+    result = run_script(refusal["script"], tmp_path, {}, shell_options=())
+    assert result.returncode == 1 and result.stderr.strip() == "The selector must not contain a dollar sign."
+
+
+@pytest.mark.parametrize(("selector", "valid"), [
+    ("", True), ("name=munich-dev,environment=e2e", True), ("labels.region=west/1:2", True),
+    ("name=x ##vso[task.setvariable variable=a]b", False), ("name=$(whoami)", False), ("name=a;b", False),
+    ("name=a\nb", False),
+])
+def test_integration_pipeline_validates_the_selector_before_tests(tmp_path, selector, valid):
+    validate, tests = _step(INTEGRATION, "Validate the selector"), _step(INTEGRATION, "Run integration tests")
+    order = [node.get("displayName") for node in nodes(INTEGRATION)]
+    assert order.index("Validate the selector") < order.index("Run integration tests")
+    assert validate["env"] == {"SELECTOR": "${{ parameters.selector }}"}
+    # The pattern matches the GitHub workflow, and the task does not print its Azure sign-in.
+    github = (ROOT / ".github" / "workflows" / "integration-test.yaml").read_text(encoding="utf-8")
+    pattern = re.search(r'"\$SELECTOR" =~ (\S+) \]\]', validate["script"])[1]
+    assert f'"$SELECTOR" =~ {pattern} ]]' in github
+    assert tests["inputs"]["visibleAzLogin"] is False
+    result = run_script(validate["script"], tmp_path, {"SELECTOR": selector}, shell_options=())
+    assert (result.returncode == 0) is valid
+    assert "vso" not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(("download", "digest", "extract", "expected"), [

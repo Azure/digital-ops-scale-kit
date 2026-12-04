@@ -22,24 +22,9 @@ on:
       - ".github/plugin/**"
       - "docs/**"
       - "README.md"
+  # Every pull request to main runs CI, so the Overview check always reports a result.
   pull_request:
     branches: [main]
-    paths:
-      - "siteops/**"
-      - "workspaces/**"
-      - "tests/**"
-      - "scripts/**"
-      - "pyproject.toml"
-      - "releases/**/release.json"
-      - "releases/**/notes.md"
-      - ".github/workflows/**"
-      - ".github/actions/**"
-      - ".github/release-examples/**"
-      - ".pipelines/**"
-      - "plugins/**"
-      - ".github/plugin/**"
-      - "docs/**"
-      - "README.md"
   workflow_dispatch:
     inputs:
       run-mode:
@@ -768,7 +753,9 @@ jobs:
           INSTALLER_RESULT: ${{ needs.installer-check.result }}
           PREVIEW_RESULT: ${{ needs.release-preview.result }}
           ATTESTATION_RESULT: ${{ needs.attestation-check.result }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
+          import json
           import os
           import re
 
@@ -813,3 +800,9 @@ jobs:
           lines.extend(["", scope, "", "Open the relevant job for its detailed output.", ""])
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
               output.write("\n".join(lines))
+          # Overview passes only when every selected check passes and no job fails or is cancelled.
+          needs = json.loads(os.environ["NEEDS"])
+          if any(os.environ[key] != "success" for _, key in rows) or any(
+              job["result"] in ("failure", "cancelled") for job in needs.values()
+          ):
+              raise SystemExit("::error::A required CI check did not pass. The run summary lists each result.")

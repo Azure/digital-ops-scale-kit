@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Mask identifiers and secrets in live test output before it is published.
+
+`stream` copies standard input to standard output one line at a time, so a job
+log stays live. `junit` writes a masked copy of a raw JUnit XML report to a
+separate published path, and writes nothing there when masking fails. Each GUID
+and each configured resource group becomes a placeholder numbered within one
+stream or report, so equal and differing values stay visible. Tokens,
+credentials, SAS signatures, account keys and Site override values are hidden.
+
+Configured values come from the environment, never the command line:
+`MASK_RESOURCE_GROUPS` lists group names separated by commas, `MASK_VALUES`
+lists other names the same way, such as the Arc cluster name, `SITE_OVERRIDES`
+holds the override JSON, whose Site names and string values are masked, and
+`INTEGRATION_SELECTOR` holds the Site selector.
+
+Guaranteed: configured values and GUIDs are masked in their plain form without
+regard to case, and in each of these single-layer encodings: URL encoding
+(`quote` with `safe=""` and with the default), form encoding (`quote_plus`,
+also keeping slashes), JSON escaping (ASCII or not, with an escaped slash, with
+HTML-safe escapes) and Python escaping (`repr`, and backslash-escaped quotes
+with or without doubled backslashes). One two-layer form is also covered: the
+Python `repr` of a JSON string, as pytest prints it, in either quote style. In
+an encoded form, ASCII letters match in any case, and a value written entirely
+in upper or lower case is covered. Matching is per line, after terminal escape
+codes are removed, and takes time linear in the length of the line. A JUnit
+report is published only after masking succeeds. Its count, duration, line and
+timestamp attributes stay as written when they hold only such a value, so the
+report stays valid.
+
+Best effort: common credential formats (Authorization headers, bearer tokens,
+SharedKey signatures, JWTs, SAS signatures and account keys) are masked in
+their plain, URL encoded and JSON escaped forms, also where quotes, colons and
+spaces are written as `\\u` escapes. Credentials, configured values, groups and
+GUIDs are all found in the same text and replaced once, so a credential and a
+configured value cannot split each other. An overlap that includes a credential
+takes that credential's placeholder, `<token>` or `<secret>`.
+
+Not covered: encodings not listed here, such as base64 or HTML entities, other
+nested or repeated encodings, mixed case of non-ASCII letters inside an encoded
+form, values split across lines, and numbers and booleans in Site overrides.
+
+A value that overlaps a GUID, a credential or another value is hidden together
+with it.
+Logging commands in the output are made inert, so test output cannot drive the
+CI host.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import xml.etree.ElementTree as ElementTree
+from pathlib import Path
+from urllib.parse import quote, quote_plus, unquote_plus
+
+# A canonical GUID, also inside a compound identifier such as `name_<guid>`.
+GUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+# pytest shortens a long value around `...`, which can cut a GUID. A part before `...` starts where a
+# hexadecimal run starts, so a long run is read once and the time stays linear.
+GUID_PART = re.compile(r"(?<![0-9a-fA-F-])[0-9a-fA-F-]{4,}(?=\.\.\.)|(?<=\.\.\.)[0-9a-fA-F-]{4,}")
+# pytest writes an escape character into a JUnit report as the text `#x1B`, and a bell as `#x07`.
+ESCAPE, BELL = r"(?:\x1b|#x1B)", r"(?:\x07|#x07)"
+# Control sequences (CSI), operating system commands (OSC) that end with a bell or ESC \ or at the
+# line end, and the other escapes.
+ANSI = re.compile(
+    ESCAPE + r"(?:\[[0-?]*[ -/]*[@-~]"
+    r"|\](?:(?!" + BELL + "|" + ESCAPE + r").)*(?:" + BELL + "|" + ESCAPE + r"\\)?"
+    r"|[ -/]*[0-~])"
+)
+# A credential can be URL encoded, form encoded or JSON escaped, so each separator and token character
+# also matches in those forms, and the whole credential is replaced. Group 1 of each pattern is the
+# prefix that stays visible, such as `bearer ` or `sig=`, and the rest becomes the placeholder.
+EQUALS = r"(?:=|%3D|\\u003d)"
+COLON = r"(?::|%3A|\\u003a)"
+QUOTE = r"(?:\\?[\"']|%2[27]|\\u002[27])"
+SPACE = r"(?:\s|%20|\+|\\u0020)"
+# A keyword starts after a character that is not part of a word, or after an encoded character.
+START = r"(?:(?<!\w)|(?<=%[0-9a-f]{2})|(?<=\\u[0-9a-f]{4}))"
+TOKEN = r"(?:[\w.~+/=-]|\\/|%(?:2B|2F|3D)|\\u00(?:2b|2f|3d))+"
+SECRETS = (
+    (re.compile(r"(" + START + "authorization" + QUOTE + "?" + SPACE + "*(?:" + COLON + "|" + EQUALS + ")" + SPACE
+                + "*" + QUOTE + r"?)(?:(?!" + QUOTE + r")[^\"'\r\n])+", re.IGNORECASE), "<secret>"),
+    (re.compile(r"(" + START + "bearer" + SPACE + "+)" + TOKEN, re.IGNORECASE), "<token>"),
+    (re.compile(r"(" + START + "sharedkey" + SPACE + r"+)[\w.-]+" + COLON + TOKEN, re.IGNORECASE), "<secret>"),
+    # A token starts at the first `eyJ` of a run, so a long run is read once and the time stays linear.
+    (re.compile(r"(?<![\w-])((?:(?!eyJ)[\w-])*)eyJ[\w-]{8,}\.[\w-]+\.[\w-]*"), "<token>"),
+    (re.compile(r"(sig" + EQUALS + r")(?:(?!%26|\\u0026)[^&\s'\"])+", re.IGNORECASE), "<secret>"),
+    (re.compile(r"(AccountKey" + EQUALS + r")(?:(?!%3B|\\u003b)[^;\s'\"])+", re.IGNORECASE), "<secret>"),
+)
+# Azure Pipelines runs `##vso[` and `##[` commands anywhere in a line, and GitHub also runs the `##[`
+# form. GitHub runs `::name::` workflow commands at the start of a line. A space after the prefix keeps
+# each one readable but inert.
+AGENT_COMMANDS = re.compile(r"(##(?:vso)?)\[", re.IGNORECASE)
+WORKFLOW_COMMANDS = re.compile(r"^([^\S\r\n]*::)(?=[^\s:])", re.MULTILINE)
+# Encoders that keep JSON safe inside HTML also escape these characters.
+HTML_ESCAPES = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026", "'": "\\u0027"})
+# The JUnit schema defines these attributes as counts, durations, line numbers or a timestamp. They stay as
+# written when they hold only such a value, so a configured value such as `1` cannot make the report invalid.
+SCHEMA_ATTRIBUTES = {"tests", "failures", "errors", "skipped", "disabled", "assertions", "time", "line", "timestamp"}
+SCHEMA_VALUE = re.compile(r"\d+(?:\.\d+)?|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?")
+
+
+def _credentials(text: str):
+    """Yield the span of each credential after its visible prefix, with the credential's placeholder."""
+    for pattern, placeholder in SECRETS:
+        for match in pattern.finditer(text):
+            if match.end(1) < match.end():
+                yield match.end(1), match.end(), placeholder
+
+
+def _encoded(value: str) -> set[str]:
+    """The value and its URL and form encoded forms."""
+    return {value, quote(value, safe=""), quote(value), quote_plus(value), quote_plus(value, safe="/")}
+
+
+def _python(value: str, mark: str) -> str:
+    """The value as Python writes it inside a string literal quoted with the given mark."""
+    return "".join("\\" + char if char in (mark, "\\") else char if char in "'\"" else repr(char)[1:-1]
+                   for char in value)
+
+
+def _escaped(value: str) -> set[str]:
+    """The value and its escaped forms."""
+    # Python escapes a quote with a backslash, and doubles a backslash, in either quoting style.
+    doubled = value.replace("\\", "\\\\")
+    forms = _encoded(value) | {repr(value)[1:-1], doubled.replace("'", "\\'"), doubled.replace('"', '\\"'),
+                               value.replace("'", "\\'"), value.replace('"', '\\"')}
+    escaped_json = set()
+    for ascii_only in (True, False):
+        escaped = json.dumps(value, ensure_ascii=ascii_only)[1:-1]
+        for form in (escaped, escaped.replace("/", "\\/")):
+            escaped_json.update({form, form.translate(HTML_ESCAPES)})
+    # pytest prints a string that holds JSON with repr, which escapes each JSON form once more.
+    return forms | escaped_json | {_python(form, mark) for form in escaped_json for mark in "'\""}
+
+
+def _forms(value: str) -> set[str]:
+    """The value in each uniform case, and its escaped forms."""
+    # Matching ignores case, but a non-ASCII letter encodes to other bytes or escapes in another case, so a
+    # value that holds one is also encoded in upper and lower case. An ASCII letter matches in any case.
+    cases = {value} if value.isascii() else {value, value.upper(), value.lower(), value.casefold()}
+    return {form for cased in cases for form in _escaped(cased)}
+
+
+def _literals(values) -> re.Pattern[str] | None:
+    """A pattern that finds every occurrence of the values, also where occurrences overlap.
+
+    The longest value goes first, so a value that contains another is found whole. A value
+    that is empty, only whitespace or itself a GUID is left to the GUID rule or ignored.
+    """
+    values = sorted({value for value in values if value.strip() and not GUID.fullmatch(value)},
+                    key=len, reverse=True)
+    return re.compile("(?=(" + "|".join(map(re.escape, values)) + "))", re.IGNORECASE) if values else None
+
+
+def configured(environ=os.environ) -> tuple[list[str], list[str]]:
+    """Return the configured group names, and the other configured values with the lines of each."""
+    groups = [name for name in re.split(r"[\s,]+", environ.get("MASK_RESOURCE_GROUPS", "")) if name]
+    raw = environ.get("SITE_OVERRIDES", "")
+    document = json.loads(raw) if raw.strip() else {}
+    if not isinstance(document, dict):
+        raise ValueError("Overrides must map Site names to field mappings.")
+    # The Site names and every string value, as the job log masks them.
+    strings = set(document)
+
+    def collect(value: object) -> None:
+        if isinstance(value, str):
+            strings.add(value)
+        elif isinstance(value, dict):
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    collect(document)
+    # A selector that matches no Site appears in the fixture error.
+    strings.add(environ.get("INTEGRATION_SELECTOR", "").strip())
+    strings.update(re.split(r"[\s,]+", environ.get("MASK_VALUES", "")))
+    strings.update(line.strip() for value in list(strings) for line in value.splitlines())
+    return groups, sorted(strings)
+
+
+class Masker:
+    """Mask text, numbering each distinct GUID and group in the order it first appears."""
+
+    def __init__(self, groups=(), secrets=()) -> None:
+        self.guids: dict[str, str] = {}
+        self.groups: dict[str, str] = {}
+        # A group also matches in its encoded forms, and shares one placeholder with them.
+        forms = {form: name for name in groups for form in _forms(name)}
+        self.group_keys = {form.casefold(): name.casefold() for form, name in forms.items()}
+        self.group_names = _literals(forms)
+        self.secret_values = _literals(form for value in secrets for form in _forms(value))
+
+    def _placeholder(self, value: str, start: int, end: int, spans: list) -> str:
+        # An overlap that includes a credential takes the placeholder of the credential that starts first.
+        credentials = [span for span in spans if span[2].startswith("<")]
+        if credentials:
+            return min(credentials, key=lambda span: (span[0], -span[1]))[2]
+        # A GUID or group that covers the whole overlap keeps its numbered placeholder.
+        whole = {kind for first, last, kind in spans if (first, last) == (start, end)}
+        if "guid" in whole:
+            # One GUID keeps one placeholder in either case.
+            return self.guids.setdefault(value.casefold(), f"<guid-{len(self.guids) + 1}>")
+        if "group" in whole:
+            key = self.group_keys.get(value.casefold(), unquote_plus(value).casefold())
+            return self.groups.setdefault(key, f"<resource-group-{len(self.groups) + 1}>")
+        return "<secret>"
+
+    def __call__(self, text: str) -> str:
+        # Every match is found in the same text, so a credential and a configured value cannot split each other.
+        text = ANSI.sub("", text)
+        spans = sorted([
+            *_credentials(text),
+            *((match.start(), match.start() + len(match[1]), "secret")
+              for match in (self.secret_values.finditer(text) if self.secret_values else ())),
+            *((match.start(), match.start() + len(match[1]), "group")
+              for match in (self.group_names.finditer(text) if self.group_names else ())),
+            *((match.start(), match.end(), "guid") for match in GUID.finditer(text)),
+        ])
+        # Overlapping matches are hidden together, so no part of either stays visible.
+        pieces, position, index = [], 0, 0
+        while index < len(spans):
+            start, end, _ = spans[index]
+            overlap = [spans[index]]
+            index += 1
+            while index < len(spans) and spans[index][0] < end:
+                end = max(end, spans[index][1])
+                overlap.append(spans[index])
+                index += 1
+            pieces += [text[position:start], self._placeholder(text[start:end], start, end, overlap)]
+            position = end
+        text = GUID_PART.sub("<guid-part>", "".join(pieces) + text[position:])
+        return WORKFLOW_COMMANDS.sub(r"\1 ", AGENT_COMMANDS.sub(r"\1 [", text))
+
+
+def mask_stream(source, target, mask: Masker) -> None:
+    for line in iter(source.readline, ""):
+        target.write(mask(line))
+        target.flush()
+
+
+def mask_junit(source: Path, target: Path, mask: Masker) -> None:
+    """Mask every text and attribute value into the target, which appears only once it is complete."""
+    tree = ElementTree.parse(source)
+    for element in tree.iter():
+        element.text = element.text and mask(element.text)
+        element.tail = element.tail and mask(element.tail)
+        for key, value in list(element.attrib.items()):
+            if not (key in SCHEMA_ATTRIBUTES and SCHEMA_VALUE.fullmatch(value)):
+                element.attrib[key] = mask(value)
+    partial = target.with_name(target.name + ".partial")
+    tree.write(partial, encoding="utf-8", xml_declaration=True)
+    os.replace(partial, target)
+
+
+def _remove(*paths: Path) -> bool:
+    """Remove each path, and return whether every one is gone."""
+    removed = True
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            removed = False
+    return removed
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Mask identifiers and secrets in live test output.")
+    modes = parser.add_subparsers(dest="mode", required=True)
+    modes.add_parser("stream", help="Mask standard input to standard output.")
+    junit = modes.add_parser("junit", help="Write a masked copy of a JUnit XML report. A missing report is skipped.")
+    junit.add_argument("source", type=Path, help="The raw report, which is never published.")
+    junit.add_argument("target", type=Path, help="The published report.")
+    arguments = parser.parse_args(argv)
+    if arguments.mode == "junit":
+        source, target = arguments.source, arguments.target
+        if source.resolve() == target.resolve():
+            print("The published report must be a separate path from the raw report.", file=sys.stderr)
+            return 1
+        # An earlier report at the published path is removed before anything can fail. A report that cannot
+        # be removed fails the step, so its upload does not run.
+        if not _remove(target, target.with_name(target.name + ".partial")):
+            print("An earlier report could not be removed, so nothing was published.", file=sys.stderr)
+            return 1
+    try:
+        mask = Masker(*configured())
+    except Exception:  # Without the configured values, nothing is masked or published.
+        print("The configured values to mask could not be read, so nothing was published.", file=sys.stderr)
+        return 1
+    if arguments.mode == "stream":
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+        mask_stream(sys.stdin, sys.stdout, mask)
+        return 0
+    if not source.exists():
+        print(f"The JUnit report {source.name} does not exist, so nothing was published.")
+        return 0
+    try:
+        mask_junit(source, target, mask)
+    except Exception:  # Any failure publishes nothing, whatever its cause, and a failed removal keeps this message.
+        _remove(target, target.with_name(target.name + ".partial"))
+        print(f"The JUnit report {source.name} could not be masked, so nothing was published.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
