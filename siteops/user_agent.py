@@ -116,6 +116,7 @@ def azure_cli_environment(environment: Mapping[str, str] | None = None) -> dict[
     if values.opted_out or _opted_out(child):
         return child
     existing = child.get(USER_AGENT_VARIABLE, "")
-    if f" {values.payload} " not in f" {existing} ":
+    # Any whitespace separates user agent products, so a tab counts too.
+    if not re.search(rf"(?<!\S){re.escape(values.payload)}(?!\S)", existing):
         child[USER_AGENT_VARIABLE] = f"{existing} {values.payload}" if existing else values.payload
     return child

@@ -131,9 +131,13 @@ def test_the_opt_out_name_ignores_case_only_on_windows(monkeypatch, platform, ad
     (DEFAULT, DEFAULT),
     (f"tool/2 {DEFAULT}", f"tool/2 {DEFAULT}"),
     (f"{DEFAULT} tool/3", f"{DEFAULT} tool/3"),
+    (f"tool/2\t{DEFAULT}", f"tool/2\t{DEFAULT}"),
+    (f"{DEFAULT}\ttool/3", f"{DEFAULT}\ttool/3"),
+    (f"x{DEFAULT}", f"x{DEFAULT} {DEFAULT}"),
 ], ids=[
     "empty", "whitespace-kept", "mention-in-comment", "other-version", "other-product",
     "other-payload", "partial-payload", "same-payload", "same-payload-last", "same-payload-first",
+    "same-payload-after-tab", "same-payload-before-tab", "prefixed-payload",
 ])
 def test_an_existing_agent_is_kept_as_given_and_this_payload_is_added_once(existing, expected):
     child = azure_cli_environment({AGENT: existing})
