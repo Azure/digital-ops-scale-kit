@@ -774,17 +774,28 @@ class TestDeployResourceGroup:
         assert result.success is False
         assert "InvalidTemplate" in result.error
 
-    def test_submit_transient_retries_then_polls(self, tmp_workspace, sample_bicep_template, monkeypatch):
+    def test_submit_transient_retries_after_azure_confirms_absence(self, tmp_workspace, sample_bicep_template, monkeypatch):
+        """A transient failure may have reached ARM, so each retry waits for Azure to report the deployment missing."""
         executor = AzCliExecutor(workspace=tmp_workspace)
         monkeypatch.setattr(executor, "_az_path", "/usr/bin/az")
+        monkeypatch.setattr("siteops.executor.DEPLOYMENT_NOTFOUND_GRACE_SECONDS", 0)
 
+        not_found = ToolCallResult(False, "", "ERROR: (DeploymentNotFound) Deployment 'test-deploy' could not be found.")
         responses = [
             ToolCallResult(False, "", "status code: 503 ServiceUnavailable"),
+            not_found,
             ToolCallResult(False, "", "status code: 503 ServiceUnavailable"),
+            not_found,
             _SUBMIT_OK,
             _show_result("Succeeded", outputs={}),
         ]
-        with patch.object(executor, "_run_az", side_effect=responses):
+        calls = []
+
+        def record(args, timeout=None, **kwargs):
+            calls.append(args[2])
+            return responses.pop(0)
+
+        with patch.object(executor, "_run_az", side_effect=record):
             with patch("siteops.executor.time.sleep"):
                 result = executor.deploy_resource_group(
                     subscription="sub-123",
@@ -797,6 +808,7 @@ class TestDeployResourceGroup:
                 )
 
         assert result.success is True
+        assert calls == ["create", "show", "create", "show", "create", "show"]
 
     def test_submit_timeout_falls_through_to_poll(self, tmp_workspace, sample_bicep_template, monkeypatch):
         executor = AzCliExecutor(workspace=tmp_workspace)

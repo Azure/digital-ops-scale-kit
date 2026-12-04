@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from source_snapshot import (
@@ -31,6 +32,7 @@ from siteops.package_builder import (
     create_producer_compilation_session,
     workspace_bicep_sources,
 )
+from siteops.sanitize import is_redaction_enabled
 from siteops.workspace_package import PackageInspection
 
 
@@ -61,6 +63,12 @@ def _index_identity(workspace: Path) -> str | None:
     return hashlib.sha256(index).hexdigest()
 
 
+def reportable_error(error: BaseException) -> str:
+    """Return an error's private detail unless output is redacted."""
+    private = getattr(error, "private_message", None)
+    return private if private and not is_redaction_enabled() else str(error)
+
+
 def build_committed_workspace(
     root: Path,
     source_sha: str,
@@ -76,8 +84,13 @@ def build_committed_workspace(
     engine_version: str = __version__,
     bicep_path: Path | None = None,
     check_index: bool = False,
+    require_features: Callable[[tuple[str, ...]], None] | None = None,
 ) -> tuple[PackageInspection, str | None]:
-    """Build from committed blobs after the caller validates the checkout."""
+    """Build from committed blobs after the caller validates the checkout.
+
+    `require_features` receives the features the package would record before
+    any template compiles, and can refuse them by raising.
+    """
     companions = tuple(dict.fromkeys((*includes, *licenses)))
     paths = (workspace, *companions)
     with tempfile.TemporaryDirectory(prefix="siteops-package-source-") as temporary:
@@ -99,7 +112,7 @@ def build_committed_workspace(
             snapshot, output, workspace=workspace, kit_id=kit_id, version=version,
             source_revision=source_sha, siteops_range=siteops_range,
             companions=companions, required_features=required_features,
-            engine_version=engine_version,
+            engine_version=engine_version, require_features=require_features,
             compilation_session_factory=lambda: create_producer_compilation_session(
                 snapshot, control_root, bicep_path=bicep_path,
             ),

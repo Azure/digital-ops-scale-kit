@@ -488,31 +488,30 @@ class TestDeploymentNameGeneration:
             "short",
             "dev",
             "step",
-            "20260102120000",
+            "20260102120000-0a1b2c3d",
         )
 
         assert len(deployment_name) <= 64
-        assert deployment_name == "short-dev-step-20260102120000"
+        assert deployment_name == "short-dev-step-20260102120000-0a1b2c3d"
 
     def test_long_name_gets_hash_suffix(self, complete_workspace):
-        """Long deployment names use a SHA-256 suffix when truncated."""
+        """Long deployment names cut the descriptive part and keep the whole run stamp."""
         orchestrator = Orchestrator(complete_workspace)
         deployment_name = orchestrator._prepared_deployment_name(
             "very-long-manifest-name",
             "very-long-site-name-that-exceeds-limits",
             "very-long-step-name",
-            "20260102120000",
+            "20260102120000-0a1b2c3d",
         )
 
-        assert len(deployment_name) <= 64
-        assert deployment_name.endswith("20260102120000")
+        assert len(deployment_name) == 64
         base_name = (
             "very-long-manifest-name-very-long-site-name-that-exceeds-limits-"
             "very-long-step-name"
         )
         expected_hash = hashlib.sha256(base_name.encode()).hexdigest()[:10]
-        expected_base = f"{base_name[:38]}-{expected_hash}"
-        assert deployment_name == f"{expected_base}-20260102120000"
+        expected_base = f"{base_name[:29]}-{expected_hash}"
+        assert deployment_name == f"{expected_base}-20260102120000-0a1b2c3d"
 
 
 class TestDeployParallelConfig:

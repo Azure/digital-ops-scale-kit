@@ -47,7 +47,8 @@ does not name the key. See [duplicate keys](migrating.md#duplicate-keys).
 
 Use a supported field in its correct container. A Site's operator metadata belongs
 in `labels` or `properties`. That advice does not apply to Manifest fields.
-Unknown authored names are not published.
+Manifest fields, including step fields, are closed, so a field that a newer Site
+Ops engine added is refused rather than ignored. Unknown authored names are not published.
 See [Site fields](site-configuration.md#what-a-site-file-is-checked-against).
 
 ## content.site-selector-misplaced
@@ -117,8 +118,14 @@ inheritance parent, not a directly deployable Site.
 
 A Manifest, or a Manifest it includes, lists a `requiredFeatures` entry that
 this Site Ops engine does not support. Install the Site Ops engine that the
-content release names. The engine refuses the Manifest before any operation
-runs, so nothing is deployed.
+content release names. The engine refuses each file before reading its steps,
+so nothing is deployed.
+
+## content.step-type-unsupported
+
+A step's `type` is not one the installed Site Ops engine supports. Correct the
+type, or omit it for a deployment step. See
+[step types](manifest-reference.md#step-types).
 
 ## content.other
 
@@ -469,6 +476,13 @@ the selected steps, then plan again.
 The local execution or observation deadline was reached.
 Confirm the provider state before another deployment. A local deadline does
 not establish whether cloud work completed.
+
+## provider.check-refused
+
+Reserved for a template that stops a Site through its own check, such as a
+Bicep `fail()`. Site Ops does not report this category in this release. Such a
+failure currently reports its own category, usually `provider.other`, and its
+message names the reason.
 
 ## provider.other
 

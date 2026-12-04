@@ -218,6 +218,17 @@ class TestClassifyAzError:
             ),
             ("ERROR: status code: 429 TooManyRequests", "transient"),
             ("ERROR: status code: 503 ServiceUnavailable", "transient"),
+            # ARM codes for a temporary server fault, a 408 or 5xx response, or throttling.
+            ("ERROR: (InternalServerError) Encountered internal server error.", "transient"),
+            ("ERROR: (BadGateway) The gateway received an invalid response.", "transient"),
+            ("ERROR: (GatewayTimeout) The gateway did not receive a response in time.", "transient"),
+            ("Code: RequestTimeout\nMessage: The request was not completed in time.", "transient"),
+            ("ERROR: (SubscriptionRequestsThrottled) Please try again after '6' seconds.", "transient"),
+            # The same words inside an identifier are not those codes.
+            ("ERROR: (InvalidParameter) 'retryOnInternalServerErrorCount' is not valid.", "unknown"),
+            ("ERROR: (InvalidParameter) 'maxBadGatewayRetries' is not valid.", "unknown"),
+            ("ERROR: (InvalidParameter) 'backendGatewayTimeoutSeconds' is not valid.", "unknown"),
+            ("ERROR: (InvalidParameter) 'http_RequestTimeout_ms' is not valid.", "unknown"),
             ("Command timed out after 60s", "transient"),
             ("connection reset by peer", "transient"),
             ("some unrecognized failure", "unknown"),
@@ -371,6 +382,19 @@ class TestWaitForCondition:
         assert result.success is False
         assert "failed-phase-3" in result.error
         mock_sleep.assert_not_called()
+
+    @pytest.mark.parametrize("code", ["InternalServerError", "BadGateway", "GatewayTimeout"])
+    def test_an_azure_server_error_keeps_polling(self, tmp_workspace, code):
+        ex = self._executor(tmp_workspace)
+        responses = [
+            ToolCallResult(False, "", f"ERROR: ({code}) The server could not complete the request."),
+            ToolCallResult(True, _tags_json("succeeded"), ""),
+        ]
+        with patch.object(ex, "_run_az", side_effect=responses) as run:
+            with patch("siteops.executor.time.sleep"):
+                result = ex.wait_for_condition(_condition(), 600, 1, "sub", "step", "site")
+        assert result.success is True
+        assert run.call_count == 2
 
     def test_permanent_error_fails_fast(self, tmp_workspace):
         ex = self._executor(tmp_workspace)

@@ -75,6 +75,7 @@ use Scale Kit.
 | If you... | Do this |
 |---|---|
 | Use Site Ops in any way | Install the v1.0.0b8 engine, and take workspace content, Azure Pipelines templates and helper scripts from the same release. See [the v1.0.0b8 engine](#install-the-v100b8-engine). |
+| Write a step field or `type` that Site Ops does not define, such as a misspelled one | Correct or remove it. See [unknown step fields and types](#unknown-step-fields-and-types). |
 | Limit the roles your deployment identity can assign | Allow Azure Device Registry Administrator, or set `skipSchemaRegistryRoleAssignment`. See [schema registry role](#schema-registry-role). |
 | Set `brokerConfig.backendRedundancyFactor` to 1, or upgrade an instance whose broker uses 1 | Use 2 or more. An existing instance needs a new installation. See [broker redundancy](#broker-redundancy). |
 | Upgrade AIO with `aio-upgrade` | Follow a supported upgrade path. When the upgrade stops, upgrade to the AIO release the message names first. See [upgrade path check](#upgrade-path-check). |
@@ -97,6 +98,28 @@ naming `requiredFeatures`, or with
 `type must be string, boolean or azureResourceId`. Take the Azure Pipelines
 templates and their helper scripts, such as
 `scripts/render-siteops-output.py`, from the same release.
+
+### Unknown step fields and types
+
+```text
+Manifest 'manifests/main.yaml' has unknown step 'deploy' key(s): `parmeters` (did you mean `parameters`?). Allowed: ['name', 'parameters', 'reports', 'scope', 'template', 'type', 'when']. This content may need a newer Site Ops engine.
+Step 'deploy' in 'manifests/main.yaml' has unsupported type `wiat`. Did you mean `wait`? Supported: deployment, kubectl, wait. This content may need a newer Site Ops engine.
+```
+
+Site Ops now refuses a step field or `type` that it does not define, with
+[`content.unknown-field`](diagnostics.md#contentunknown-field) or
+[`content.step-type-unsupported`](diagnostics.md#contentstep-type-unsupported).
+This covers the fields of a step, of a kubectl step's `arc` and of a wait
+step's `condition`. Earlier engines ignored an unknown field and ran a step
+with an unknown type as a template deployment. This affects custom Manifests
+and partials, in a workspace or a package you build. Official Scale Kit
+content from every release passes.
+
+Correct or remove the field or type. Removing an unknown field or `type` keeps
+what earlier engines did. Correcting a misspelled field, such as `parameters`
+or `when`, applies it for the first time, so review the plan before you
+deploy. If the content was written for a newer Site Ops engine, install that
+engine.
 
 ### Schema registry role
 
@@ -249,9 +272,37 @@ These need action only in uncommon cases.
   result document for more errors that stop them before anything is
   submitted, and a failed `plan --describe` records `"intent": "describe"`.
   Read the exit code and `status`, not whether stdout is empty.
-- `requires the package feature(s)`: if you build your own packages, require
-  `typed-input-maps/v1` and `step-reports/v1` where the content uses them.
-  See [workspace packages](workspace-packages.md#build-workspaces-declared-by-a-release).
+- `which its release declaration does not list`: if you build your own
+  packages, the producer now records each feature the content uses, such as
+  `typed-input-maps/v1` and `step-reports/v1`. A release declaration must
+  list them in `requiredFeatures`, and the release build names a missing one
+  before it compiles any template. See
+  [workspace packages](workspace-packages.md#build-workspaces-declared-by-a-release).
+- `may have reached Azure, and Azure could not confirm whether it exists`:
+  when a deployment submission fails with a transient error, Site Ops now
+  looks for the deployment by name before it submits again. It follows a
+  deployment that Azure shows, submits again only when Azure reports it
+  missing for two minutes, and otherwise reports the outcome as unknown with
+  the reason. It also reports unknown when the deployment's deadline passes
+  before it can submit again. A submission that times out is followed by name
+  and not submitted again. Inspect the deployment in Azure before you deploy
+  again.
+- Azure deployment names now end with the run's UTC start time and eight
+  characters of its run ID, such as
+  `aio-install-munich-aio-instance-20261204120000-0a1b2c3d`, so two runs never
+  share a name. Match a deployment by its `<manifest>-<Site>-<step>` prefix
+  rather than its whole name. When that prefix is longer than 40 characters,
+  the name keeps 29 characters of it and adds a 10 character SHA-256 suffix.
+- A step output reference such as `{{ steps.<step>.outputs.<output> }}` now
+  unwraps the ARM output envelope once, on the named output. An object inside
+  an output that has its own `type` and `value` keys resolves as written. Add
+  `.value` where custom content relied on the second unwrap.
+- Python code that calls the engine directly uses interfaces that changed. An
+  `Orchestrator` created with `dry_run=True` previews by default, and
+  `execute_plan` raises `ValueError` for an explicit apply. A preview never
+  calls the orchestrator's executor, whatever executor it holds.
+  `Manifest.required_features` also lists the features that Site Ops infers
+  from the content.
 - `Workspace pin not found. Create one with`: `siteops project show` without
   a pin now suggests
   `siteops --approved-source NAME project pin DIRECTORY --release RELEASE`.
@@ -917,12 +968,13 @@ Find text from the message in the first column, then follow the link.
 | Message contains | Release | See |
 |---|---|---|
 | `This package requires unsupported Site Ops features.`, or `has unknown top-level key(s)` naming `requiredFeatures` | v1.0.0b8 | [Install the v1.0.0b8 engine](#install-the-v100b8-engine) |
+| `has unknown step`, `has unsupported type` or `to text, one of:` | v1.0.0b8 | [Unknown step fields and types](#unknown-step-fields-and-types) |
 | `RoleAssignmentExists` from `aio-install` | v1.0.0b8 | [Schema registry role](#schema-registry-role) |
 | `The default broker runs with a backend redundancy factor of 1` | v1.0.0b8 | [Broker redundancy](#broker-redundancy) |
 | `Microsoft's supported upgrade list for AIO release` | v1.0.0b8 | [Upgrade path check](#upgrade-path-check) |
 | `Secret Sync needs` | v1.0.0b8 | [Secret Sync prerequisites](#secret-sync-prerequisites) |
 | `AIO release 2512 is deprecated` or `AIO release 2602 is deprecated` | v1.0.0b8 | [AIO releases 2512 and 2602](#aio-releases-2512-and-2602) |
-| `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `The trusted-root snapshot must be JSON Lines`, `must be a whole number`, `update-extensions would apply AIO` or `CPython 3.14.7 could not be downloaded.` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
+| `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `The trusted-root snapshot must be JSON Lines`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `may have reached Azure` or `CPython 3.14.7 could not be downloaded.` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `ModuleNotFoundError: No module named 'packaging'` or `Site Ops engine and template releases do not match.` | v1.0.0b7 | [Install the v1.0.0b7 engine](#install-the-v100b7-engine) |
 | `Azure CLI 2.70.0 or newer is required` or `A required local tool is unavailable` | v1.0.0b7 | [Azure CLI and local tools](#azure-cli-and-local-tools) |
 | `Noninteractive deployment requires --yes` | v1.0.0b7 | [Deployment confirmation](#deployment-confirmation) |

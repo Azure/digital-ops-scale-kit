@@ -18,7 +18,7 @@ by.
 
 ARM also refuses, at deployment validation, a template with more than 64
 user-defined functions, a limit that neither `az bicep build` nor
-`az bicep snapshot` enforces. The last test compiles each template that a
+`az bicep snapshot` enforces. A later test compiles each template that a
 shipped manifest step deploys and counts them.
 """
 
@@ -32,6 +32,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from siteops.models import DeploymentStep, Manifest
 from tests.workspace import catalog_harness as harness
 from tests.workspace.conftest import az_path
 
@@ -182,3 +183,70 @@ def test_no_deployed_template_exceeds_the_arm_function_limit(workspace):
         if count > _ARM_FUNCTION_LIMIT
     ]
     assert not over, "\n".join(over)
+
+
+def _writes(template: dict, depth: int = 0) -> list[str]:
+    """Name each resource a deployment of this compiled template would write."""
+    resources = template.get("resources", [])
+    symbolic = isinstance(resources, dict)
+    writes = []
+    for key, resource in resources.items() if symbolic else enumerate(resources):
+        properties = resource.get("properties") or {}
+        if symbolic and resource.get("existing") is True:
+            continue
+        if (
+            str(resource.get("type")).casefold() == "microsoft.resources/deployments" and depth < 8
+            and isinstance(properties.get("template"), dict) and "templateLink" not in properties
+            and str(properties.get("mode", "Incremental")).casefold() == "incremental"
+        ):
+            writes.extend(f"{key} > {inner}" for inner in _writes(properties["template"], depth + 1))
+        else:
+            writes.append(str(key))
+    return writes
+
+
+def _read_only_violations(workspace: Path, manifests: list[Path]) -> tuple[list[Path], list[str]]:
+    """Compile each template that a `check-` or `resolve-` step deploys, as the Manifest parser reads the steps,
+    and name what each would write."""
+    templates = sorted({
+        workspace / step.template
+        for manifest in manifests
+        for step in Manifest.from_file(manifest, workspace_root=workspace).steps
+        if isinstance(step, DeploymentStep) and step.name.startswith(("check-", "resolve-"))
+    })
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(templates)))) as pool:
+        compiled = dict(zip(templates, pool.map(_compiled, templates)))
+    found = [f"{template.relative_to(workspace).as_posix()}: {', '.join(writes)}"
+             for template, document in compiled.items() if (writes := _writes(document))]
+    return templates, found
+
+
+def test_official_check_and_resolve_steps_write_nothing(workspace):
+    """Every `check-` and `resolve-` step only reads: its compiled template declares only `existing`
+    resources and inline Incremental deployments that do the same. The docs promise this for
+    official content, so a check that refuses never leaves a change behind."""
+    from tests.workspace.test_manifest_validation import _all_manifest_files
+
+    templates, found = _read_only_violations(workspace, _all_manifest_files(workspace))
+    assert len(templates) >= 5, templates
+    assert not found, "Check and resolve templates must only read:\n  " + "\n  ".join(found)
+
+
+def test_a_nested_manifest_check_step_that_writes_is_found(tmp_path):
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "check.json").write_text(json.dumps({
+        "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+        "contentVersion": "1.0.0.0",
+        "resources": [{"type": "Microsoft.Resources/tags", "apiVersion": "2022-09-01", "name": "default",
+                       "properties": {"tags": {}}}],
+    }), encoding="utf-8")
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(yaml.safe_dump({
+        "apiVersion": "siteops/v1", "kind": "Manifest", "metadata": {"name": "nested"},
+        "spec": {"selector": "env=dev", "steps": [{"name": "check-writes", "template": "templates/check.json"}]},
+    }), encoding="utf-8")
+
+    templates, found = _read_only_violations(tmp_path, [manifest])
+
+    assert templates == [tmp_path / "templates" / "check.json"]
+    assert found == ["templates/check.json: 0"]

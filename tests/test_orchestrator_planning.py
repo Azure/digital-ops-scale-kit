@@ -41,6 +41,7 @@ from siteops.planning import (
     OperationIdentity,
     OutputValue,
     PlanDisposition,
+    PlanExecutionMode,
     PlanIntent,
     PlanNotExecutableError,
     PlanProjection,
@@ -2707,7 +2708,7 @@ def test_dry_run_preserves_chained_outputs_for_command_preview(tmp_path):
         )
 
     with patch.object(
-        orchestrator.executor,
+        orchestrator._preview_executor,
         "deploy_resource_group",
         side_effect=deploy,
     ):
@@ -2752,7 +2753,7 @@ def test_dry_run_preserves_chained_wait_for_no_poll_preview(tmp_path):
 
     with (
         patch.object(
-            orchestrator.executor,
+            orchestrator._preview_executor,
             "deploy_resource_group",
             return_value=DeploymentResult(
                 success=True,
@@ -2762,7 +2763,7 @@ def test_dry_run_preserves_chained_wait_for_no_poll_preview(tmp_path):
             ),
         ),
         patch.object(
-            orchestrator.executor,
+            orchestrator._preview_executor,
             "wait_for_condition",
             side_effect=preview_wait,
         ),
@@ -2773,6 +2774,84 @@ def test_dry_run_preserves_chained_wait_for_no_poll_preview(tmp_path):
     assert captured["resource_id"] == (
         "{{ steps.first.outputs.resourceId }}"
     )
+
+
+def _mixed_workspace(tmp_path):
+    """A workspace whose Manifest has group and subscription deployments, kubectl and wait steps."""
+    workspace = _workspace(tmp_path)
+    (workspace / "sites" / "sub-site.yaml").write_text(
+        yaml.safe_dump({"apiVersion": "siteops/v1", "kind": "Site", "name": "sub-site",
+                        "subscription": "sub", "location": "eastus"}),
+        encoding="utf-8",
+    )
+    manifest_path = _write_manifest(
+        workspace,
+        [
+            {"name": "first", "template": "templates/first.json"},
+            {"name": "everywhere", "template": "templates/first.json", "scope": "subscription"},
+            {
+                "name": "apply",
+                "type": "kubectl",
+                "operation": "apply",
+                "arc": {"name": "cluster", "resourceGroup": "rg-test"},
+                "files": ["config.yaml"],
+            },
+            {
+                "name": "wait",
+                "type": "wait",
+                "condition": {
+                    "type": "arm-tag",
+                    "resourceId": "/subscriptions/sub/resourceGroups/rg-test",
+                    "tagKey": "state",
+                    "expectedValue": "ready",
+                },
+                "timeoutMinutes": 5,
+                "pollIntervalSeconds": 10,
+            },
+        ],
+        sites=["test-site", "sub-site"],
+    )
+    return workspace, manifest_path
+
+
+@pytest.mark.parametrize("held", ["replaced", "turned-live"])
+@pytest.mark.parametrize("mode", [PlanExecutionMode.PREVIEW, "preview"])
+def test_a_preview_dispatches_nothing_to_the_executor_it_holds(tmp_path, monkeypatch, mode, held):
+    workspace, manifest_path = _mixed_workspace(tmp_path)
+    orchestrator = Orchestrator(workspace, dry_run=True)
+    plan = orchestrator.build_plan(manifest_path, intent=PlanIntent.EXECUTABLE)
+    command = MagicMock(side_effect=AssertionError("No command in a preview"))
+    if held == "replaced":
+        orchestrator.executor = MagicMock(side_effect=AssertionError("No call in a preview"))
+    else:
+        # The public executor of a dry run orchestrator, switched to live.
+        orchestrator.executor.dry_run = False
+        monkeypatch.setattr(orchestrator.executor, "_run_az", command)
+        monkeypatch.setattr(orchestrator.executor, "_run_kubectl", command)
+        monkeypatch.setattr("siteops.executor.subprocess.run", command)
+
+    execution = orchestrator.execute_plan(plan, mode=mode)
+
+    assert execution.status is RunStatus.SUCCEEDED
+    succeeded = {(op.identity.step, op.kind.value) for site in execution.sites for op in site.operations
+                 if op.status is OperationStatus.SUCCEEDED}
+    assert {("first", "deployment"), ("everywhere", "deployment"), ("apply", "kubectl"), ("wait", "wait")} <= succeeded
+    command.assert_not_called()
+    if held == "replaced":
+        assert orchestrator.executor.method_calls == []
+
+
+def test_a_preview_reads_no_execution_setting(tmp_path, monkeypatch):
+    workspace, manifest_path = _mixed_workspace(tmp_path)
+    plan = Orchestrator(workspace, dry_run=True).build_plan(manifest_path, intent=PlanIntent.EXECUTABLE)
+    monkeypatch.setenv("SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS", "0")
+    orchestrator = Orchestrator(workspace)
+    orchestrator.executor = MagicMock(side_effect=AssertionError("No call in a preview"))
+
+    execution = orchestrator.execute_plan(plan, mode="preview")
+
+    assert execution.status is RunStatus.SUCCEEDED
+    assert orchestrator.executor.method_calls == []
 
 
 def test_redacted_wait_validation_omits_resolved_output_values(

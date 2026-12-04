@@ -30,7 +30,7 @@ from tests.yaml_documents import cached_safe_load
 sys.path.insert(0, str(SCRIPTS))
 
 from siteops_release import ReleaseIntentError  # noqa: E402
-from workspace_release import WorkspaceBuild, load_workspace_builds  # noqa: E402
+from workspace_release import WorkspaceBuild, WorkspaceReleaseError, load_workspace_builds  # noqa: E402
 
 CANDIDATE = cached_safe_load((ROOT / ".github" / "workflows" / "_release-candidate.yaml").read_text())
 WORKSPACE_WORKFLOW = cached_safe_load((ROOT / ".github" / "workflows" / "_workspace-distribution.yaml").read_text())
@@ -190,6 +190,87 @@ def test_release_producer_failure_preserves_output_absence(repository, tmp_path,
     result = _produce(repository, sha, output)
     assert result.returncode != 0 and not result.stdout
     assert not output.exists()
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_release_producer_names_an_inferred_feature_the_declaration_lacks(repository, tmp_path, listed):
+    request = _workspace(repository)
+    manifest = repository / "workspace" / "manifests" / "storage" / "manifest.yaml"
+    document = cached_safe_load(manifest.read_text(encoding="utf-8"))
+    document["steps"][0]["reports"] = {"warnings": "warnings"}
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    if listed:
+        request["compatibility"]["requiredFeatures"] = ["manifest/v1", "step-reports/v1"]
+    _write_record(repository, _declaration([request]))
+    sha = _commit(repository, "inferred feature")
+    output = tmp_path / "assets"
+    result = _produce(repository, sha, output)
+    if listed:
+        assert result.returncode == 0, result.stdout + result.stderr
+        record = json.loads((output / "workspace-builds.json").read_text())
+        assert "step-reports/v1" in record["workspaces"][0]["compatibility"]["requiredFeatures"]
+        return
+    assert result.returncode != 0 and not result.stdout
+    assert (
+        "needs Site Ops feature(s) step-reports/v1, which its release declaration does not list"
+    ) in result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("redacted", [True, False])
+def test_release_producer_names_the_workspace_of_an_unlisted_feature_only_without_redaction(
+    repository, tmp_path, monkeypatch, redacted,
+):
+    request = _workspace(repository)
+    manifest = repository / "workspace" / "manifests" / "storage" / "manifest.yaml"
+    document = cached_safe_load(manifest.read_text(encoding="utf-8"))
+    document["steps"][0]["reports"] = {"warnings": "warnings"}
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    _write_record(repository, _declaration([request]))
+    sha = _commit(repository, "unlisted feature")
+    monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "1" if redacted else "0")
+
+    result = _produce(repository, sha, tmp_path / "assets")
+
+    assert result.returncode != 0 and not result.stdout
+    assert (
+        "needs Site Ops feature(s) step-reports/v1, which its release declaration does not list. "
+        "Add them to its compatibility.requiredFeatures."
+    ) in result.stderr
+    assert ("Workspace 'workspace'" in result.stderr) is not redacted
+
+
+@pytest.mark.parametrize("redacted", [True, False])
+def test_release_producer_prints_content_detail_only_without_redaction(repository, tmp_path, monkeypatch, redacted):
+    request = _workspace(repository)
+    manifest = repository / "workspace" / "manifests" / "storage" / "manifest.yaml"
+    document = cached_safe_load(manifest.read_text(encoding="utf-8"))
+    document["steps"][0]["paramters"] = []
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    _write_record(repository, _declaration([request]))
+    sha = _commit(repository, "misspelled step field")
+    monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "1" if redacted else "0")
+
+    result = _produce(repository, sha, tmp_path / "assets")
+
+    assert result.returncode != 0 and not result.stdout
+    if redacted:
+        assert "content.unknown-field" in result.stderr and "paramters" not in result.stderr
+    else:
+        assert "`paramters` (did you mean `parameters`?)" in result.stderr
+
+
+def test_a_release_declaration_lists_the_features_its_package_records():
+    build = WorkspaceBuild(
+        "workspace", "fixture.storage", "workspace.zip", ">=1.0.0b1,<2", ("LICENSE",),
+        required_features=("manifest/v1",),
+    )
+    build.require_listed_features(("compiled-templates/v1", "manifest/v1"))
+    with pytest.raises(WorkspaceReleaseError, match=r"needs Site Ops feature\(s\) step-reports/v1, typed-input-maps/v1,"):
+        build.require_listed_features(("compiled-templates/v1", "manifest/v1", "typed-input-maps/v1", "step-reports/v1"))
+    WorkspaceBuild(
+        "workspace", "fixture.storage", "workspace.zip", ">=1.0.0b1,<2", ("LICENSE",),
+    ).require_listed_features(("manifest/v1", "compiled-templates/v1"))
 
 
 def test_release_producer_preserves_existing_directory_and_files(repository, tmp_path):

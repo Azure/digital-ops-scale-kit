@@ -14,8 +14,10 @@ from pathlib import Path
 import pytest
 import yaml
 
+from siteops.diagnostics import ContentError
 from siteops.models import (
     CONDITION_PATTERN,
+    NEWER_ENGINE_HINT,
     AnyCondition,
     ArcCluster,
     DeploymentStep,
@@ -1331,6 +1333,191 @@ class TestManifest:
             site,
         )
         assert result == "parameters/dev/2603.yaml"
+
+
+def _manifest_file(tmp_path: Path, steps: list, *, features: list | None = None, nested: bool = False,
+                   name: str = "main.yaml", extra: dict | None = None) -> Path:
+    body = {"sites": ["site-a"], "steps": steps, **(extra or {})}
+    if features is not None:
+        body["requiredFeatures"] = features
+    document = (
+        {"apiVersion": "siteops/v1", "kind": "Manifest", "metadata": {"name": "main"}, "spec": body}
+        if nested else {"name": "main", **body}
+    )
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    return path
+
+
+def _load_error(path: Path) -> ContentError:
+    with pytest.raises(ContentError) as error:
+        Manifest.from_file(path, workspace_root=path.parent)
+    return error.value
+
+
+_KUBECTL = {"name": "apply", "type": "kubectl", "operation": "apply",
+            "arc": {"name": "c", "resourceGroup": "rg"}, "files": ["a.yaml"]}
+_WAIT = {"name": "settle", "type": "wait", "condition": {
+    "type": "arm-tag", "resourceId": "/subscriptions/s/resourceGroups/rg", "tagKey": "k", "expectedValue": "v",
+}}
+
+
+class TestClosedStepSchema:
+    """Step keys and types are closed, so a field or type from a newer engine is never dropped."""
+
+    @pytest.mark.parametrize(("step", "unknown", "suggestion"), [
+        ({"name": "d", "template": "t.json", "parmeters": []}, "parmeters", "parameters"),
+        ({"name": "d", "type": "deployment", "template": "t.json", "outputs": {}}, "outputs", None),
+        ({**_KUBECTL, "fles": ["b.yaml"]}, "fles", "files"),
+        ({**_KUBECTL, "scope": "resourceGroup"}, "scope", None),
+        ({**_WAIT, "timeoutMinute": 5}, "timeoutMinute", "timeoutMinutes"),
+    ], ids=["deployment-typo", "deployment-novel", "kubectl-typo", "kubectl-misplaced", "wait-typo"])
+    def test_an_unknown_step_key_is_refused(self, tmp_path, step, unknown, suggestion):
+        error = _load_error(_manifest_file(tmp_path, [step]))
+        message = str(error)
+        assert error.diagnostic.code == "content.unknown-field"
+        assert f"unknown step '{step['name']}' key(s): `{unknown}`" in message
+        if suggestion is None:
+            assert "did you mean" not in message.lower()
+        else:
+            assert f"did you mean `{suggestion}`?" in message
+        assert message.endswith(NEWER_ENGINE_HINT)
+
+    @pytest.mark.parametrize(("step", "context"), [
+        ({**_KUBECTL, "arc": {"name": "c", "resourceGroup": "rg", "subscription": "s"}}, "step 'apply' arc"),
+        ({**_WAIT, "condition": {**_WAIT["condition"], "tagValue": "v"}}, "step 'settle' condition"),
+    ], ids=["arc", "condition"])
+    def test_an_unknown_nested_step_key_is_refused(self, tmp_path, step, context):
+        error = _load_error(_manifest_file(tmp_path, [step]))
+        assert error.diagnostic.code == "content.unknown-field"
+        assert f"unknown {context} key(s)" in str(error)
+        assert str(error).endswith(NEWER_ENGINE_HINT)
+
+    @pytest.mark.parametrize(("step_type", "suggestion"), [
+        ("wiat", "wait"), ("read", None), ("Deployment", "deployment"),
+    ])
+    def test_an_unsupported_step_type_is_refused(self, tmp_path, step_type, suggestion):
+        error = _load_error(_manifest_file(tmp_path, [{"name": "s", "type": step_type, "template": "t.json"}]))
+        message = str(error)
+        assert error.diagnostic.code == "content.step-type-unsupported"
+        assert f"unsupported type `{step_type}`" in message
+        if suggestion is None:
+            assert "did you mean" not in message.lower()
+        else:
+            assert f"Did you mean `{suggestion}`?" in message
+        assert "Supported: deployment, kubectl, wait." in message
+        assert message.endswith(NEWER_ENGINE_HINT)
+
+    @pytest.mark.parametrize(("nested", "extra", "context"), [
+        (False, {"selectr": "env=dev"}, "top-level"),
+        (True, {"paralel": 2}, "spec"),
+    ], ids=["flat", "spec"])
+    def test_an_unknown_manifest_key_names_a_newer_engine(self, tmp_path, nested, extra, context):
+        error = _load_error(_manifest_file(tmp_path, [{"name": "d", "template": "t.json"}], nested=nested, extra=extra))
+        assert error.diagnostic.code == "content.unknown-field"
+        assert f"unknown {context} key(s)" in str(error) and "(did you mean" in str(error)
+        assert str(error).endswith(NEWER_ENGINE_HINT)
+
+    def test_an_unknown_nested_top_level_key_names_a_newer_engine(self, tmp_path):
+        path = tmp_path / "main.yaml"
+        path.write_text(yaml.safe_dump({
+            "apiVersion": "siteops/v1", "kind": "Manifest", "metadata": {"name": "main"},
+            "spec": {"sites": ["site-a"], "steps": [{"name": "d", "template": "t.json"}]}, "specs": {},
+        }), encoding="utf-8")
+        error = _load_error(path)
+        assert error.diagnostic.code == "content.unknown-field"
+        assert "unknown top-level key(s): `specs` (did you mean `spec`?)" in str(error)
+        assert str(error).endswith(NEWER_ENGINE_HINT)
+
+    def test_an_unknown_reports_key_names_a_newer_engine(self, tmp_path):
+        step = {"name": "d", "template": "t.json", "reports": {"warnings": "w", "errors": "e"}}
+        error = _load_error(_manifest_file(tmp_path, [step]))
+        assert error.diagnostic.code == "content.unknown-field"
+        assert "unknown step 'd' reports key(s): `errors`" in str(error)
+        assert str(error).endswith(NEWER_ENGINE_HINT)
+
+    def test_an_unknown_include_key_names_a_newer_engine(self, tmp_path):
+        _manifest_file(tmp_path, [{"name": "p", "template": "t.json"}], name="part.yaml")
+        error = _load_error(_manifest_file(tmp_path, [{"include": "part.yaml", "whne": "{{ site.labels.a == 'b' }}"}]))
+        assert error.diagnostic.code == "content.unknown-field"
+        assert "`whne` (did you mean `when`?)" in str(error)
+        assert str(error).endswith(NEWER_ENGINE_HINT)
+
+    def test_an_unknown_wait_condition_type_names_a_newer_engine(self, tmp_path):
+        step = {**_WAIT, "condition": {**_WAIT["condition"], "type": "arm-tags"}}
+        with pytest.raises(ValueError) as error:
+            Manifest.from_file(_manifest_file(tmp_path, [step]), workspace_root=tmp_path)
+        assert "unknown condition type 'arm-tags'. Did you mean `arm-tag`?" in str(error.value)
+        assert str(error.value).endswith(NEWER_ENGINE_HINT)
+
+    def test_the_public_guidance_names_a_newer_engine(self, tmp_path):
+        error = _load_error(_manifest_file(tmp_path, [{"name": "d", "template": "t.json", "parmeters": []}]))
+        assert "newer Site Ops engine" in error.diagnostic.document()["guidance"]
+
+    @pytest.mark.parametrize("step", [
+        {"name": "d", "type": "deployment", "template": "t.json", "scope": "subscription", "when": None,
+         "parameters": ["p.yaml"]},
+        {**_KUBECTL, "when": None},
+        {**_WAIT, "timeoutMinutes": 5, "pollIntervalSeconds": 10,
+         "condition": {**_WAIT["condition"], "failurePattern": "Failed"}},
+    ], ids=["deployment", "kubectl", "wait"])
+    def test_every_supported_key_still_loads(self, tmp_path, step):
+        manifest = Manifest.from_file(_manifest_file(tmp_path, [step]), workspace_root=tmp_path)
+        assert [loaded.name for loaded in manifest.steps] == [step["name"]]
+
+
+class TestDeclaredFeatureRefusal:
+    """A declared feature the engine lacks is the reason given, not the syntax that needs it."""
+
+    @pytest.mark.parametrize("nested", [False, True], ids=["flat", "nested"])
+    def test_it_comes_before_an_unknown_step_type_or_key(self, tmp_path, nested):
+        path = _manifest_file(
+            tmp_path, [{"name": "r", "type": "read", "list": "x"}, {"name": "d", "template": "t", "novel": 1}],
+            features=["future-steps/v9"], nested=nested,
+        )
+        error = _load_error(path)
+        assert error.diagnostic.code == "content.feature-unsupported"
+        assert "future-steps/v9" in str(error)
+
+    def test_it_comes_before_an_unknown_top_level_key(self, tmp_path):
+        error = _load_error(_manifest_file(
+            tmp_path, [{"name": "d", "template": "t"}], features=["future-steps/v9"], extra={"outputs": {}},
+        ))
+        assert error.diagnostic.code == "content.feature-unsupported"
+
+    def test_an_include_is_refused_before_its_steps_parse(self, tmp_path):
+        _manifest_file(
+            tmp_path, [{"name": "r", "type": "read"}], features=["future-steps/v9"], name="partial.yaml",
+        )
+        with pytest.raises(ValueError) as error:
+            Manifest.from_file(
+                _manifest_file(tmp_path, [{"include": "partial.yaml"}]), workspace_root=tmp_path,
+            )
+        assert "future-steps/v9" in str(error.value)
+        assert error.value.diagnostic.code == "content.feature-unsupported"
+
+    def test_a_malformed_declaration_is_reported_with_the_other_field_errors(self, tmp_path):
+        error = _load_error(_manifest_file(tmp_path, [{"name": "d", "template": "t"}], features="future/v9"))
+        assert error.diagnostic.code == "content.invalid-type"
+
+    def test_declared_features_collect_across_includes(self, tmp_path):
+        _manifest_file(
+            tmp_path, [{"name": "p", "template": "t"}], features=["composition/v1", "manifest/v1"],
+            name="partial.yaml",
+        )
+        manifest = Manifest.from_file(
+            _manifest_file(tmp_path, [{"include": "partial.yaml"}], features=["manifest/v1"]),
+            workspace_root=tmp_path,
+        )
+        assert manifest.declared_features == ("manifest/v1", "composition/v1")
+        assert manifest.required_features == ("manifest/v1", "composition/v1")
+
+    def test_the_positional_signature_is_unchanged(self, tmp_path):
+        source = tmp_path / "manifest.yaml"
+        manifest = Manifest("m", "", ["site"], [], None, ParallelConfig(), [], [], ("manifest/v1",), source)
+        assert (manifest.required_features, manifest.source_path, manifest.declared_features) == (
+            ("manifest/v1",), source, (),
+        )
 
 
 class TestSiteProperties:

@@ -205,7 +205,9 @@ exit code 130.
 
 Each run generates a fresh identifier. It appears in `local-private` JSON for
 correlating one execution and is not published, so public automation should
-not depend on it.
+not depend on it. Each Azure deployment name of the run ends with the run's
+UTC start time and the first eight characters of this identifier, such as
+`aio-install-munich-aio-instance-20261204120000-0a1b2c3d`.
 
 ## Read failure diagnostics
 
@@ -220,6 +222,7 @@ explains the outcome but does not change its status, retries or exit code.
 | `tool-unavailable` | A required local tool is unavailable | None |
 | `timeout` | Local execution or observation reached its deadline | None |
 | `other` | The cause is unrecognized or completion cannot be established | None |
+| `check-refused` | Reserved and not reported in this release. A template that stops a Site through its own check, such as a Bicep `fail()`, reports its own category, usually `other` | None |
 
 Azure codes are admitted only from supported structured error fields, with
 exact case. Text alone can explain a category but cannot supply an Azure code.

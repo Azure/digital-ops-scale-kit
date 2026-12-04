@@ -1,17 +1,18 @@
 """End-to-end planning and execution tests for materialized workspace packages."""
 
+import argparse
 import hashlib
 import json
 import shutil
 import subprocess
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 
-from siteops import package_builder
+from siteops import cli, package_builder
 from siteops import workspace_package as package
 from siteops.artifacts import ArtifactError, PayloadFile
 from siteops.compilation import (
@@ -570,6 +571,93 @@ def test_acquired_include_cannot_escape_materialized_workspace(tmp_path):
     assert "resolves outside the workspace root" in result.diagnostics[0].detail
 
 
+def _reports_binding(tmp_path):
+    """A package whose Manifest needs `step-reports/v1`, which the package does not declare."""
+    manifest = yaml.safe_dump(
+        {
+            "apiVersion": "siteops/v1",
+            "kind": "Manifest",
+            "name": "reports",
+            "sites": ["operator"],
+            "steps": [{
+                "name": "check",
+                "template": "templates/check.json",
+                "reports": {"warnings": "warnings"},
+            }],
+        },
+        sort_keys=False,
+    ).encode()
+    return _manual_binding(
+        tmp_path,
+        {
+            "manifests/main.yaml": manifest,
+            "templates/check.json": json.dumps(_arm_template()).encode(),
+        },
+    )
+
+
+def test_acquired_manifest_needs_only_features_its_package_declares(tmp_path):
+    binding = _reports_binding(tmp_path)
+    orchestrator = Orchestrator(
+        binding.workspace,
+        site_config_root=_operator_project(tmp_path),
+        materialized_package=binding,
+    )
+
+    result = orchestrator.build_plan(binding.manifest_path, intent=PlanIntent.EXECUTABLE)
+    validation = orchestrator.validate(binding.manifest_path)
+
+    assert result.status is PlanStatus.INVALID
+    expected = "needs Site Ops feature(s) step-reports/v1, which its package does not declare"
+    assert expected in result.diagnostics[0].detail
+    assert expected in validation.diagnostics[0].private_detail
+
+
+def test_a_packaged_manifest_is_admitted_before_any_resource_read(tmp_path):
+    binding = _reports_binding(tmp_path)
+    orchestrator = Orchestrator(
+        binding.workspace,
+        site_config_root=_operator_project(tmp_path),
+        materialized_package=binding,
+    )
+    args = argparse.Namespace(command="inputs", input_file=None, input_values=None, read_resources=True)
+    reader = MagicMock(side_effect=AssertionError("No resource read before admission"))
+
+    with patch("siteops.cli.new_arm_reader", reader), pytest.raises(ArtifactError, match="its package does not declare"):
+        cli._resolve_typed_site(MagicMock(), args, manifest_path=binding.manifest_path, orchestrator=orchestrator)
+    reader.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["required_features", "declared_features"])
+@pytest.mark.parametrize("supplied", [True, False], ids=["supplied", "loaded"])
+def test_a_manifest_model_with_an_unsupported_feature_is_refused(tmp_path, supplied, field):
+    workspace = tmp_path / "workspace"
+    (workspace / "manifests").mkdir(parents=True)
+    (workspace / "templates").mkdir()
+    (workspace / "templates" / "main.json").write_text(json.dumps(_arm_template()), encoding="utf-8")
+    path = workspace / "manifests" / "main.yaml"
+    path.write_text(yaml.safe_dump({
+        "name": "main", "sites": ["operator"],
+        "steps": [{"name": "deploy", "template": "templates/main.json"}],
+    }), encoding="utf-8")
+    orchestrator = Orchestrator(workspace, site_config_root=_operator_project(tmp_path))
+    manifest = orchestrator.load_manifest(path)
+    setattr(manifest, field, ("future-steps/v9",))
+
+    result = orchestrator.build_plan(
+        path, intent=PlanIntent.DESCRIBE, manifest=manifest if supplied else None,
+    )
+    validation = orchestrator.validate(path, manifest=manifest if supplied else None)
+
+    if supplied:
+        assert result.status is PlanStatus.INVALID
+        assert "content.feature-unsupported" in [diagnostic.code for diagnostic in result.diagnostics]
+        assert [diagnostic.code for diagnostic in validation.diagnostics] == ["content.feature-unsupported"]
+    else:
+        assert result.status is not PlanStatus.INVALID
+        assert not validation.diagnostics
+
+
 def test_unexpected_materialized_file_stops_build_plan(tmp_path):
     binding = _compiled_binding(tmp_path)
     project = _operator_project(tmp_path)
@@ -720,10 +808,12 @@ def test_acquired_static_kubectl_paths_fail_before_tool_preflight(tmp_path, file
         ("config.yaml", False, RunStatus.SUCCEEDED, 1),
         ("https://example.invalid/config.yaml", False, RunStatus.FAILED, 0),
         ("../outside.yaml", False, RunStatus.FAILED, 0),
-        ("config.yaml", True, RunStatus.SUCCEEDED, 1),
-        ("https://example.invalid/config.yaml", True, RunStatus.FAILED, 0),
-        ("../outside.yaml", True, RunStatus.FAILED, 0),
-        (None, True, RunStatus.SUCCEEDED, 1),
+        # A preview never runs the producer, so its outputs stay deferred and
+        # no operation reaches the provider.
+        ("config.yaml", True, RunStatus.SUCCEEDED, 0),
+        ("https://example.invalid/config.yaml", True, RunStatus.SUCCEEDED, 0),
+        ("../outside.yaml", True, RunStatus.SUCCEEDED, 0),
+        (None, True, RunStatus.SUCCEEDED, 0),
     ],
 )
 def test_acquired_runtime_kubectl_paths_are_checked_before_provider_mutation(
@@ -808,6 +898,7 @@ def test_acquired_runtime_kubectl_paths_are_checked_before_provider_mutation(
     assert result.executable
     assert execution.status is expected_status
     assert len(provider.kubectl) == kubectl_calls
+    assert bool(provider.deployments) is not dry_run
     if provider.kubectl:
         assert provider.kubectl[0]["files"] == [
             "{{ steps.produce.outputs.manifestPath }}" if runtime_path is None else "config.yaml"

@@ -233,7 +233,7 @@ _B7_FEATURES = frozenset({
 @pytest.mark.parametrize("relative", [
     "manifests/storage/inputs.yaml", "manifests/flat.inputs.yaml", "manifests/other/Inputs.YAML",
 ])
-def test_producer_requires_the_map_feature_for_a_string_map_contract(snapshot, tmp_path, relative):
+def test_producer_records_the_map_feature_for_a_string_map_contract(snapshot, tmp_path, relative):
     contract = snapshot / "workspace" / relative
     contract.parent.mkdir(parents=True, exist_ok=True)
     manifest = snapshot / "workspace" / "manifests" / "storage" / "manifest.yaml"
@@ -242,16 +242,14 @@ def test_producer_requires_the_map_feature_for_a_string_map_contract(snapshot, t
     elif relative == "manifests/flat.inputs.yaml":
         shutil.copyfile(manifest, contract.with_name("flat.yaml"))
     contract.write_text(_MAP_CONTRACT, encoding="utf-8")
-    output = tmp_path / "package.zip"
-    with pytest.raises(ArtifactError) as rejected:
-        _build(snapshot, output)
-    assert str(rejected.value) == (
-        f"Input contract 'workspace/{relative}' declares a stringMap input, which requires "
-        "the package feature typed-input-maps/v1."
+    built = _build(snapshot, tmp_path / "inferred.zip")
+    assert built.metadata.required_features == tuple(sorted(
+        (package.COMPILED_TEMPLATE_FEATURE, "manifest/v1", package.TYPED_INPUT_MAPS_FEATURE)
+    ))
+    requested = _build(
+        snapshot, tmp_path / "requested.zip", required_features=("manifest/v1", package.TYPED_INPUT_MAPS_FEATURE),
     )
-    assert not output.exists()
-    built = _build(snapshot, output, required_features=("manifest/v1", package.TYPED_INPUT_MAPS_FEATURE))
-    assert package.TYPED_INPUT_MAPS_FEATURE in built.metadata.required_features
+    assert requested.metadata.required_features == built.metadata.required_features
 
 
 @pytest.mark.parametrize(("relative", "contents"), [
@@ -290,12 +288,90 @@ def test_producer_admits_a_manifest_feature_that_every_package_declares(snapshot
     assert built.metadata.required_features == (package.COMPILED_TEMPLATE_FEATURE, "manifest/v1")
 
 
+def test_producer_keeps_a_manifest_content_error(snapshot, tmp_path):
+    manifest = snapshot / "workspace" / "manifests" / "storage" / "manifest.yaml"
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace("template:", "templat:", 1), encoding="utf-8")
+    with pytest.raises(ArtifactError) as error:
+        _build(snapshot, tmp_path / "package.zip")
+    public, private = str(error.value), error.value.private_message
+    assert error.value.code == "content.unknown-field"
+    assert public == (
+        "A workspace Manifest failed content validation with content.unknown-field. "
+        "Output without redaction names the file and the remedy."
+    )
+    assert private.startswith("Manifest 'manifests/storage/manifest.yaml' has unknown step")
+    assert "`templat` (did you mean `template`?)" in private and "newer Site Ops engine" in private
+    assert str(snapshot) not in private
+
+
+@pytest.mark.parametrize("redacted", [True, False])
+def test_package_producer_prints_content_detail_only_without_redaction(git_snapshot, tmp_path, monkeypatch, redacted):
+    root, _ = git_snapshot
+    manifest = root / "workspace" / "manifests" / "storage" / "manifest.yaml"
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace("template:", "templat:", 1), encoding="utf-8")
+    _git(root, "commit", "--quiet", "-am", "misspell a step field")
+    monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "1" if redacted else "0")
+
+    result = _producer(root, _git(root, "rev-parse", "HEAD"), tmp_path / "package.zip")
+
+    assert result.returncode == 1 and not (tmp_path / "package.zip").exists()
+    if redacted:
+        assert "content.unknown-field" in result.stderr
+        assert "templat" not in result.stderr and "manifests/storage" not in result.stderr
+    else:
+        assert "Manifest 'manifests/storage/manifest.yaml' has unknown step" in result.stderr
+        assert "(did you mean `template`?)" in result.stderr
+
+
+def test_producer_offers_its_features_for_refusal_before_compiling(snapshot, tmp_path, monkeypatch):
+    seen = []
+
+    def refuse(features):
+        seen.append(set(features))
+        raise ArtifactError("unlisted feature")
+
+    def no_compiler(*args, **kwargs):
+        raise AssertionError("No template compiles before the feature check")
+
+    monkeypatch.setattr(package_builder, "TemplateCompilationSession", no_compiler)
+    with pytest.raises(ArtifactError, match="unlisted feature"):
+        _build(snapshot, tmp_path / "package.zip", require_features=refuse, compilation_session_factory=no_compiler)
+    assert seen == [{package.COMPILED_TEMPLATE_FEATURE, "manifest/v1"}]
+    assert not (tmp_path / "package.zip").exists()
+
+
 def test_producer_fails_closed_on_an_unreadable_contract_sidecar(snapshot, tmp_path):
     (snapshot / "workspace" / "manifests" / "storage" / "inputs.yaml").write_text(
         "kind: SiteInputContract\nkind: SiteInputContract\n", encoding="utf-8",
     )
-    with pytest.raises(ArtifactError, match="^Input contract 'workspace/manifests/storage/inputs.yaml' could not be read"):
+    with pytest.raises(ArtifactError) as error:
         _build(snapshot, tmp_path / "package.zip")
+    assert str(error.value) == (
+        "An input contract could not be read to check its required features. "
+        "Output without redaction names the file."
+    )
+    assert error.value.private_message.startswith(
+        "Input contract 'workspace/manifests/storage/inputs.yaml' could not be read"
+    )
+
+
+@pytest.mark.parametrize("redacted", [True, False])
+def test_package_producer_names_an_unreadable_contract_only_without_redaction(
+    git_snapshot, tmp_path, monkeypatch, redacted,
+):
+    root, _ = git_snapshot
+    (root / "workspace" / "manifests" / "storage" / "inputs.yaml").write_text(
+        "kind: SiteInputContract\nkind: SiteInputContract\n", encoding="utf-8",
+    )
+    _git(root, "add", ".")
+    _git(root, "commit", "--quiet", "-m", "unreadable input contract")
+    monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "1" if redacted else "0")
+
+    result = _producer(root, _git(root, "rev-parse", "HEAD"), tmp_path / "package.zip")
+
+    assert result.returncode == 1
+    assert "could not be read to check its required features" in result.stderr
+    assert ("inputs.yaml" in result.stderr) is not redacted
 
 
 def test_engine_without_the_map_feature_refuses_the_package(snapshot, tmp_path, monkeypatch):

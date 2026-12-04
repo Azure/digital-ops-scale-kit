@@ -18,6 +18,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import datetime, timezone
@@ -94,6 +95,7 @@ from siteops.models import (
     _normalize_site_identifier,
     _read_manifest_spec,
     _validate_resource,
+    admit_manifest_features,
     check_site_references,
     format_when_condition,
     parse_selector,
@@ -527,6 +529,11 @@ _EXECUTION_SETTINGS = (
     (OperationKind.KUBECTL, ARC_PROXY_MAX_PORT_RETRIES),
     (OperationKind.WAIT, WAIT_MAX_CONSECUTIVE_ERRORS),
 )
+
+
+def _new_run_id() -> str:
+    """Return a new run ID. Its first eight characters end every deployment name of the run."""
+    return str(uuid.uuid4())
 
 
 def _check_execution(plan: DeploymentPlan, *, read_settings: bool) -> None:
@@ -1026,6 +1033,9 @@ class Orchestrator:
             if executor is not None
             else AzCliExecutor(workspace=self.workspace, dry_run=dry_run)
         )
+        # A preview runs every operation through a private executor that only
+        # logs what it would run, never through the public or a supplied one.
+        self._preview_executor = AzCliExecutor(workspace=self.workspace, dry_run=True)
         self._params_cache: dict[Path, dict[str, Any]] = {}
         self._params_cache_lock = threading.Lock()
         self._composition_cache: dict[
@@ -1088,12 +1098,18 @@ class Orchestrator:
         return resolved
 
     def load_manifest(self, path: Path) -> Manifest:
-        """Load the selected manifest with the same input guards used by preparation."""
-        return Manifest.from_file(
+        """Load the selected manifest with the input guards and feature admission used by preparation.
+
+        An acquired Manifest is admitted against its package here, so no caller
+        reads or deploys anything for a Manifest that its package does not cover.
+        """
+        manifest = Manifest.from_file(
             self._require_manifest_path(path),
             workspace_root=self.workspace,
             input_path_guard=self._guard_manifest_input,
         )
+        self._admit_manifest(manifest)
+        return manifest
 
     def manifest_name(self, path: Path) -> str:
         """Read the selected manifest's name from its header, without expanding includes."""
@@ -1121,6 +1137,26 @@ class Orchestrator:
             raise ArtifactError(
                 "The acquired manifest model does not match the selected "
                 "package entry."
+            )
+
+    def _admit_manifest(self, manifest: Manifest) -> None:
+        """Admit the features a loaded or supplied Manifest needs, before any operation.
+
+        A supplied model is admitted like a loaded file, and an acquired one
+        may need only features that its package declares, which package
+        admission already checked against this engine.
+        """
+        features = manifest.needed_features()
+        admit_manifest_features(features, manifest.source_path)
+        if self._materialized_package is None:
+            return
+        missing = sorted(
+            set(features) - set(self._materialized_package.inspection.metadata.required_features)
+        )
+        if missing:
+            raise ArtifactError(
+                f"The selected manifest needs Site Ops feature(s) {', '.join(missing)}, "
+                "which its package does not declare."
             )
 
     def _content_file(self, reference: str, *, label: str) -> Path:
@@ -3557,6 +3593,7 @@ class Orchestrator:
                     manifest,
                     manifest_path,
                 )
+                self._admit_manifest(manifest)
         except (ValueError, OSError, yaml.YAMLError) as e:
             return ValidationResult(
                 errors.error(e, subject="manifest", source=manifest_path).diagnostics,
@@ -5293,6 +5330,7 @@ class Orchestrator:
                     manifest,
                     manifest_path,
                 )
+                self._admit_manifest(manifest)
             if sites is None:
                 sites = self.resolve_sites(manifest, selector)
         except NoTargetingError as error:
@@ -5604,13 +5642,18 @@ class Orchestrator:
         manifest_name: str,
         target_name: str,
         step_name: str,
-        timestamp: str,
+        run_stamp: str,
     ) -> str:
+        """Name an Azure deployment from its Manifest, Site and step, ending with the run stamp.
+
+        The run stamp is the run's UTC start second and eight characters of its
+        run ID, so two runs never share a name. ARM allows 64 characters, so a
+        long descriptive part is cut and given a hash, and the run stamp is kept.
+        """
         base_name = f"{manifest_name}-{target_name}-{step_name}"
         max_length = 64
-        timestamp_length = 14
         hash_length = 10
-        max_base = max_length - timestamp_length - 1
+        max_base = max_length - len(run_stamp) - 1
         if len(base_name) > max_base:
             name_hash = hashlib.sha256(
                 base_name.encode()
@@ -5618,7 +5661,7 @@ class Orchestrator:
             base_name = (
                 f"{base_name[:max_base - hash_length - 1]}-{name_hash}"
             )
-        return f"{base_name}-{timestamp}"
+        return f"{base_name}-{run_stamp}"
 
     @staticmethod
     def _resolved_plan_string(
@@ -5789,7 +5832,7 @@ class Orchestrator:
                 timestamp,
             )
             if operation.scope is OperationScope.SUBSCRIPTION:
-                return self.executor.deploy_subscription(
+                return self._dispatcher(execution_mode).deploy_subscription(
                     subscription=target.subscription,
                     location=target.location,
                     template_path=template_path,
@@ -5799,7 +5842,7 @@ class Orchestrator:
                     site_name=target.name,
                     stop_requested=stop_requested,
                 )
-            return self.executor.deploy_resource_group(
+            return self._dispatcher(execution_mode).deploy_resource_group(
                 subscription=target.subscription,
                 resource_group=target.resource_group or "",
                 template_path=template_path,
@@ -5873,7 +5916,7 @@ class Orchestrator:
                             diagnostic=error,
                         )
             if details.operation == "apply":
-                return self.executor.kubectl_apply(
+                return self._dispatcher(execution_mode).kubectl_apply(
                     cluster_name=cluster_name,
                     resource_group=resource_group,
                     subscription=target.subscription,
@@ -5964,7 +6007,7 @@ class Orchestrator:
                 ),
                 diagnostic=diagnostic_from_error(error, subject="manifest"),
             ) from error
-        return self.executor.wait_for_condition(
+        return self._dispatcher(execution_mode).wait_for_condition(
             condition=condition,
             timeout_minutes=details.timeout_minutes,
             poll_interval_seconds=details.poll_interval_seconds,
@@ -6414,7 +6457,11 @@ class Orchestrator:
                     return True
         return False
 
-    def _bind_plan_capabilities(self, plan: DeploymentPlan) -> None:
+    def _dispatcher(self, mode: PlanExecutionMode) -> AzCliExecutor:
+        """Return the executor that runs operations in this mode. A preview only ever reaches its private one."""
+        return self._preview_executor if mode is PlanExecutionMode.PREVIEW else self.executor
+
+    def _bind_plan_capabilities(self, plan: DeploymentPlan, executor: AzCliExecutor | None = None) -> None:
         azure_cli: Path | None = None
         kubectl: Path | None = None
         for capability in plan.capabilities:
@@ -6448,7 +6495,7 @@ class Orchestrator:
                     raise ValueError(
                         "kubectl capability provider has no executable path."
                     )
-        self.executor.bind_tool_paths(
+        (executor or self.executor).bind_tool_paths(
             azure_cli=azure_cli,
             kubectl=kubectl,
         )
@@ -6522,29 +6569,49 @@ class Orchestrator:
         self,
         result: PlanBuildResult,
         *,
-        mode: PlanExecutionMode = PlanExecutionMode.APPLY,
+        mode: PlanExecutionMode | str | None = None,
         progress: ProgressCallback | None = None,
         stop_requested: threading.Event | None = None,
     ) -> RunResult:
-        """Execute one previously prepared plan and return typed outcomes."""
+        """Execute one previously prepared plan and return typed outcomes.
+
+        `mode` is a `PlanExecutionMode` or its value, and any other value is
+        refused before anything runs. Without it, an orchestrator created with
+        `dry_run=True` previews and any other applies, and such an orchestrator
+        refuses an explicit apply. The resolved mode decides the preflight and
+        the dispatch. A preview runs no operation: each one goes to an executor
+        that only logs what it would run, whatever executor this orchestrator
+        holds.
+        """
+        if mode is not None:
+            try:
+                mode = PlanExecutionMode(mode)
+            except ValueError:
+                raise ValueError(f"Execution mode must be 'apply' or 'preview', not {mode!r}.") from None
+        if self.dry_run and mode is PlanExecutionMode.APPLY:
+            raise ValueError("An orchestrator created with dry_run=True previews and cannot apply a plan.")
+        mode = PlanExecutionMode.PREVIEW if self.dry_run else mode or PlanExecutionMode.APPLY
         if not result.executable or result.plan is None:
             raise PlanNotExecutableError(result)
         plan = result.plan
+        run_id = _new_run_id()
         progress_owner = _ProgressOwner(progress)
         stop_requested = stop_requested if stop_requested is not None else threading.Event()
         try:
-            self.check_execution(result)
+            _check_execution(plan, read_settings=mode is PlanExecutionMode.APPLY)
             self._validate_materialized_plan(plan)
-            self._bind_plan_capabilities(plan)
+            self._bind_plan_capabilities(plan, self._dispatcher(mode))
             if not plan.targets:
-                return RunResult.from_sites((), elapsed=0.0)
+                return RunResult.from_sites((), elapsed=0.0, run_id=run_id)
 
             logger.info(
                 f"Deploying '{plan.manifest_name}' to "
                 f"{len(plan.targets)} Site(s) "
                 f"(parallel: {ParallelConfig(plan.max_parallel_sites)})"
             )
-            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+            # Every deployment name of this run ends with this stamp, so a run
+            # never follows another run's deployment by name.
+            timestamp = f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}-{run_id.replace('-', '')[:8]}"
             start_time = time.monotonic()
             results_by_target: dict[str, SiteResult] = {}
             operation_outputs: dict[
@@ -6716,9 +6783,10 @@ class Orchestrator:
                 elapsed=time.monotonic() - start_time,
                 interrupted=interrupted,
                 diagnostics=tuple(diagnostics),
+                run_id=run_id,
             )
         finally:
-            self.executor.close()
+            self._dispatcher(mode).close()
 
     def deploy(
         self,

@@ -658,8 +658,7 @@ def _resolve_data_reference(
         )
 
     current: Any = operation_outputs
-    for segment in reference.output_path:
-        current = _unwrap_arm_output(current)
+    for index, segment in enumerate(reference.output_path):
         if not isinstance(current, Mapping) or segment not in current:
             if mode is PlanExecutionMode.PREVIEW:
                 return _render_data_reference(reference)
@@ -674,7 +673,11 @@ def _resolve_data_reference(
                 ),
             )
         current = current[segment]
-    return _unwrap_arm_output(current)
+        if index == 0:
+            # ARM wraps each named output as `{type, value}`. The data inside is
+            # the template's own and is never unwrapped.
+            current = _unwrap_arm_output(current)
+    return current
 
 
 def _unwrap_arm_output(value: Any) -> Any:

@@ -12,7 +12,11 @@ from typing import Any
 from siteops_release_assets import ARCHIVE_NAME, PROOF_SUFFIX, validate_asset_name
 
 from siteops.artifacts import relative_artifact_path
-from siteops.workspace_compatibility import require_engine_version, validate_engine_range
+from siteops.workspace_compatibility import (
+    COMPILED_TEMPLATE_FEATURE,
+    require_engine_version,
+    validate_engine_range,
+)
 
 MAX_WORKSPACE_BUILDS = 64
 WORKSPACE_DESCRIPTOR = "siteops-workspaces.json"
@@ -20,7 +24,13 @@ BUILD_RECORD = "workspace-builds.json"
 
 
 class WorkspaceReleaseError(ValueError):
-    """The declaration does not define one complete, unambiguous workspace asset set."""
+    """The declaration does not define one complete, unambiguous workspace asset set.
+
+    `private_message`, when set, names local values such as a workspace path
+    for output that is not redacted.
+    """
+
+    private_message: str | None = None
 
 
 def _record(
@@ -104,6 +114,24 @@ class WorkspaceBuild:
 
     def require_engine(self, version: str) -> None:
         require_engine_version(self.siteops_range, version)
+
+    def require_listed_features(self, recorded: tuple[str, ...]) -> None:
+        """Require the reviewed declaration to list every feature the package will record.
+
+        The build calls this before any template compiles, so an unlisted
+        feature is named before a package exists. The package always records
+        the listed features, so it then records exactly the declared list.
+        """
+        listed = set(self.required_features or ("manifest/v1",)) | {COMPILED_TEMPLATE_FEATURE}
+        unlisted = sorted(set(recorded) - listed)
+        if unlisted:
+            needs = (
+                f"needs Site Ops feature(s) {', '.join(unlisted)}, which its release declaration "
+                "does not list. Add them to its compatibility.requiredFeatures."
+            )
+            error = WorkspaceReleaseError(f"A workspace {needs}")
+            error.private_message = f"Workspace '{self.workspace}' {needs}"
+            raise error
 
 
 def load_workspace_builds(value: Any, *, engine_version: str) -> tuple[WorkspaceBuild, ...]:

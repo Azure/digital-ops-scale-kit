@@ -523,6 +523,18 @@ Error: Step 'aio-instance' references unknown step 'schema-reg' in parameters/p.
 
 **Solution**: Check step names in manifest match the references in parameter files.
 
+### "This content may need a newer Site Ops engine"
+
+```
+Step 'deploy' in 'manifests/main.yaml' has unsupported type `wiat`. Did you mean `wait`? Supported: deployment, kubectl, wait. This content may need a newer Site Ops engine.
+```
+
+**Cause**: A step uses a field or `type` that this engine does not define,
+either a typo or content written for a newer Site Ops engine.
+
+**Solution**: Correct the field or type the message names. For content from a
+newer release, install the engine that the release names.
+
 ### Site looks wrong after inheritance / overlay
 
 When a Site's resolved values disagree with what you expect (wrong location, missing label, an overlay in `sites.local/` or an extras dir not taking effect), preview the fully-resolved shape:
