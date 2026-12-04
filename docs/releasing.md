@@ -24,6 +24,9 @@ the reviewed files on `main`.
 
 CI run titles identify the selected mode and branch. The **Overview** summary
 shows ordinary checks and only the optional path selected for that run.
+Every pull request to `main` runs CI. **Overview** fails when a check it shows
+does not pass or any job it needs fails or is cancelled, so it can stand for
+the whole run.
 The graph still contains the workflow's other branches because GitHub controls
 its layout. Detailed installation and release reports remain in their jobs.
 

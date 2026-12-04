@@ -31,6 +31,9 @@ on:
       # The single Site group, read only to refuse a fleet group that matches it.
       E2E_SITE_RESOURCE_GROUP:
         required: false
+      # The Site group pool, read only to refuse a fleet group that matches a member.
+      E2E_SITE_RESOURCE_GROUPS:
+        required: false
 
 permissions:
   contents: read
@@ -39,6 +42,7 @@ permissions:
 concurrency:
   group: fleet-acceptance-${{ github.repository }}-${{ inputs.environment }}
   cancel-in-progress: false
+  queue: max
 
 env:
   FLEET_CANDIDATE: ${{ inputs.candidate }}
@@ -156,6 +160,7 @@ jobs:
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       E2E_FLEET_RESOURCE_GROUPS: ${{ secrets.E2E_FLEET_RESOURCE_GROUPS }}
       E2E_SITE_RESOURCE_GROUP: ${{ secrets.E2E_SITE_RESOURCE_GROUP }}
+      E2E_SITE_RESOURCE_GROUPS: ${{ secrets.E2E_SITE_RESOURCE_GROUPS }}
     steps:
       # Rerunning only failed jobs would mix this attempt with earlier outputs.
       - name: Require one complete fleet attempt
@@ -249,6 +254,7 @@ jobs:
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       E2E_FLEET_RESOURCE_GROUPS: ${{ secrets.E2E_FLEET_RESOURCE_GROUPS }}
       E2E_SITE_RESOURCE_GROUP: ${{ secrets.E2E_SITE_RESOURCE_GROUP }}
+      E2E_SITE_RESOURCE_GROUPS: ${{ secrets.E2E_SITE_RESOURCE_GROUPS }}
       SLOT: ${{ matrix.slot }}
       FLEET_STARTED_AT: ${{ needs.prepare.outputs.started-at }}
     steps:
@@ -395,6 +401,7 @@ jobs:
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       E2E_FLEET_RESOURCE_GROUPS: ${{ secrets.E2E_FLEET_RESOURCE_GROUPS }}
       E2E_SITE_RESOURCE_GROUP: ${{ secrets.E2E_SITE_RESOURCE_GROUP }}
+      E2E_SITE_RESOURCE_GROUPS: ${{ secrets.E2E_SITE_RESOURCE_GROUPS }}
       FLEET_STARTED_AT: ${{ needs.prepare.outputs.started-at }}
     steps:
       # Rerunning only failed jobs would mix this attempt with earlier outputs.
@@ -587,6 +594,7 @@ jobs:
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       E2E_FLEET_RESOURCE_GROUPS: ${{ secrets.E2E_FLEET_RESOURCE_GROUPS }}
       E2E_SITE_RESOURCE_GROUP: ${{ secrets.E2E_SITE_RESOURCE_GROUP }}
+      E2E_SITE_RESOURCE_GROUPS: ${{ secrets.E2E_SITE_RESOURCE_GROUPS }}
     steps:
       # Rerunning only failed jobs would mix this attempt with earlier outputs.
       - name: Require one complete fleet attempt

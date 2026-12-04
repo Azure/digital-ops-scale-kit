@@ -22,3 +22,13 @@ updates:
       prefix: "chore(actions)"
     cooldown:
       default-days: 7
+    groups:
+      # CodeQL's init and analyze steps come from one repository and update together.
+      codeql:
+        patterns:
+          - "github/codeql-action/*"
+      # One pull request updates an action in every directory, so its pins stay equal.
+      actions:
+        group-by: dependency-name
+        patterns:
+          - "*"

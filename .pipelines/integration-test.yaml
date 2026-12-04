@@ -117,13 +117,22 @@ jobs:
                   pytest $PYTEST_ARGS \
                     -v --tb=long \
                     -m integration \
-                    --junitxml="$RESULTS_DIRECTORY/integration-results.xml"
+                    --junitxml="$RESULTS_DIRECTORY/integration-results.xml" \
+                    2>&1 | python3 -I -S -B scripts/mask-test-output.py stream
               env:
                 MANIFEST: ${{ parameters.manifest }}
                 SITE_OVERRIDES: $(SITE_OVERRIDES)
                 INTEGRATION_SKIP_CLEANUP: ${{ parameters.skipCleanup }}
                 INTEGRATION_SELECTOR: ${{ parameters.selector }}
-                RESULTS_DIRECTORY: $(Build.ArtifactStagingDirectory)
+                RESULTS_DIRECTORY: $(Agent.TempDirectory)/test-reports
+
+            # Failures, warnings and properties can carry identifiers. pytest writes the raw report to the agent
+            # temporary directory, and only the masked copy is published, also when the tests fail.
+            - script: python3 -I -S -B scripts/mask-test-output.py junit "$(Agent.TempDirectory)/test-reports/integration-results.xml" "$(Build.ArtifactStagingDirectory)/integration-results.xml"
+              displayName: Mask test results
+              condition: always()
+              env:
+                SITE_OVERRIDES: $(SITE_OVERRIDES)
 
             - task: PublishTestResults@2
               displayName: Publish test results

@@ -289,12 +289,19 @@ class TestAioInstallVersioning:
             )
 
 
+@pytest.fixture(scope="module")
+def redeploy_result(orchestrator, selector, aio_install_result):
+    """Re-deploy aio-install once. Both idempotency tests compare the first install with it."""
+    return orchestrator.deploy(
+        manifest_path=WORKSPACE_PATH / "manifests" / "aio-install" / "manifest.yaml",
+        selector=selector,
+    )
+
+
 class TestAioInstallIdempotency:
     """Validate that re-deploying produces the same results."""
 
-    def test_redeploy_preserves_resource_ids(
-        self, orchestrator, selector, aio_install_result
-    ):
+    def test_redeploy_preserves_resource_ids(self, aio_install_result, redeploy_result):
         """Re-deploying resolves the same resources.
 
         A resource id is derived from its name, so this catches a resource that
@@ -302,15 +309,11 @@ class TestAioInstallIdempotency:
         delete and recreate under the same name produces the same id. The
         extension identity below is what covers that.
         """
-        result2 = orchestrator.deploy(
-            manifest_path=WORKSPACE_PATH / "manifests" / "aio-install" / "manifest.yaml",
-            selector=selector,
-        )
-        assert result2.status is RunStatus.SUCCEEDED
+        assert redeploy_result.status is RunStatus.SUCCEEDED
 
         for name in site_names(aio_install_result):
             step1 = find_step(aio_install_result, name, "aio-instance")
-            step2 = find_step(result2, name, "aio-instance")
+            step2 = find_step(redeploy_result, name, "aio-instance")
             for output_name in ("aio", "customLocation", "aioExtension"):
                 v1 = assert_output_exists(step1, output_name)
                 v2 = assert_output_exists(step2, output_name)
@@ -321,9 +324,7 @@ class TestAioInstallIdempotency:
                     f"({id1!r} -> {id2!r})"
                 )
 
-    def test_redeploy_does_not_recreate_the_aio_extension(
-        self, orchestrator, selector, aio_install_result
-    ):
+    def test_redeploy_does_not_recreate_the_aio_extension(self, aio_install_result, redeploy_result):
         """The extension's managed identity survives a second deploy.
 
         Azure assigns a principal id when it creates the identity, and a new one
@@ -332,18 +333,14 @@ class TestAioInstallIdempotency:
         cannot do. A recreated extension drops every role assignment granted to
         the old principal, and both deploys still report success.
         """
-        result2 = orchestrator.deploy(
-            manifest_path=WORKSPACE_PATH / "manifests" / "aio-install" / "manifest.yaml",
-            selector=selector,
-        )
-        assert result2.status is RunStatus.SUCCEEDED
+        assert redeploy_result.status is RunStatus.SUCCEEDED
 
         for name in site_names(aio_install_result):
             before = assert_output_exists(
                 find_step(aio_install_result, name, "aio-instance"), "aioExtension"
             ).get("identityPrincipalId")
             after = assert_output_exists(
-                find_step(result2, name, "aio-instance"), "aioExtension"
+                find_step(redeploy_result, name, "aio-instance"), "aioExtension"
             ).get("identityPrincipalId")
 
             assert before, (

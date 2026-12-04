@@ -125,17 +125,13 @@ def test_diagnostic_requires_ci_and_admission_without_release_authority():
     assert verifier["needs"] == "attest" and verifier["runs-on"] == "ubuntu-24.04"
     assert verifier["permissions"] == {"contents": "read", "actions": "read"}
     assert all("if" not in job for job in (signer, verifier))
-    pins = {
-        "actions/attest": "1e69f48acb82d1966a394da916b4c1698aa569d6",
-        "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-        "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
-    }
+    # The shared pin check in test_distribution_workflows.py owns the SHA format and consistency.
+    actions = {"actions/attest", "actions/upload-artifact", "actions/download-artifact"}
     for job in (signer, verifier):
         assert job["timeout-minutes"] <= 10 and "environment" not in job
         for item in job["steps"]:
             if "uses" in item:
-                action, pin = item["uses"].split("@")
-                assert pins[action] == pin
+                assert item["uses"].partition("@")[0] in actions
     attest = step("attest", "Attest the diagnostic subject")
     assert attest["with"] == {
         "subject-path": "${{ runner.temp }}/attestation-check/runner-check.txt", "show-summary": False,

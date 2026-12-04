@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,7 @@ from tests.actions_expressions import dispatch_inputs, evaluate, job_runs, truth
 from tests.native_bundle import NETWORK_BLOCK, publish_assets
 from tests.native_bundle import bundle_factory as bundle_factory
 from tests.native_uv_consumers import MANAGED_PYTHON, linux_archives
-from tests.shell_helpers import run_script
+from tests.shell_helpers import run_script, write_executable
 from tests.yaml_documents import cached_safe_load
 
 ROOT = Path(__file__).parent.parent
@@ -178,8 +179,8 @@ def _e2e_results(request="success", prep="success", fleet="success", groups="suc
 @pytest.mark.parametrize(("inputs", "needs", "cancelled", "expected"), [
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"}, _e2e_results(), False,
                  {"fleet-request", "prep", "fleet", "site-groups", "e2e", "acceptance"}, id="release-acceptance"),
-    pytest.param({"scenario": "aio", "candidate": ""}, _e2e_results(request="skipped", groups="skipped"), False,
-                 {"prep", "e2e"}, id="ordinary-aio-after-skipped-optional-jobs"),
+    pytest.param({"scenario": "aio", "candidate": ""}, _e2e_results(request="skipped"), False,
+                 {"prep", "site-groups", "e2e"}, id="ordinary-aio-checks-groups-before-cells"),
     pytest.param({"scenario": "aio", "candidate": "selected"}, _e2e_results(request="skipped"), False,
                  {"prep", "site-groups", "e2e"}, id="standalone-candidate-aio"),
     pytest.param({"scenario": "fleet", "candidate": "selected"}, _e2e_results(prep="skipped", groups="skipped"), False,
@@ -195,13 +196,13 @@ def _e2e_results(request="success", prep="success", fleet="success", groups="suc
                  {"fleet-request", "prep", "acceptance"}, id="missing-candidate-rejected-by-prep"),
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"},
                  _e2e_results(request="failure", prep="skipped", fleet="skipped"), False,
-                 {"fleet-request", "site-groups", "acceptance"}, id="request-rejected"),
+                 {"fleet-request", "acceptance"}, id="request-rejected"),
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"},
                  _e2e_results(request="skipped", prep="skipped", fleet="skipped"), False,
-                 {"fleet-request", "site-groups", "acceptance"}, id="request-skipped"),
+                 {"fleet-request", "acceptance"}, id="request-skipped"),
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"},
                  _e2e_results(request="cancelled", prep="skipped", fleet="skipped"), False,
-                 {"fleet-request", "site-groups", "acceptance"}, id="request-cancelled"),
+                 {"fleet-request", "acceptance"}, id="request-cancelled"),
     # Direct results are independent here so that a passed prep cannot mask a rejected request.
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"},
                  _e2e_results(request="failure"), False,
@@ -211,19 +212,20 @@ def _e2e_results(request="success", prep="success", fleet="success", groups="suc
                  {"fleet-request", "site-groups", "e2e", "acceptance"}, id="request-skipped-despite-passed-prep"),
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"},
                  _e2e_results(prep="failure"), False,
-                 {"fleet-request", "prep", "site-groups", "acceptance"}, id="prep-rejected-despite-passed-request"),
+                 {"fleet-request", "prep", "acceptance"}, id="prep-rejected-despite-passed-request"),
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"},
                  _e2e_results(prep="skipped"), False,
-                 {"fleet-request", "prep", "site-groups", "acceptance"}, id="prep-skipped-despite-passed-request"),
+                 {"fleet-request", "prep", "acceptance"}, id="prep-skipped-despite-passed-request"),
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"},
                  _e2e_results(prep="cancelled"), False,
-                 {"fleet-request", "prep", "site-groups", "acceptance"}, id="prep-cancelled"),
+                 {"fleet-request", "prep", "acceptance"}, id="prep-cancelled"),
+    # The fleet leg of release acceptance waits for the Site group checks, so a refused pool starts no fleet.
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"}, _e2e_results(groups="failure"), False,
-                 {"fleet-request", "prep", "fleet", "site-groups", "acceptance"}, id="site-groups-rejected"),
+                 {"fleet-request", "prep", "site-groups", "acceptance"}, id="site-groups-rejected"),
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"}, _e2e_results(groups="skipped"), False,
-                 {"fleet-request", "prep", "fleet", "site-groups", "acceptance"}, id="site-groups-skipped"),
+                 {"fleet-request", "prep", "site-groups", "acceptance"}, id="site-groups-skipped"),
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"}, _e2e_results(groups="cancelled"), False,
-                 {"fleet-request", "prep", "fleet", "site-groups", "acceptance"}, id="site-groups-cancelled"),
+                 {"fleet-request", "prep", "site-groups", "acceptance"}, id="site-groups-cancelled"),
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"}, _e2e_results(fleet="failure"), False,
                  {"fleet-request", "prep", "fleet", "site-groups", "e2e", "acceptance"}, id="aggregate-fleet-failure"),
     pytest.param({"scenario": "release-acceptance", "candidate": "selected"}, _e2e_results(e2e="failure"), False,
@@ -243,8 +245,10 @@ def _e2e_results(request="success", prep="success", fleet="success", groups="suc
                  {"fleet-request"}, id="fleet-request-rejected"),
     pytest.param({"scenario": "fleet", "candidate": ""}, _e2e_results(prep="failure"), False,
                  {"fleet-request", "fleet"}, id="ordinary-fleet-does-not-require-prep"),
+    pytest.param({"scenario": "fleet", "candidate": "selected"}, _e2e_results(groups="failure"), False,
+                 {"fleet-request", "fleet"}, id="standalone-fleet-does-not-require-site-groups"),
     pytest.param({"scenario": "aio", "candidate": ""}, _e2e_results(request="failure", groups="failure"), False,
-                 {"prep", "e2e"}, id="ordinary-aio-does-not-require-optional-admissions"),
+                 {"prep", "site-groups"}, id="ordinary-aio-requires-the-group-check"),
     pytest.param({"scenario": "aio", "candidate": ""}, _e2e_results(prep="failure"), False,
                  {"prep"}, id="ordinary-aio-prep-rejected"),
     pytest.param({"scenario": "aio", "candidate": "selected"}, _e2e_results(groups="failure"), False,
@@ -255,9 +259,9 @@ def test_e2e_jobs_gate_work_on_scenarios_and_required_admissions(inputs, needs, 
     declared = {
         "fleet-request": [],
         "prep": "fleet-request",
-        "fleet": ["fleet-request", "prep"],
+        "fleet": ["fleet-request", "prep", "site-groups"],
         "fleet-cleanup": "fleet-request",
-        "site-groups": [],
+        "site-groups": "prep",
         "e2e": ["prep", "site-groups"],
         "acceptance": ["fleet-request", "fleet", "prep", "site-groups", "e2e"],
     }
@@ -741,7 +745,8 @@ def test_guided_published_run_requires_persistent_snapshot_before_observation():
     workflow = cached_safe_load(_workflow())
     job = workflow["jobs"]["e2e"]
     assert job["needs"] == ["prep", "site-groups"]
-    assert job["env"]["PERSISTENT_RG"] == "${{ needs.prep.outputs.persistent }}"
+    # Published runs require a resource-group input, so they never take the pool.
+    assert job["env"]["PERSISTENT_RG"].startswith("${{ (needs.prep.outputs.persistent == 'true' || ")
     steps = job["steps"]
     snapshot = next(
         step for step in steps
@@ -2121,17 +2126,37 @@ def _bash_path(path: Path) -> str:
 _PERSISTENT_AZ_DOUBLE = """az() {
   printf '%s\\n' "$*" >> "$FAKE_AZ_LOG"
   if [[ "$1 $2" == "resource list" ]]; then
-    if [[ "$FAKE_AZ_MODE" == "snapshot-failure" ]]; then
+    # The snapshot lists each resource with its baseline tag.
+    if [[ "$*" == *siteops-e2e-baseline* ]]; then
+      case "$FAKE_AZ_MODE" in
+        snapshot-failure|baseline-unchecked) printf 'provider error for %s\\n' "$FAKE_AZ_RESOURCE_ID" >&2; return 1 ;;
+        baseline-dirty|snapshot-success) printf '%s\\t\\n' "$FAKE_AZ_RESOURCE_ID" ;;
+        # The deployment that ran at the first read has since left an untagged resource.
+        deployment-race) [[ "$(wc -l < "$FAKE_AZ_LOG")" -gt 1 ]] && printf '%s\\t\\n' "$FAKE_AZ_RESOURCE_ID" ;;
+        *) printf '%s\\ttrue\\n' "$FAKE_AZ_RESOURCE_ID" ;;
+      esac
+      return 0
+    fi
+    if [[ "$FAKE_AZ_MODE" == "snapshot-failure" || "$FAKE_AZ_MODE" == "teardown-unlisted" ]]; then
       printf 'provider error for %s\\n' "$FAKE_AZ_RESOURCE_ID" >&2
       return 1
     fi
-    if [[ "$FAKE_AZ_MODE" == "snapshot-success" ]]; then
-      printf '%s\\n' "$FAKE_AZ_RESOURCE_ID"
-      return 0
-    fi
+
     local n=0
     [[ ! -f "$FAKE_AZ_COUNT" ]] || read -r n < "$FAKE_AZ_COUNT"
     printf '%s\\n' "$((n + 1))" > "$FAKE_AZ_COUNT"
+    # A clean listing ends cleanup, so no listing may follow it.
+    if [[ "$FAKE_AZ_MODE" == "teardown-clean-then-unlisted" && "$n" -ge 2 ]]; then
+      printf 'provider error for %s\\n' "$FAKE_AZ_RESOURCE_ID" >&2
+      return 1
+    fi
+    # Deletes converge only after the last pass, and the first confirmation listing fails.
+    if [[ "$FAKE_AZ_MODE" == "teardown-late" ]]; then
+      (( n < 5 )) && printf '%s\\n' "$FAKE_AZ_RESOURCE_ID"
+      (( n != 5 )) && return 0
+      printf 'provider error for %s\\n' "$FAKE_AZ_RESOURCE_ID" >&2
+      return 1
+    fi
     if [[ "$FAKE_AZ_MODE" == "teardown-failure" || "$n" == "0" ]]; then
       printf '%s\\n' "$FAKE_AZ_RESOURCE_ID"
     fi
@@ -2146,6 +2171,14 @@ _PERSISTENT_AZ_DOUBLE = """az() {
     return 0
   fi
   if [[ "$1 $2" == "extension add" ]]; then
+    return 0
+  fi
+  # The deployment check of a pool member counts deployments outside the terminal states.
+  if [[ "$1 $2 $3" == "deployment group list" ]]; then
+    [[ "$FAKE_AZ_MODE" == "deployment-unchecked" ]] && return 1
+    [[ "$FAKE_AZ_MODE" == "deployment-running" ]] && printf '1\\n' && return 0
+    [[ "$FAKE_AZ_MODE" == "deployment-race" && "$(wc -l < "$FAKE_AZ_LOG")" -eq 1 ]] && printf '1\\n' && return 0
+    printf '0\\n'
     return 0
   fi
   if [[ "$1 $2" == "connectedk8s list" ]]; then
@@ -2163,7 +2196,7 @@ export -f az
 """
 
 
-def _run_persistent_step(name: str, tmp_path: Path, mode: str):
+def _run_persistent_step(name: str, tmp_path: Path, mode: str, extra: dict | None = None):
     bash = _bash_executable()
     tools = tmp_path / "tools"
     tools.mkdir()
@@ -2189,14 +2222,18 @@ def _run_persistent_step(name: str, tmp_path: Path, mode: str):
         "FAKE_AZ_COUNT": _bash_path(tmp_path / "az-count.txt"),
         "FAKE_AZ_MODE": mode,
         "SystemRoot": os.environ.get("SystemRoot", ""),
+        **(extra or {}),
     }
     run = _step_run(name)
     if name == "Teardown (persistent mode, delta cleanup, keep RG)":
-        assert run.count("sleep 30") == 2
+        assert run.count("sleep 30") == 3
         run = run.replace("sleep 30", ":")
+    # A file keeps the script whole, where a Windows command line would cut a long one short.
+    script = tmp_path / "workflow-step.sh"
+    script.write_text(_PERSISTENT_AZ_DOUBLE + run, encoding="utf-8", newline="\n")
     # The teardown passes start many short processes, which Git Bash runs slowly on a busy host.
     result = subprocess.run(
-        [str(bash), "-c", _PERSISTENT_AZ_DOUBLE + run], cwd=tmp_path, env=env,
+        [str(bash), _bash_path(script)], cwd=tmp_path, env=env,
         capture_output=True, text=True, timeout=600, check=False,
     )
     summary = tmp_path / "summary.md"
@@ -2298,7 +2335,10 @@ def test_persistent_snapshot_keeps_identifiers_and_provider_errors_private(tmp_p
         )
 
 
-@pytest.mark.parametrize("mode", ["teardown-missing", "teardown-success", "teardown-failure"])
+@pytest.mark.parametrize("mode", [
+    "teardown-missing", "teardown-success", "teardown-failure", "teardown-unlisted",
+    "teardown-clean-then-unlisted", "teardown-late",
+])
 def test_persistent_teardown_reports_without_public_resource_identity(tmp_path, mode):
     snapshot = tmp_path / "e2e-teardown" / "pre-ids.txt"
     if mode != "teardown-missing":
@@ -2311,7 +2351,10 @@ def test_persistent_teardown_reports_without_public_resource_identity(tmp_path, 
     result, public, resource_id = _run_persistent_step(
         "Teardown (persistent mode, delta cleanup, keep RG)", tmp_path, mode,
     )
-    assert result.returncode == 0
+    # Residual or unknown state fails the cell. Without a snapshot the run created nothing.
+    failed = mode in ("teardown-failure", "teardown-unlisted")
+    assert result.returncode == (1 if failed else 0)
+    assert ("::error::" in public) is failed
     assert "rg-private-marker" not in public
     assert "arc-private-marker" not in public
     assert "private-resource" not in public
@@ -2320,9 +2363,17 @@ def test_persistent_teardown_reports_without_public_resource_identity(tmp_path, 
     if mode == "teardown-missing":
         assert not calls.exists()
         assert "Snapshot file missing" in public
+    elif mode == "teardown-unlisted":
+        assert "resource delete" not in calls.read_text(encoding="utf-8")
+        assert "could not enumerate" in public
     else:
-        assert "resource delete" in calls.read_text(encoding="utf-8")
-        assert "rest --method DELETE" not in calls.read_text(encoding="utf-8")
+        logged = calls.read_text(encoding="utf-8")
+        assert "resource delete" in logged
+        assert "rest --method DELETE" not in logged
+        # A clean listing confirms cleanup. A failed confirmation listing is retried before any clean one.
+        lists = {"teardown-clean-then-unlisted": 2, "teardown-late": 7}
+        if mode in lists:
+            assert logged.count("resource list") == lists[mode]
         assert ("incomplete" in public) is (mode == "teardown-failure")
         suffix = "err" if mode == "teardown-failure" else "out"
         private = list(snapshot.parent.glob(f"delete-*.{suffix}"))
@@ -2851,15 +2902,20 @@ def test_candidate_deployment_receipt_names_prepublication_transport(tmp_path):
     assert receipt["transport"] == "prepublication" and "release" not in receipt
 
 
-def _select_site_groups(site="", fleet=""):
+def _select_site_groups(site="", fleet="", *, pool="", candidate="true", development="",
+                        versions='["2609"]', modes='["disabled", "enabled", "existing"]', opcua='["Stable"]',
+                        max_parallel="3"):
     workflow = cached_safe_load(_workflow())
     job = workflow["jobs"]["site-groups"]
     with tempfile.TemporaryDirectory() as directory:
-        output = Path(directory) / "output"
+        output, event = Path(directory) / "output", Path(directory) / "event.json"
+        event.write_text(json.dumps({"inputs": {"resource-group": development}}), encoding="utf-8")
         result = subprocess.run(
             [sys.executable, "-c", job["steps"][0]["run"]],
-            env={**os.environ, "SITE_GROUP": site, "FLEET_GROUPS": fleet,
-                 "RUN_ID": "42", "GITHUB_OUTPUT": str(output)},
+            env={**os.environ, "SITE_GROUP": site, "FLEET_GROUPS": fleet, "POOL_GROUPS": pool,
+                 "CANDIDATE_MODE": candidate, "VERSIONS": versions, "SECRET_SYNC_MODES": modes,
+                 "OPCUA_MODES": opcua, "MAX_PARALLEL": max_parallel, "RUN_ID": "42",
+                 "GITHUB_OUTPUT": str(output), "GITHUB_EVENT_PATH": str(event)},
             capture_output=True, text=True, check=False,
         )
         values = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
@@ -2870,10 +2926,11 @@ def test_site_group_selection_reads_only_environment_secrets_and_publishes_no_na
     job = cached_safe_load(_workflow())["jobs"]["site-groups"]
     assert job["environment"] == "${{ inputs.environment }}"
     assert job["permissions"] == {}
-    assert set(job["outputs"]) == {"groups", "rg-key", "max-parallel"}
+    assert set(job["outputs"]) == {"groups", "rg-key", "max-parallel", "pool", "members"}
     assert len(job["steps"]) == 1 and "uses" not in job["steps"][0]
     assert job["steps"][0]["env"]["SITE_GROUP"] == "${{ secrets.E2E_SITE_RESOURCE_GROUP }}"
     assert job["steps"][0]["env"]["FLEET_GROUPS"] == "${{ secrets.E2E_FLEET_RESOURCE_GROUPS }}"
+    assert job["steps"][0]["env"]["POOL_GROUPS"] == "${{ secrets.E2E_SITE_RESOURCE_GROUPS }}"
 
 
 @pytest.mark.parametrize(("site", "fleet", "expected"), [
@@ -2906,7 +2963,7 @@ def test_site_cases_schedule_from_site_groups_and_keep_ordinary_dispatches_uncha
     assert job["strategy"]["max-parallel"] == (
         "${{ fromJSON(needs.site-groups.outputs.max-parallel || needs.prep.outputs.max-parallel) }}")
     group = job["concurrency"]["group"]
-    assert group.startswith("e2e-${{ needs.site-groups.outputs.rg-key || needs.prep.outputs.rg-key }}")
+    assert "|| needs.site-groups.outputs.rg-key || needs.prep.outputs.rg-key }}" in group
     assert "needs.site-groups.outputs.groups == 'persistent'" in group
     assert job["env"]["E2E_SITE_RESOURCE_GROUP"] == (
         "${{ needs.prep.outputs.candidate-mode == 'true' && secrets.E2E_SITE_RESOURCE_GROUP || '' }}")
@@ -2915,6 +2972,434 @@ def test_site_cases_schedule_from_site_groups_and_keep_ordinary_dispatches_uncha
         "always() && env.PERSISTENT_RG == 'true' && !inputs.skip-teardown")
     assert '--expect-groups "$SITE_GROUPS"' in steps["Bind candidate inputs and owned Site names"]["run"]
     assert '"$CANDIDATE_MODE" == "true"' in steps["Resolve E2E_LOCATION"]["run"]
+
+
+def _fleet_workflow() -> dict:
+    return cached_safe_load((ROOT / ".github" / "workflows" / "_fleet-acceptance.yaml").read_text(encoding="utf-8"))
+
+
+POOL = "rg-pool-alpha,RG-Pool-Beta,rg-pool-gamma"
+
+
+def _member(name: str) -> str:
+    return hashlib.sha256(name.casefold().encode("utf-8")).hexdigest()
+
+
+def _template(text: str, contexts: dict) -> str:
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda match: str(evaluate(match[1], contexts)), text)
+
+
+def _cell_contexts(groups: dict, *, release="2609", mode="enabled", opcua="Stable", attempt="1",
+                   persistent="false", candidate="false", rg_key="ephemeral-42") -> dict:
+    return {
+        "needs": {
+            "site-groups": {"result": "success", "outputs": groups},
+            "prep": {"result": "success", "outputs": {
+                "persistent": persistent, "candidate-mode": candidate, "rg-key": rg_key,
+            }},
+        },
+        "matrix": {"aio-release": release, "secret-sync-mode": mode, "opcua-mode": opcua},
+        "github": {"run_attempt": attempt},
+    }
+
+
+@pytest.mark.parametrize("candidate", ["true", "false"])
+def test_pool_assigns_each_cell_one_member_and_moves_a_retry_to_the_next(candidate):
+    modes = '["disabled", "enabled", "existing"]' if candidate == "true" else '["enabled", "disabled"]'
+    result, values = _select_site_groups(
+        "rg-single-site" if candidate == "true" else "", "rg-fleet-one,rg-fleet-two", pool=POOL,
+        candidate=candidate, modes=modes, max_parallel="3" if candidate == "true" else "20",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "pool-" not in (result.stdout + result.stderr).casefold() and "rg-single-site" not in json.dumps(values)
+    members = POOL.split(",")
+    assignments = json.loads(values.pop("members"))
+    assert values == {"groups": "persistent", "pool": "true", "max_parallel": "3"}
+    for index, mode in enumerate(json.loads(modes)):
+        attempts = assignments[f"2609|{mode}|Stable"]
+        assert attempts == {str(n): _member(members[(index + n - 1) % 3]) for n in range(1, 11)}
+    assert len({cell["1"] for cell in assignments.values()}) == len(assignments)
+
+
+@pytest.mark.parametrize(("site", "fleet", "pool", "development"), [
+    ("", "", "rg-pool-alpha,RG-POOL-ALPHA", ""),
+    ("RG-Pool-Beta", "", POOL, ""),
+    ("", "rg-fleet-one,rg-pool-gamma", POOL, ""),
+    ("", "", POOL, "rg-pool-alpha"),
+    ("rg-single-site", "", POOL, "RG-SINGLE-SITE"),
+    ("", "rg-fleet-one,rg-fleet-two", POOL, "rg-fleet-two"),
+    ("", "", "rg-pool-alpha,rg pool", ""),
+    ("rg single-site", "", POOL, ""),
+])
+def test_each_resource_group_serves_one_assignment(site, fleet, pool, development):
+    result, values = _select_site_groups(site, fleet, pool=pool, candidate="false", development=development)
+    assert result.returncode != 0 and values == {}
+    assert "pool-" not in (result.stdout + result.stderr) and "single-site" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(("site", "fleet", "development"), [
+    ("rg-single-site", "", "RG-SINGLE-SITE"),
+    ("", "rg-fleet-one,rg-fleet-two", "rg-fleet-two"),
+    ("rg-single-site", "rg-fleet-one,RG-SINGLE-SITE", ""),
+    ("rg single-site", "", ""),
+])
+def test_source_runs_without_a_pool_keep_the_checks_they_had(site, fleet, development):
+    # Before the pool, source runs never checked their groups here, so an explicit group may match a secret.
+    result, values = _select_site_groups(site, fleet, candidate="false", development=development)
+    assert result.returncode == 0 and values == {}, result.stderr
+
+
+def test_source_runs_keep_their_mode_without_a_pool_or_with_a_resource_group():
+    for pool, development in (("", ""), ("", "rg-operator"), (POOL, "rg-operator")):
+        result, values = _select_site_groups(pool=pool, candidate="false", development=development)
+        assert result.returncode == 0 and values == {}
+
+
+def test_pool_cells_lock_their_assigned_member_and_run_as_persistent_runs():
+    job = cached_safe_load(_workflow())["jobs"]["e2e"]
+    _, values = _select_site_groups(pool=POOL, candidate="false", modes='["enabled"]', max_parallel="20")
+    outputs = {"pool": values["pool"], "members": values["members"], "groups": values["groups"],
+               "max-parallel": values["max_parallel"], "rg-key": ""}
+    for attempt, member in (("1", "rg-pool-alpha"), ("2", "RG-Pool-Beta"), ("4", "rg-pool-alpha")):
+        contexts = _cell_contexts(outputs, attempt=attempt)
+        # A pool member shares the lock that a persistent run on the same group takes.
+        assert _template(job["concurrency"]["group"], contexts) == f"e2e-persistent-{_member(member)}-persistent"
+        assert _template(job["env"]["POOL_MEMBER_SHA"], contexts) == _member(member)
+        assert _template(job["env"]["PERSISTENT_RG"], contexts) == "true"
+    assert job["concurrency"]["queue"] == "max" and job["if"].endswith("needs.site-groups.result == 'success' }}")
+    candidate = _cell_contexts(outputs, candidate="true")
+    assert _template(job["env"]["PERSISTENT_RG"], candidate) == "false"
+    ordinary = _cell_contexts({"pool": "", "members": "", "groups": "", "rg-key": ""})
+    assert _template(job["concurrency"]["group"], ordinary) == "e2e-ephemeral-42-2609-secretsync-enabled-opcua-Stable"
+    assert _template(job["env"]["POOL_MEMBER_SHA"], ordinary) == ""
+    assert _template(job["env"]["PERSISTENT_RG"], ordinary) == "false"
+
+
+@pytest.mark.parametrize("member", [_member("rg-pool-gamma"), _member("rg-not-in-pool"), ""])
+def test_a_cell_selects_its_member_by_hash_and_masks_the_name(tmp_path, member):
+    step = next(item for item in cached_safe_load(_workflow())["jobs"]["e2e"]["steps"]
+                if item.get("name") == "Select the pool member")
+    assert step["if"] == "needs.site-groups.outputs.pool == 'true'"
+    assert step["env"] == {"POOL_GROUPS": "${{ secrets.E2E_SITE_RESOURCE_GROUPS }}"}
+    environment = tmp_path / "env"
+    result = subprocess.run(
+        [sys.executable, "-c", step["run"]], capture_output=True, text=True, check=False,
+        env={**os.environ, "POOL_GROUPS": POOL, "POOL_MEMBER_SHA": member, "GITHUB_ENV": str(environment)},
+    )
+    if member == _member("rg-pool-gamma"):
+        assert result.returncode == 0, result.stderr
+        assert environment.read_text(encoding="utf-8") == "E2E_POOL_MEMBER=rg-pool-gamma\n"
+        assert result.stdout.splitlines()[0] == "::add-mask::rg-pool-gamma"
+        assert result.stdout.count("rg-pool") == 1
+    else:
+        assert result.returncode != 0 and not environment.exists()
+        assert "rg-pool" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(("mode", "code"), [
+    ("baseline-clean", 0), ("baseline-dirty", 1), ("baseline-unchecked", 1),
+    ("deployment-running", 1), ("deployment-unchecked", 1), ("deployment-race", 1),
+])
+def test_a_pool_member_with_resources_outside_its_baseline_is_refused(tmp_path, mode, code):
+    result, public, resource_id = _run_persistent_step(
+        "Snapshot RG resources (persistent mode)", tmp_path, mode,
+        {"E2E_POOL_MEMBER": "rg-private-marker", "CANDIDATE_MODE": "false"},
+    )
+    assert result.returncode == code, public
+    assert "rg-private-marker" not in public and resource_id not in public
+    assert (tmp_path / "e2e-teardown" / "pre-ids.txt").exists() is (code == 0)
+    # Deployments are checked first. One listing then gives the baseline check and the snapshot, so a
+    # resource that a finishing deployment leaves between the reads is never taken as pre-existing.
+    calls = (tmp_path / "az-calls.log").read_text(encoding="utf-8").splitlines()
+    assert calls[0].startswith("deployment group list")
+    listings = [call for call in calls if call.startswith("resource list")]
+    assert listings == ([] if mode.startswith("deployment") else
+                        ["resource list -g rg-private-marker -o tsv --query [].[id, tags.\"siteops-e2e-baseline\" || '']"])
+    if mode == "deployment-race":
+        assert "a deployment that is running or in an unknown state" in public
+
+def test_a_candidate_pool_member_preflight_checks_its_baseline():
+    run = _step_run("Preflight the Site resource group")
+    assert 'if [[ -n "${E2E_POOL_MEMBER:-}" ]]; then\nbaseline=(--baseline)\nfi' in re.sub(r"\n\s+", "\n", run)
+    assert 'preflight --kind site --slot "$SLOT" "${baseline[@]}"' in run
+    names = _step_run("Compute names")
+    assert 'RG="${RG_IN:-${FLEET_RESOURCE_GROUP:-${E2E_POOL_MEMBER:-rg-e2e-$LONG_SUFFIX}}}"' in names
+
+
+def _reconcile_locks(kind="site", groups=None, site="", attempt="2"):
+    job = cached_safe_load(
+        (ROOT / ".github" / "workflows" / "_fleet-reconcile.yaml").read_text(encoding="utf-8"),
+    )["jobs"]["lock"]
+    step = next(item for item in job["steps"] if item.get("id") == "lock")
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / "output"
+        result = subprocess.run(
+            [sys.executable, "-c", step["run"]], capture_output=True, text=True, check=False,
+            env={**os.environ, "KIND": kind, "ORIGINAL_RUN": "77", "ORIGINAL_ATTEMPT": attempt, "SITE_GROUP": site,
+                 "RESOLVE_MEMBERS": "true" if groups is not None else "false",
+                 "ORIGINAL_GROUPS": json.dumps(groups) if groups is not None else "",
+                 "FLEET_LOCK": "fleet-acceptance-example/repo-dev", "GITHUB_OUTPUT": str(output)},
+        )
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
+    assert "pool-" not in result.stdout + result.stderr
+    return result, {key: json.loads(value) for key, value in values.items()}
+
+
+def test_reconciliation_takes_the_lock_the_original_cell_held(tmp_path):
+    workflow = cached_safe_load((ROOT / ".github" / "workflows" / "_fleet-reconcile.yaml").read_text(encoding="utf-8"))
+    lock, reconcile = workflow["jobs"]["lock"], workflow["jobs"]["reconcile"]
+    assert lock["environment"] == "${{ inputs.environment }}"
+    assert lock["permissions"] == {"contents": "read", "actions": "read"}
+    assert lock["env"]["RESOLVE_MEMBERS"] == "${{ inputs.kind == 'site' && secrets.E2E_SITE_RESOURCE_GROUPS != '' }}"
+    assert reconcile["needs"] == "lock" and reconcile["concurrency"] == {
+        "group": "${{ fromJSON(needs.lock.outputs.locks)[matrix.slot] }}", "cancel-in-progress": False, "queue": "max",
+    }
+    select = reconcile["steps"][0]
+    assert select["if"] == "env.POOL_MEMBER_SHA != ''"
+    assert select["env"] == {"POOL_GROUPS": "${{ secrets.E2E_SITE_RESOURCE_GROUPS }}",
+                             "SITE_GROUP": "${{ secrets.E2E_SITE_RESOURCE_GROUP }}"}
+    steps = {step.get("id"): step for step in lock["steps"]}
+    assert steps["lock"]["env"]["FLEET_LOCK"] == _fleet_workflow()["concurrency"]["group"]
+    assert steps["lock"]["env"]["ORIGINAL_GROUPS"] == "${{ steps.groups.outputs.groups }}"
+    assert "original-groups" in steps["groups"]["run"] and steps["groups"]["if"] == "env.RESOLVE_MEMBERS == 'true'"
+    for slot in ("disabled", "enabled", "existing"):
+        # Each case downloads its own ownership receipt, which names the original group.
+        download = next(step for step in lock["steps"]
+                        if step.get("with", {}).get("artifact-ids") == f"${{{{ steps.ownership.outputs.{slot} }}}}")
+        assert download["with"]["path"] == f"${{{{ runner.temp }}}}/fleet/ownership/{slot}"
+        assert download["with"]["digest-mismatch"] == "error"
+    e2e = cached_safe_load(_workflow())["jobs"]["e2e"]
+    _, original = _select_site_groups(pool=POOL)
+    assignments = json.loads(original["members"])
+    # With a pool, one case ran on its member, one on the Site group of an attempt from before the pool, and one
+    # on a group that its attempt owned.
+    found = {"disabled": assignments["2609|disabled|Stable"]["2"], "enabled": "", "existing": _member("rg-single-site")}
+    result, values = _reconcile_locks(groups=found)
+    assert result.returncode == 0, result.stderr
+    contexts = _cell_contexts({**original, "max-parallel": original["max_parallel"], "rg-key": ""},
+                              mode="disabled", attempt="2", candidate="true")
+    assert values["locks"]["disabled"] == _template(e2e["concurrency"]["group"], contexts)
+    assert values["locks"]["existing"] == f"e2e-persistent-{_member('rg-single-site')}-persistent"
+    assert values["locks"]["enabled"] == "reconcile-77-2-enabled"
+    assert values["members"] == {"disabled": _template(e2e["env"]["POOL_MEMBER_SHA"], contexts),
+                                 "existing": _member("rg-single-site")}
+    # A case on a group its attempt owned names no group, and each named group is selected by its hash.
+    for slot, expected in (("enabled", ""), ("existing", "rg-single-site")):
+        reconcile_contexts = {"needs": {"lock": {"outputs": {"locks": json.dumps(values["locks"])}}},
+                              "matrix": {"slot": slot}, "secrets": {"E2E_SITE_RESOURCE_GROUP": "rg-single-site"}}
+        assert _template(reconcile["env"]["E2E_SITE_RESOURCE_GROUP"], reconcile_contexts) == expected
+    environment = tmp_path / "env"
+    result = subprocess.run(
+        [sys.executable, "-c", select["run"]], capture_output=True, text=True, check=False,
+        env={**os.environ, "POOL_GROUPS": POOL, "SITE_GROUP": "rg-single-site",
+             "POOL_MEMBER_SHA": values["members"]["existing"], "GITHUB_ENV": str(environment)},
+    )
+    assert result.returncode == 0 and environment.read_text(encoding="utf-8") == "E2E_POOL_MEMBER=rg-single-site\n"
+    _, persistent = _reconcile_locks(site="rg-single-site")
+    assert set(persistent["locks"].values()) == {f"e2e-persistent-{_member('rg-single-site')}-persistent"}
+    _, ephemeral = _reconcile_locks()
+    assert ephemeral == {"locks": {slot: f"reconcile-77-2-{slot}" for slot in ("disabled", "enabled", "existing")},
+                         "members": {}}
+    _, fleet = _reconcile_locks("fleet")
+    assert fleet == {"locks": {"fleet": "fleet-acceptance-example/repo-dev"}, "members": {}}
+
+def test_member_locks_queue_waiting_runs_without_cancelling_a_pending_one():
+    # GitHub rejects `queue: max` together with `cancel-in-progress: true`.
+    for lock in (cached_safe_load(_workflow())["jobs"]["e2e"]["concurrency"], _fleet_workflow()["concurrency"]):
+        assert lock["queue"] == "max" and lock["cancel-in-progress"] is False
+
+
+def test_arc_connection_has_the_fleet_step_limit():
+    steps = [
+        *cached_safe_load(_workflow())["jobs"]["e2e"]["steps"],
+        *(step for job in _fleet_workflow()["jobs"].values() for step in job.get("steps", [])),
+    ]
+    limits = [step.get("timeout-minutes") for step in steps if step.get("uses") == "./.github/actions/connect-arc"]
+    assert limits == [25, 25]
+
+
+# The first `group exists` call is the guard before deletion. Later calls observe the deletion.
+_EPHEMERAL_AZ_DOUBLE = r"""az() {
+  printf '%s\n' "$*" >> "$FAKE_AZ_LOG"
+  case "$1 $2" in
+    "group exists")
+      local n=0
+      [[ ! -f "$FAKE_AZ_COUNT" ]] || read -r n < "$FAKE_AZ_COUNT"
+      printf '%s\n' "$((n + 1))" > "$FAKE_AZ_COUNT"
+      if [[ "$n" == 0 || "$FAKE_AZ_MODE" == lingering ]]; then echo true; return 0; fi
+      [[ "$FAKE_AZ_MODE" == deleted ]] && echo false && return 0
+      [[ "$FAKE_AZ_MODE" == "deleted-later" && "$n" -ge 2 ]] && echo false && return 0
+      [[ "$FAKE_AZ_MODE" == "deleted-later" ]] && echo true && return 0
+      return 1 ;;
+    "group show") printf '%s\n' '{"managedBy": "siteops-e2e", "ephemeral": "true", "run_id": "42", "run_attempt": "1"}' ;;
+    "group delete") [[ "$FAKE_AZ_MODE" != refused ]] ;;
+    *) return 99 ;;
+  esac
+}"""
+
+
+@pytest.mark.parametrize(("mode", "budget", "outcome"), [
+    ("refused", "60", "::error::Ephemeral RG delete failed"),
+    ("deleted", "0", "RG 'rg-e2e-42-1-site' is deleted."),
+    ("deleted-later", "60", "RG 'rg-e2e-42-1-site' is deleted."),
+    # Azure accepted the delete, but the group outlasts the budget or cannot be checked.
+    ("lingering", "0", "::error::RG 'rg-e2e-42-1-site' still exists after the deletion budget"),
+    ("unchecked", "0", "::error::RG 'rg-e2e-42-1-site' could not be checked after the deletion budget"),
+])
+def test_ephemeral_teardown_confirms_the_group_is_gone(tmp_path, mode, budget, outcome):
+    install_doubles(tmp_path, {})
+    result = run_script(_step_run("Teardown (ephemeral mode, delete RG)"), tmp_path, {
+        **double_environment(tmp_path), "RG": "rg-e2e-42-1-site", "EXPECTED_RUN_ID": "42",
+        "EXPECTED_RUN_ATTEMPT": "1", "RG_CREATED": "success", "DELETE_BUDGET_SECONDS": budget,
+        "DELETE_POLL_SECONDS": "0", "FAKE_AZ_MODE": mode, "FAKE_AZ_LOG": (tmp_path / "az.log").as_posix(),
+        "FAKE_AZ_COUNT": (tmp_path / "count").as_posix(), "GITHUB_STEP_SUMMARY": (tmp_path / "summary.md").as_posix(),
+    }, functions=_EPHEMERAL_AZ_DOUBLE)
+    assert result.returncode == (0 if mode.startswith("deleted") else 1), result.stdout + result.stderr
+    assert outcome in result.stdout
+    logged = (tmp_path / "az.log").read_text(encoding="utf-8").splitlines()
+    assert "group delete --name rg-e2e-42-1-site --yes --no-wait" in logged
+    assert logged.count("group exists --name rg-e2e-42-1-site -o tsv --only-show-errors") == {
+        "refused": 1, "deleted": 2, "deleted-later": 3, "lingering": 2, "unchecked": 2,
+    }[mode]
+
+
+def test_the_job_clock_starts_at_job_setup_and_reserves_the_teardown_window(tmp_path):
+    job = cached_safe_load(_workflow())["jobs"]["e2e"]
+    clock = next(step for step in job["steps"] if step.get("id") == "clock")
+    assert clock["env"]["JOB_TIMEOUT_MINUTES"] == job["timeout-minutes"]
+    # The reserve covers a hung step that ends two minutes after the deadline, then the ephemeral teardown
+    # or the candidate Site cleanup.
+    limits = {step.get("name"): step.get("timeout-minutes") for step in job["steps"]}
+    assert "- 2400 ))" in clock["run"]
+    for cleanup in ("Teardown (ephemeral mode, delete RG)", "Remove Site resources created by this attempt"):
+        assert 120 + limits[cleanup] * 60 < 2400
+    event = tmp_path / "event.json"
+    event.write_text("{}", encoding="utf-8")
+    now = int(time.time())
+    # The runner wrote the event file before the first step. A file time in the future falls back to now.
+    for written in (now - 300, now + 600):
+        os.utime(event, (written, written))
+        output, environment = tmp_path / "output", tmp_path / "environment"
+        output.unlink(missing_ok=True)
+        environment.unlink(missing_ok=True)
+        result = run_script(clock["run"], tmp_path, {
+            "GITHUB_EVENT_PATH": event.as_posix(), "GITHUB_OUTPUT": output.as_posix(),
+            "GITHUB_ENV": environment.as_posix(), "JOB_TIMEOUT_MINUTES": "180",
+        })
+        assert result.returncode == 0, result.stderr
+        started = int(output.read_text(encoding="utf-8").removeprefix("started="))
+        assert started == written if written < now else now <= started <= int(time.time())
+        assert environment.read_text(encoding="utf-8") == (
+            f"E2E_PRE_TEARDOWN_DEADLINE={started + 180 * 60 - 2400}\n")
+    steps = {step.get("name"): step for step in job["steps"]}
+    assert steps["Deploy AIO through the published engine and package"]["env"]["JOB_START_EPOCH"] == (
+        "${{ steps.clock.outputs.started }}")
+
+
+# Git Bash can take seconds to start on a busy host, so a deadline leaves this lead. A stand-in that is not cut
+# off pauses longer than each bound below.
+LEAD = 15
+_INTERRUPTIBLE_PYTEST = """#!/usr/bin/env bash
+trap 'echo interrupted > "$RUNNER_TEMP/pytest-signal.txt"; exit 2' INT
+echo started > "$RUNNER_TEMP/pytest-signal.txt"
+# The pause writes nowhere, so the output pipe closes as soon as pytest ends.
+sleep 120 > /dev/null 2>&1 &
+wait $!
+echo finished > "$RUNNER_TEMP/pytest-signal.txt"
+"""
+
+
+@pytest.mark.parametrize("name", ["Run E2E integration tests", "Run upgrade-phase integration tests"])
+def test_pytest_stops_at_the_pre_teardown_deadline(tmp_path, name):
+    (tmp_path / "bin").mkdir()
+    write_executable(tmp_path / "bin" / "pytest", _INTERRUPTIBLE_PYTEST)
+    # The stand-in filter passes the output through, so this test checks only the cutoff.
+    write_executable(tmp_path / "bin" / "python3", "#!/usr/bin/env bash\ncat\n")
+    signal = tmp_path / "pytest-signal.txt"
+    environment = {
+        "RUNNER_TEMP": tmp_path.as_posix(), "PYTEST_PATHS": "tests/integration", "AIO_RELEASE": "2609",
+        "AIO_RELEASE_FROM": "2609", "AIO_RELEASE_TO": "2610", "SECRET_SYNC_MODE": "enabled",
+        "E2E_OPCUA_MODE": "Stable",
+    }
+    began = time.monotonic()
+    result = run_script(_step_run(name), tmp_path, {
+        **environment, "E2E_PRE_TEARDOWN_DEADLINE": str(int(time.time()) + LEAD)})
+    assert result.returncode != 0 and time.monotonic() - began < 90, result.stdout + result.stderr
+    assert signal.read_text(encoding="utf-8").strip() == "interrupted"
+    signal.unlink()
+    result = run_script(_step_run(name), tmp_path, {
+        **environment, "E2E_PRE_TEARDOWN_DEADLINE": str(int(time.time()) - 1)})
+    assert result.returncode == 1 and "::error::No time is left for tests before teardown." in result.stdout
+    assert not signal.exists()
+
+
+_DEPLOYMENT_STEPS = ("Deploy AIO through the published engine and package", "Create the existing Key Vault",
+                     "Enable Secret Sync on the existing instance", "Observe bounded AIO readiness")
+_INTERRUPTIBLE_STEP = """trap 'echo interrupted > "$RUNNER_TEMP/step-signal.txt"; exit 2' INT
+echo started > "$RUNNER_TEMP/step-signal.txt"
+sleep 120 > /dev/null 2>&1 &
+wait $!
+echo finished > "$RUNNER_TEMP/step-signal.txt"
+"""
+
+
+@pytest.mark.parametrize(("step", "left", "code", "signal"), [
+    (_INTERRUPTIBLE_STEP, LEAD, None, "interrupted"),
+    ("false\necho unreachable\n", 60, 1, None),
+    ("echo deployed\nexit 3\n", 60, 3, None),
+    (_INTERRUPTIBLE_STEP, -1, 1, None),
+], ids=["interrupted-at-deadline", "fails-fast", "keeps-exit-code", "no-time-left"])
+def test_deployment_steps_stop_at_the_pre_teardown_deadline(tmp_path, step, left, code, signal):
+    steps = {item.get("name"): item for item in cached_safe_load(_workflow())["jobs"]["e2e"]["steps"]}
+    # Each candidate Site step from the deployment to cleanup runs under the same deadline as the tests.
+    assert {steps[name]["shell"] for name in _DEPLOYMENT_STEPS} == {"bash scripts/run-before-teardown.sh {0}"}
+    wrapper, script = tmp_path / "run-before-teardown.sh", tmp_path / "step.sh"
+    write_executable(wrapper, (ROOT / "scripts" / "run-before-teardown.sh").read_text(encoding="utf-8"))
+    write_executable(script, step)
+    began = time.monotonic()
+    result = run_script('bash "$WRAPPER" "$STEP"', tmp_path, {
+        "WRAPPER": wrapper.as_posix(), "STEP": script.as_posix(), "RUNNER_TEMP": tmp_path.as_posix(),
+        "E2E_PRE_TEARDOWN_DEADLINE": str(int(time.time()) + left),
+    })
+    output = result.stdout + result.stderr
+    assert (result.returncode != 0 if code is None else result.returncode == code), output
+    assert time.monotonic() - began < 90 and "unreachable" not in output
+    marker = tmp_path / "step-signal.txt"
+    assert (marker.read_text(encoding="utf-8").strip() if marker.exists() else None) == signal
+    assert ("::error::No time is left for this step before teardown." in result.stdout) is (left < 0)
+
+def test_work_between_the_tests_and_teardown_fits_the_reserve():
+    steps = cached_safe_load(_workflow())["jobs"]["e2e"]["steps"]
+    names = [step.get("name") for step in steps]
+    between = steps[names.index("Run E2E integration tests") + 1:names.index("Keep cluster alive (pre-teardown hold)")]
+    wrapper = "bash scripts/run-before-teardown.sh {0}"
+    # Each step there stops at the deadline or has a limit.
+    for step in between:
+        assert (step.get("shell") == wrapper or "timeout --signal=INT" in step.get("run", "")
+                or "timeout-minutes" in step), step.get("name") or step.get("uses")
+    for name in ("Require the checkout engine for the upgrade phase", "Re-render E2E site at upgrade-to"):
+        assert steps[names.index(name)]["shell"] == wrapper
+    teardown = steps[names.index("Teardown (ephemeral mode, delete RG)")]["timeout-minutes"] * 60
+    publication = [step for step in between if step.get("if", "").startswith("always()")]
+    assert len(publication) == 5 and all(step["timeout-minutes"] <= 3 for step in publication)
+    # Tests cut at the deadline end two minutes later, then every report step runs before teardown.
+    assert 120 + sum(step["timeout-minutes"] * 60 for step in publication) + teardown <= 2400
+    # An engine install that starts just before the deadline still leaves the upgrade report and teardown room.
+    install = names.index("Install the checkout engine for the upgrade phase")
+    after = [step for step in publication if steps.index(step) > install]
+    assert steps[install]["timeout-minutes"] * 60 + sum(step["timeout-minutes"] * 60 for step in after) + teardown <= 2400
+
+@pytest.mark.parametrize(("left", "held"), [(LEAD, True), (-60, False)])
+def test_keep_alive_holds_only_until_the_pre_teardown_deadline(tmp_path, left, held):
+    began = time.monotonic()
+    result = run_script(_step_run("Keep cluster alive (pre-teardown hold)"), tmp_path, {
+        "HOLD_MIN": "30", "RG": "rg-private-marker", "CLUSTER": "arc-private-marker",
+        "GITHUB_STEP_SUMMARY": (tmp_path / "summary.md").as_posix(),
+        "E2E_PRE_TEARDOWN_DEADLINE": str(int(time.time()) + left),
+    })
+    assert result.returncode == 0 and time.monotonic() - began < 90, result.stdout + result.stderr
+    assert ("keep-alive heartbeat: 0s left" in result.stdout) is held
+    assert ("No time is left to hold before teardown." in result.stdout) is not held
 
 
 @pytest.mark.parametrize(("persistent", "candidate", "expected"), [

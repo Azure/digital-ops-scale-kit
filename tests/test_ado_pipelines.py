@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.ado_helpers import TEMPLATES
+from tests.ado_helpers import TEMPLATES, nodes
 from tests.ado_helpers import step as _step
 from tests.native_uv_consumers import _required, _unavailable
 from tests.shell_helpers import bash_path, run_script, write_executable
@@ -304,7 +304,8 @@ def test_integration_masking_accepts_an_empty_string_value(tmp_path):
 def test_github_ci_runs_for_ado_definition_changes(event):
     data = cached_safe_load((ROOT / ".github" / "workflows" / "ci.yaml").read_text())
     triggers = data.get("on", data.get(True))
-    assert ".pipelines/**" in triggers[event]["paths"]
+    # Pull requests run CI without a path filter.
+    assert ".pipelines/**" in triggers[event].get("paths", [".pipelines/**"])
 
 
 def test_ado_unit_lane_requires_the_shared_native_linux_fixtures():
@@ -340,6 +341,26 @@ def test_test_publication_requires_results_and_preserves_failure(pipeline):
     inputs = _step(pipeline, "Publish test results")["inputs"]
     assert inputs["failTaskOnFailedTests"] is True
     assert inputs["failTaskOnMissingResultsFile"] is True
+
+
+def test_integration_pipeline_masks_live_output_and_publishes_only_the_masked_report():
+    tests = _step(INTEGRATION, "Run integration tests")
+    run, raw = tests["inputs"]["inlineScript"], tests["env"]["RESULTS_DIRECTORY"]
+    assert "set -euo pipefail" in run
+    assert run.rstrip().endswith("2>&1 | python3 -I -S -B scripts/mask-test-output.py stream")
+    # pytest writes the raw report to the agent temporary directory, which is never published.
+    assert raw == "$(Agent.TempDirectory)/test-reports"
+    assert '--junitxml="$RESULTS_DIRECTORY/integration-results.xml"' in run
+    mask, publish = _step(INTEGRATION, "Mask test results"), _step(INTEGRATION, "Publish test results")
+    published = publish["inputs"]["testResultsFiles"]
+    assert published.startswith("$(Build.ArtifactStagingDirectory)/")
+    assert mask["condition"] == "always()" and publish["condition"] == "succeededOrFailed()"
+    assert mask["script"] == (
+        f'python3 -I -S -B scripts/mask-test-output.py junit "{raw}/integration-results.xml" "{published}"'
+    )
+    assert tests["env"]["SITE_OVERRIDES"] == mask["env"]["SITE_OVERRIDES"] == "$(SITE_OVERRIDES)"
+    order = [node.get("displayName") for node in nodes(INTEGRATION)]
+    assert order.index("Mask test results") < order.index("Publish test results")
 
 
 @pytest.mark.parametrize(("download", "digest", "extract", "expected"), [

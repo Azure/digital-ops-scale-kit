@@ -34,16 +34,169 @@ on:
         required: false
       E2E_FLEET_RESOURCE_GROUPS:
         required: false
+      E2E_SITE_RESOURCE_GROUPS:
+        required: false
 permissions:
   contents: read
   actions: read
   id-token: write
 jobs:
+  # Reconciliation holds the lock that the original cell held on its group, so no
+  # run can use the group while it is reconciled. The original ownership binding
+  # names the group: a pool member, even in a reordered pool, the single Site
+  # group of an attempt from before the pool, or the group the attempt owned.
+  # Only lock names and group hashes leave this job.
+  lock:
+    name: Select the original group locks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      locks: ${{ steps.lock.outputs.locks }}
+      members: ${{ steps.lock.outputs.members }}
+    env:
+      # Whether a Site pool is set, never its names.
+      RESOLVE_MEMBERS: ${{ inputs.kind == 'site' && secrets.E2E_SITE_RESOURCE_GROUPS != '' }}
+      FLEET_CANDIDATE: ${{ inputs.candidate }}
+      FLEET_RUN_ID: ${{ inputs.original-run }}
+      FLEET_RUN_ATTEMPT: ${{ inputs.original-attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.RESOLVE_MEMBERS == 'true'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-fleet-tools
+        if: env.RESOLVE_MEMBERS == 'true'
+        id: tools
+      - name: Select original candidate
+        id: select
+        if: env.RESOLVE_MEMBERS == 'true'
+        shell: bash
+        env:
+          PYTHON: ${{ steps.tools.outputs.python }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/fleet"
+          "$PYTHON" -B scripts/coordinate-release-fleet.py select --root "$RUNNER_TEMP/fleet"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.RESOLVE_MEMBERS == 'true'
+        with:
+          artifact-ids: ${{ steps.select.outputs.admission-id }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.select.outputs.producer-run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/fleet/admission
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Recover original Site ownership
+        id: ownership
+        if: env.RESOLVE_MEMBERS == 'true'
+        shell: bash
+        env:
+          PYTHON: ${{ steps.tools.outputs.python }}
+          GH_TOKEN: ${{ github.token }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+          for slot in disabled enabled existing; do
+            GITHUB_OUTPUT="$RUNNER_TEMP/fleet/ownership-$slot.txt" "$PYTHON" -B scripts/coordinate-release-fleet.py \
+              ownership --root "$RUNNER_TEMP/fleet" --kind site --slot "$slot"
+            echo "$slot=$(sed -n 's/^ownership-id=//p' "$RUNNER_TEMP/fleet/ownership-$slot.txt")" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.ownership.outputs.disabled != ''
+        with:
+          artifact-ids: ${{ steps.ownership.outputs.disabled }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.original-run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/fleet/ownership/disabled
+          merge-multiple: true
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.ownership.outputs.enabled != ''
+        with:
+          artifact-ids: ${{ steps.ownership.outputs.enabled }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.original-run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/fleet/ownership/enabled
+          merge-multiple: true
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.ownership.outputs.existing != ''
+        with:
+          artifact-ids: ${{ steps.ownership.outputs.existing }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.original-run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/fleet/ownership/existing
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Find the original Site groups
+        id: groups
+        if: env.RESOLVE_MEMBERS == 'true'
+        shell: bash
+        env:
+          PYTHON: ${{ steps.tools.outputs.python }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          E2E_SITE_RESOURCE_GROUPS: ${{ secrets.E2E_SITE_RESOURCE_GROUPS }}
+          E2E_SITE_RESOURCE_GROUP: ${{ secrets.E2E_SITE_RESOURCE_GROUP }}
+        run: |
+          set -euo pipefail
+          "$PYTHON" -B scripts/coordinate-release-fleet.py original-groups --root "$RUNNER_TEMP/fleet"
+      - name: Select the original group locks
+        id: lock
+        shell: python
+        env:
+          KIND: ${{ inputs.kind }}
+          ORIGINAL_RUN: ${{ inputs.original-run }}
+          ORIGINAL_ATTEMPT: ${{ inputs.original-attempt }}
+          SITE_GROUP: ${{ secrets.E2E_SITE_RESOURCE_GROUP }}
+          ORIGINAL_GROUPS: ${{ steps.groups.outputs.groups }}
+          FLEET_LOCK: fleet-acceptance-${{ github.repository }}-${{ inputs.environment }}
+        run: |
+          import hashlib, json, os, re
+
+          def key(group):
+              return hashlib.sha256(group.casefold().encode("utf-8")).hexdigest()
+
+          run, attempt = os.environ["ORIGINAL_RUN"], os.environ["ORIGINAL_ATTEMPT"]
+          if not all(re.fullmatch("[1-9][0-9]{0,19}", value) for value in (run, attempt)):
+              raise SystemExit("Reconciliation requires the original run and attempt.")
+          site, members, slots = os.environ["SITE_GROUP"], {}, ("disabled", "enabled", "existing")
+          if os.environ["KIND"] != "site":
+              locks = {"fleet": os.environ["FLEET_LOCK"]}
+          elif os.environ["RESOLVE_MEMBERS"] == "true":
+              # A group the attempt owned, or none, takes the attempt's own lock.
+              members = {slot: group for slot, group in json.loads(os.environ["ORIGINAL_GROUPS"]).items() if group}
+              locks = {slot: f"e2e-persistent-{members[slot]}-persistent" if slot in members
+                       else f"reconcile-{run}-{attempt}-{slot}" for slot in slots}
+          elif site:
+              locks = {slot: f"e2e-persistent-{key(site)}-persistent" for slot in slots}
+          else:
+              # An ephemeral group belongs to one attempt, so its lock is the attempt's own.
+              locks = {slot: f"reconcile-{run}-{attempt}-{slot}" for slot in slots}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"locks={json.dumps(locks, separators=(',', ':'))}\n")
+              output.write(f"members={json.dumps(members, separators=(',', ':'))}\n")
+          print("Reconciliation takes the original group locks.")
   reconcile:
     name: ${{ inputs.kind == 'site' && format('Reconcile original Site case ({0})', fromJSON('{"disabled":"site-aio","enabled":"site-combined","existing":"site-existing-secretsync"}')[matrix.slot]) || 'Reconcile original fleet' }}
+    needs: lock
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: ${{ inputs.environment }}
+    concurrency:
+      group: ${{ fromJSON(needs.lock.outputs.locks)[matrix.slot] }}
+      cancel-in-progress: false
+      queue: max
     strategy:
       fail-fast: false
       matrix:
@@ -53,14 +206,34 @@ jobs:
       FLEET_RUN_ID: ${{ inputs.original-run }}
       FLEET_RUN_ATTEMPT: ${{ inputs.original-attempt }}
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      # The same group secrets as the original run select its persistent groups.
-      E2E_SITE_RESOURCE_GROUP: ${{ secrets.E2E_SITE_RESOURCE_GROUP }}
+      # The same group secrets as the original run select its persistent groups. A case on a
+      # group that its attempt owned takes the attempt's own lock and names no group.
+      E2E_SITE_RESOURCE_GROUP: ${{ !startsWith(fromJSON(needs.lock.outputs.locks)[matrix.slot], 'reconcile-') && secrets.E2E_SITE_RESOURCE_GROUP || '' }}
       E2E_FLEET_RESOURCE_GROUPS: ${{ secrets.E2E_FLEET_RESOURCE_GROUPS }}
+      POOL_MEMBER_SHA: ${{ fromJSON(needs.lock.outputs.members)[matrix.slot] || '' }}
       AZURE_CORE_OUTPUT: none
       SITEOPS_REDACT_OUTPUT: "1"
       KIND: ${{ inputs.kind }}
       SLOT: ${{ matrix.slot }}
     steps:
+      - name: Select the original group
+        if: env.POOL_MEMBER_SHA != ''
+        shell: python
+        env:
+          POOL_GROUPS: ${{ secrets.E2E_SITE_RESOURCE_GROUPS }}
+          SITE_GROUP: ${{ secrets.E2E_SITE_RESOURCE_GROUP }}
+        run: |
+          import hashlib, os
+          member = os.environ["POOL_MEMBER_SHA"]
+          names = list({name.casefold(): name for name in [*os.environ["POOL_GROUPS"].split(","), os.environ["SITE_GROUP"]]
+                        if name and hashlib.sha256(name.casefold().encode("utf-8")).hexdigest() == member}.values())
+          if len(names) != 1:
+              raise SystemExit("The original group is not in E2E_SITE_RESOURCE_GROUPS or E2E_SITE_RESOURCE_GROUP.")
+          # Workflow commands decode percent sequences before registering masks.
+          print("::add-mask::" + names[0].replace("%", "%25"), flush=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
+              stream.write(f"E2E_POOL_MEMBER={names[0]}\n")
+          print("Reconciliation uses the original group.")
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}

@@ -527,7 +527,7 @@ def test_workflow_keeps_hosts_live_and_uploads_ownership_before_creation():
         assert jobs[name]["runs-on"] == "ubuntu-24.04"
         assert "attestations" not in jobs[name]["permissions"]
     caller = cached_safe_load((ROOT / ".github/workflows/e2e-test.yaml").read_text())
-    assert caller["jobs"]["fleet"]["needs"] == ["fleet-request", "prep"]
+    assert caller["jobs"]["fleet"]["needs"] == ["fleet-request", "prep", "site-groups"]
     assert caller["jobs"]["fleet-cleanup"]["with"]["kind"] == (
         "${{ inputs.scenario == 'site-cleanup' && 'site' || 'fleet' }}"
     )
@@ -1137,6 +1137,65 @@ def test_site_and_fleet_group_secrets_must_differ(kind, site, fleet, expected):
     if own:
         assert supplied_groups(kind, environment) == tuple(own.split(","))
 
+
+def test_a_pool_member_replaces_the_site_group_and_stays_apart_from_the_fleet():
+    from fleet_workflow import supplied_groups
+
+    environment = {"E2E_SITE_RESOURCE_GROUP": "rg-site", "E2E_POOL_MEMBER": "rg-pool-two",
+                   "E2E_SITE_RESOURCE_GROUPS": "rg-pool-one,rg-pool-two", "E2E_FLEET_RESOURCE_GROUPS": "rg-one,rg-two"}
+    assert supplied_groups("site", environment) == ("rg-pool-two",)
+    assert supplied_groups("fleet", environment) == ("rg-one", "rg-two")
+    with pytest.raises(CoordinationError, match="The single Site group must differ from both fleet groups."):
+        supplied_groups("site", {**environment, "E2E_POOL_MEMBER": "RG-TWO"})
+    with pytest.raises(CoordinationError) as caught:
+        supplied_groups("fleet", {**environment, "E2E_SITE_RESOURCE_GROUPS": "rg-pool-one,RG-One"})
+    assert str(caught.value) == "The fleet groups must differ from every Site pool member."
+    assert supplied_groups("site", {**environment, "E2E_POOL_MEMBER": ""}) == ("rg-site",)
+
+
+@pytest.mark.parametrize(("pool", "site", "found"), [
+    ("rg-pool-gamma,rg-pool-alpha,RG-POOL-BETA", "rg-single-site", True),
+    ("rg-pool-alpha,rg-pool-gamma", "rg-single-site", False),
+    ("rg-pool-gamma,rg-pool-alpha,RG-POOL-BETA", "", False),
+], ids=["reordered-pool", "member-left-the-pool", "site-group-removed"])
+def test_reconciliation_finds_the_original_group_from_the_ownership_binding(inputs, monkeypatch, capsys, pool, site,
+                                                                            found):
+    root, value, _ = inputs
+    script = load_script("coordinate-release-fleet")
+    site_environment(monkeypatch, root, value, E2E_SITE_RESOURCE_GROUPS=pool, E2E_SITE_RESOURCE_GROUP="")
+    selected = parse(value)
+    # One case ran on a pool member, one on the single Site group of an attempt from before the pool, and one
+    # on a group that its attempt owned.
+    original = {"disabled": ("E2E_POOL_MEMBER", "RG-Pool-Beta"), "enabled": ("E2E_SITE_RESOURCE_GROUP", "rg-single-site"),
+                "existing": (None, None)}
+    for slot, (secret, name) in original.items():
+        if secret:
+            monkeypatch.setenv(secret, name)
+        scope = script.scope_for(selected, root, run=50, attempt=2,
+                                 subscription="00000000-0000-0000-0000-000000000001", slot=slot)
+        if secret:
+            monkeypatch.setenv(secret, "")
+        (root / "ownership" / slot).mkdir(parents=True)
+        (root / "ownership" / slot / "ownership.json").write_text(json.dumps({
+            "apiVersion": "siteops.release.fleet/v1", "kind": "FleetOwnership",
+            "context": scope.context(), "scopeKey": scope.key, "slots": {},
+        }))
+    monkeypatch.setenv("E2E_SITE_RESOURCE_GROUP", site)
+    monkeypatch.setattr(sys, "argv", ["coordinate-release-fleet.py", "original-groups", "--root", str(root)])
+    code = script.main()
+    captured = capsys.readouterr()
+    assert "pool-" not in (captured.out + captured.err).casefold() and "single-site" not in captured.out + captured.err
+    if found:
+        assert code == 0, captured.err
+        groups = {slot: hashlib.sha256(name.casefold().encode()).hexdigest() if name else ""
+                  for slot, (_, name) in original.items()}
+        assert (root / "outputs").read_text().splitlines() == [f"groups={json.dumps(groups, separators=(',', ':'))}"]
+    else:
+        assert code == 1 and not (root / "outputs").exists()
+        assert captured.err == (
+            "No configured group matches the original Site case ownership, so reconciliation cannot take its lock. "
+            "Restore the original group in E2E_SITE_RESOURCE_GROUPS or E2E_SITE_RESOURCE_GROUP.\n"
+        )
 
 def test_persistent_hosts_take_their_region_from_the_supplied_group(inputs, monkeypatch, capsys):
     root, value, _ = inputs

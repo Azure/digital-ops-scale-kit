@@ -35,6 +35,10 @@ MAX_DOCUMENT = 256 * 1024
 MAX_SNAPSHOT = 1000
 VAULT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{1,22}[A-Za-z0-9]")
 GROUP_NAME = re.compile(r"[A-Za-z0-9._()-]{0,89}[A-Za-z0-9_()-]")
+# Resources tagged with this value stay in a pool member. The harness never writes it.
+BASELINE_TAG = "siteops-e2e-baseline"
+# A deployment in any other state, or without one, may still change its group.
+TERMINAL_DEPLOYMENTS = ("Succeeded", "Failed", "Canceled")
 LOCATION = re.compile(r"[a-z][a-z0-9]{1,63}")
 CLUSTER_TYPE = "microsoft.kubernetes/connectedclusters"
 INSTANCE_TYPE = "microsoft.iotoperations/instances"
@@ -58,7 +62,7 @@ class FleetError(ValueError):
             "invalid-receipt", "select-new-output-and-log-paths", "candidate-not-admitted",
             "private-diagnostics-failed", "invalid-allocation", "allocation-context-mismatch",
             "persistent-group-missing", "persistent-group-occupied", "invalid-resource-response",
-            "invalid-deployment-response",
+            "invalid-deployment-response", "pool-member-not-clean", "pool-member-deploying",
         }:
             raise ValueError("Unsupported fleet failure category.")
         self.retryable = retryable
@@ -342,17 +346,23 @@ class AzureGroups:
             raise FleetError("invalid-scope")
         self._call("delete", slot, ["--yes", "--no-wait"], output="none")
 
-    def resources(self, slot: str) -> list[dict]:
-        """Every resource in the selected group, limited to identities inside that group."""
+    def resources(self, slot: str, *, baseline: bool = False) -> list[dict]:
+        """Every resource in the selected group, limited to identities inside that group.
+
+        With `baseline`, each resource also carries the value of its baseline tag.
+        """
+        fields = {"id", "type", "name", "createdTime", *(("baseline",) if baseline else ())}
         values = self._json("resource-list", slot, [
             "resource", "list", "--resource-group", self.scope.group(slot),
-            "--query", "[].{id:id,type:type,name:name,createdTime:createdTime}",
+            "--query", "[].{id:id,type:type,name:name,createdTime:createdTime"
+            + (f",baseline:tags.\"{BASELINE_TAG}\"" if baseline else "") + "}",
         ], "invalid-resource-response")
         prefix = (self.scope.group_id(slot) + "/providers/").casefold()
         if not isinstance(values, list) or len(values) > MAX_SNAPSHOT or any(
-            not isinstance(item, dict) or set(item) != {"id", "type", "name", "createdTime"}
+            not isinstance(item, dict) or set(item) != fields
             or any(not isinstance(item[key], str) or not item[key] for key in ("id", "type", "name"))
             or item["createdTime"] is not None and not isinstance(item["createdTime"], str)
+            or baseline and item["baseline"] is not None and not isinstance(item["baseline"], str)
             or not item["id"].casefold().startswith(prefix)
             or re.search(r"[\s?#]|/\.\.?(?:/|$)", item["id"]) is not None
             for item in values
@@ -465,12 +475,20 @@ def _deployment_duration(value: object) -> timedelta | None:
         return None
 
 
-def preflight(scope: FleetScope, groups: AzureGroups) -> dict:
+def deployment_running(deployments: list[dict]) -> bool:
+    return any(item["state"].casefold() not in {state.casefold() for state in TERMINAL_DEPLOYMENTS}
+               for item in deployments)
+
+
+def preflight(scope: FleetScope, groups: AzureGroups, *, baseline: bool = False) -> dict:
     """Commit the state of every slot before any Azure write.
 
     Ephemeral slots commit private creation markers and require absence.
     Persistent slots require the supplied group, refuse an existing AIO instance
     or a name this run would create, and commit a keyed snapshot of its resources.
+    With `baseline`, a pool member must also hold only resources the operator
+    tagged as its baseline and no deployment that may still run, so state an
+    earlier attempt left keeps it refused.
     """
     if not scope.groups:
         owners = allocation_hashes(groups.owners, scope.slots)
@@ -485,7 +503,13 @@ def preflight(scope: FleetScope, groups: AzureGroups) -> dict:
                 raise FleetError("persistent-group-missing")
             if not scope.owns(slot, groups.show(slot), ""):
                 raise FleetError("ownership-mismatch")
-            resources = groups.resources(slot)
+            # Deployments are checked first. One listing then gives the baseline check and the snapshot,
+            # so a resource that a deployment creates in between is never taken as pre-existing.
+            if baseline and deployment_running(groups.deployments(slot)):
+                raise FleetError("pool-member-deploying")
+            resources = groups.resources(slot, baseline=baseline)
+            if baseline and any(item["baseline"] != "true" for item in resources):
+                raise FleetError("pool-member-not-clean")
             if any(item["type"].casefold() == INSTANCE_TYPE or item["name"].casefold() in scope.bound_names(slot)
                    for item in resources):
                 raise FleetError("persistent-group-occupied")
@@ -701,8 +725,7 @@ def _delete_created(scope, slots, groups, results, vaults, *, timeout, interval,
                         if _creation_time(item["timestamp"]) - _deployment_duration(item["duration"])
                         <= created_before + CREATION_CLOCK_TOLERANCE
                     ]
-                    if any(item["state"].casefold() not in {"succeeded", "failed", "canceled"}
-                           for item in deployments):
+                    if deployment_running(deployments):
                         results[slot] = {"state": "residual", "reason": "deployment-running"}
                         continue
                     effective_bound = max([
