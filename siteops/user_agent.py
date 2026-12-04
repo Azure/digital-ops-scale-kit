@@ -54,13 +54,18 @@ def _ci_system(environment: Mapping[str, str]) -> str:
     return "none"
 
 
-def _opted_out(environment: Mapping[str, str]) -> bool:
+def _keys(environment: Mapping[str, str], variable: str) -> list[str]:
+    """Return the keys that name `variable`. Windows environment names ignore case."""
     if os.name == "nt":
-        # Windows environment names ignore case, so a child sees any spelling.
-        values = [value for name, value in environment.items() if name.upper() == OPT_OUT_VARIABLE]
-    else:
-        values = [environment.get(OPT_OUT_VARIABLE, "")]
-    return any(value.strip().casefold() in _OPT_OUT_VALUES for value in values)
+        return [name for name in environment if name.upper() == variable]
+    return [variable] if variable in environment else []
+
+
+def _opted_out(environment: Mapping[str, str]) -> bool:
+    return any(
+        environment[name].strip().casefold() in _OPT_OUT_VALUES
+        for name in _keys(environment, OPT_OUT_VARIABLE)
+    )
 
 
 def _reported_manifest(manifest: str | None) -> str:
@@ -106,17 +111,19 @@ def azure_cli_environment(environment: Mapping[str, str] | None = None) -> dict[
     holds this exact payload. The values come from the current run, or from
     this process with `manifest=other` outside a run.
     `SITEOPS_TELEMETRY_OPTOUT` set to `1`, `true` or `yes` in the run settings
-    or in the child environment adds nothing. On Windows that name matches in
-    any case. The returned mapping is a copy, and the environment of the
-    calling process never changes.
+    or in the child environment adds nothing. On Windows both names match in
+    any case, and an existing spelling of the user agent name is kept. The
+    returned mapping is a copy, and the environment of the calling process
+    never changes.
     """
     runs = _RUNS.get()
     values = runs[-1] if runs else _run_values(None)
     child = dict(os.environ if environment is None else environment)
     if values.opted_out or _opted_out(child):
         return child
-    existing = child.get(USER_AGENT_VARIABLE, "")
+    key = next(iter(_keys(child, USER_AGENT_VARIABLE)), USER_AGENT_VARIABLE)
+    existing = child.get(key, "")
     # Any whitespace separates user agent products, so a tab counts too.
     if not re.search(rf"(?<!\S){re.escape(values.payload)}(?!\S)", existing):
-        child[USER_AGENT_VARIABLE] = f"{existing} {values.payload}" if existing else values.payload
+        child[key] = f"{existing} {values.payload}" if existing else values.payload
     return child

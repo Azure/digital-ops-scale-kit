@@ -120,6 +120,19 @@ def test_the_opt_out_name_ignores_case_only_on_windows(monkeypatch, platform, ad
     assert azure_cli_environment(exact) == exact
 
 
+@pytest.mark.parametrize("platform", ["nt", "posix"])
+def test_the_user_agent_name_keeps_its_spelling_only_on_windows(monkeypatch, platform):
+    # Replaces only this module's `os` name, never the shared module.
+    monkeypatch.setattr(user_agent, "os", SimpleNamespace(**{**vars(os), "name": platform}))
+    given = {"PATH": "isolated", "azure_http_user_agent": "pipeline/1.0"}
+    child = azure_cli_environment(given)
+    if platform == "nt":
+        assert child == {**given, "azure_http_user_agent": f"pipeline/1.0 {DEFAULT}"}
+    else:
+        assert child == {**given, AGENT: DEFAULT}
+    assert azure_cli_environment(child) == child
+
+
 @pytest.mark.parametrize(("existing", "expected"), [
     ("", DEFAULT),
     (" pipeline/1.0 ", f" pipeline/1.0  {DEFAULT}"),
