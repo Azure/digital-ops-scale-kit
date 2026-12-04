@@ -1305,18 +1305,16 @@ def test_the_published_descriptions_order_the_check_after_the_identity_read(work
     assert "For any other valid target" in guide
 
 
-@pytest.mark.parametrize("document", ["workspaces/iot-operations/manifests/aio-upgrade/README.md", "docs/migrating.md"])
-def test_the_guides_state_the_identity_and_broker_read_boundaries(document):
-    """The operation guide states every read boundary. The migration guide keeps those that need action."""
-    text = " ".join((WORKSPACE_PATH.parents[1] / document).read_text(encoding="utf-8").split())
-    phrases = {
-        "workspaces/iot-operations/manifests/aio-upgrade/README.md": (
-            "differ only in letter case", "query string", "clusterExtensionIds", "Scale Kit did not name",
-            "A failed broker read", "instances/brokers/read",
-        ),
-        "docs/migrating.md": ("clusterExtensionIds", "A failed broker read", "instances/brokers/read"),
-    }[document]
-    for phrase in phrases:
+def test_the_upgrade_guide_states_the_identity_and_broker_read_boundaries():
+    """The operation guide states every read boundary that the upgrade path check applies."""
+    text = " ".join(
+        (WORKSPACE_PATH.parents[1] / "workspaces/iot-operations/manifests/aio-upgrade/README.md")
+        .read_text(encoding="utf-8").split()
+    )
+    for phrase in (
+        "differ only in letter case", "query string", "clusterExtensionIds", "Scale Kit did not name",
+        "A failed broker read", "instances/brokers/read", "update-extensions would apply AIO",
+    ):
         assert phrase in text, phrase
 
 def _plan(workspace: Path, tmp_path: Path, monkeypatch, *, release: str = "2609", cluster: str | None = "plant-arc",

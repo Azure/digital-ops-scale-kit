@@ -65,9 +65,11 @@ siteops: error: Direct content requires explicit Site inputs or --project for co
 without `--input`, `--input-file`, `--site-file` or `--project`. Example Sites
 inside a published release are not deployment targets.
 
-**Solution**: Supply the Site with `--input` or `--input-file` as shown in
-[guided inputs](guided-inputs.md), pass a complete `--site-file`, or add
-`--project DIRECTORY` to use your configured Sites.
+**Solution**: For one Site, supply it with `--input` or `--input-file` as
+shown in [guided inputs](guided-inputs.md), or pass a complete `--site-file`.
+For configured Sites, run the command from a pinned project with
+`--approved-source NAME --project DIRECTORY` instead of `--source`, as
+[operator projects](projects.md#run-project-pin) shows.
 
 ### "Workspace pin not found"
 
@@ -78,15 +80,18 @@ Error: Workspace pin not found. Use project pin to select a package, or -w to se
 `siteops project show` reports the same condition with only the pin command:
 
 ```
-Error: Workspace pin not found. Create one with `siteops project pin DIRECTORY --source SOURCE@RELEASE`.
+Error: Workspace pin not found. Create one with `siteops --approved-source NAME project pin DIRECTORY --release RELEASE`.
 ```
 
 **Cause**: The selected project has no `siteops.pin`, and the command selected
 neither local content with `-w` nor a release with `--source`.
 
-**Solution**: Pin a release with `siteops project pin`, as described in
-[operator projects](projects.md#run-project-pin), or select content
-explicitly with `-w` or `--source`.
+**Solution**: For configured Sites, pin a release in the project with
+`siteops --approved-source NAME project pin DIRECTORY --release RELEASE`, as
+[operator projects](projects.md#run-project-pin) describes, then put
+`--approved-source NAME` before later commands. For a single Site or a
+one-off run, select a release with `--source NAME@RELEASE`, or local content
+with `-w`.
 
 ### "GitHub CLI 2.95 or newer is required"
 

@@ -98,6 +98,10 @@ def test_root_quickstart_connects_install_to_aio_without_hiding_fleet_use():
         prose,
     )
     assert recommended and recommended[1] == recommended[2].replace("%2F", "/")
+    # The README at the recommended tag links the guides that match that release.
+    assert (
+        f"(https://github.com/Azure/digital-ops-scale-kit/blob/{recommended[1]}/README.md#quick-start)" in prose
+    )
     assert "**Install Site Ops** and **Workspace content**" in prose
     assert "**Already have uv** section, then run `siteops source enroll official`" in prose
     assert "--source-commit" not in install and "-SourceCommit" not in install
@@ -365,14 +369,15 @@ def test_short_guide_downloads_enforce_the_same_https_policy_as_release_notes():
 
 def test_aio_migration_distinguishes_the_b6_pin_from_the_optional_2608_release():
     migration = (GUIDE.parent / "migrating.md").read_text(encoding="utf-8")
-    section = migration.split("### Default AIO release\n", 1)[1].split("\n### ", 1)[0]
+    section = migration.split("### Default AIO release 2609\n", 1)[1].split("\n### ", 1)[0]
     prose = " ".join(section.split())
-    assert re.findall(r'properties\.aioRelease: "(\d+)"', section) == ["2607", "2608"]
-    assert 'Pin `properties.aioRelease: "2607"` to stay on the v1.0.0b6 release' in prose
-    assert '`properties.aioRelease: "2608"` to select that release' in prose
-    assert "Moving off 2607 adds the OPC UA connector template unless OPC UA is disabled" in prose
+    assert re.findall(r'aioRelease: "(\d+)"', section) == ["2609", "2607", "2608"]
+    assert "To keep AIO release 2607, the v1.0.0b6 default, pin it on the Site" in prose
+    assert 'Pin `properties.aioRelease: "2608"` to select that AIO release instead' in prose
+    # Only the 2608 and 2609 release files of v1.0.0b7 supply the connector, not every release after 2607.
+    assert "AIO releases 2608 and 2609 add the OPC UA connector template" in prose
     assert "`Disabled`" in section and "`connectors`" in section
-    assert "for in-place upgrades of existing instances instead of rerunning installation" in prose
+    assert "not installation again" in prose
 
 
 def test_preview_migration_describes_rejections_not_aliases():
