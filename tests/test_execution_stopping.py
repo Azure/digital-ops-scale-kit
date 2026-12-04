@@ -140,6 +140,28 @@ def _scripted(monkeypatch, executor, responses, on_show=None):
     return verbs
 
 
+_SERVER_ERRORS = [
+    ToolCallResult(False, "", "ERROR: (InternalServerError) Encountered internal server error."),
+    ToolCallResult(False, "", "ERROR: (BadGateway) The gateway received an invalid response."),
+    ToolCallResult(False, "", "ERROR: (GatewayTimeout) The gateway did not receive a response in time."),
+]
+
+
+@pytest.mark.parametrize("failure", _SERVER_ERRORS, ids=["internal", "bad-gateway", "gateway-timeout"])
+@pytest.mark.parametrize("seen", [True, False], ids=["found", "missing"])
+def test_a_submission_azure_answers_with_a_server_error_is_observed_by_name(executor, monkeypatch, failure, seen):
+    """A server error may follow a PUT that reached ARM, so the deployment is looked up before any resubmit."""
+    verbs = _scripted(monkeypatch, executor, {
+        "create": [failure, ToolCallResult(True)], "show": [_RUNNING if seen else _MISSING],
+    })
+    monkeypatch.setattr("siteops.executor.DEPLOYMENT_NOTFOUND_GRACE_SECONDS", 0)
+
+    result = executor._submit_deployment(["create"], "deployment", "step", "site", show_args=["show"])
+
+    assert result == (True, _RUNNING if seen else None)
+    assert verbs == (["create", "show"] if seen else ["create", "show", "create"])
+
+
 def test_an_ambiguous_submission_is_sent_again_only_after_azure_confirms_it_absent(executor, monkeypatch):
     verbs = _scripted(monkeypatch, executor, {"create": [_RESET, ToolCallResult(True)], "show": [_MISSING]})
     monkeypatch.setattr("siteops.executor.DEPLOYMENT_NOTFOUND_GRACE_SECONDS", 0)

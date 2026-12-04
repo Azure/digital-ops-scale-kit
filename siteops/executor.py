@@ -251,7 +251,10 @@ _WAIT_TRANSIENT_ERROR_PATTERN = re.compile(
     # and retry a submit that can never succeed.
     r"timed out|\btimeouts?\b|TooManyRequests|status code:\s*429|status code:\s*5\d\d|"
     r"ServerTimeout|ServiceUnavailable|connection (?:reset|aborted|refused)|"
-    r"temporarily unavailable|Gateway Time-?out",
+    r"temporarily unavailable|Gateway Time-?out|"
+    # ARM codes for a temporary server fault, a 408 or 5xx response, or throttling.
+    # Each is bounded as a whole word, so an identifier that contains one is not read as it.
+    r"\b(?:InternalServerError|BadGateway|GatewayTimeout|RequestTimeout|SubscriptionRequestsThrottled)\b",
     re.IGNORECASE,
 )
 
