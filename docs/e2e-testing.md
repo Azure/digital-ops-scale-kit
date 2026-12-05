@@ -73,23 +73,24 @@ serve only fleet runs, so in every mode the Site group and the
 other checks are unchanged. Each cell takes the member assigned to its attempt
 and holds that member's lock through cleanup, so cells run in parallel up to
 the number of members and further cells wait in a queue. A rerun of a failed
-cell moves to the next member. With one member, cells run one after another on
-it, and a rerun uses the same member. A member starts empty. To keep a
-resource in it, tag the resource `siteops-e2e-baseline=true`. The workflow
-never writes that tag. A cell refuses a member that holds any other resource,
-or a deployment that is still running or reports an unknown state, so a member
-whose cleanup failed or was cut off stays out of use until it is emptied. A
-source or published pool cell cleans up in its own teardown, which has no step
-limit and leaves no reconciliation receipt, so when that cleanup is cut off,
-remove the resources the run created from the member by hand. Deployments are
-checked first, and one resource listing gives both the baseline check and the
-snapshot. Reconciliation finds the original group of each Site case from its
-ownership record: a pool member, even in a reordered pool, the Site group of
-an attempt from before the pool, or the group the attempt owned. It takes that
-group's lock, and stops when no configured group matches. Without a pool,
-reconcile an attempt that used ephemeral groups before you set
-`E2E_SITE_RESOURCE_GROUP`, because reconciliation then reads that group
-instead.
+cell moves to the next member. A cell runs at most 10 attempts. An eleventh
+stops before it uses a member, so start a new run instead. With one member,
+cells run one after another on it, and a rerun uses the same member. A member
+starts empty. To keep a resource in it, tag the resource
+`siteops-e2e-baseline=true`. The workflow never writes that tag. A cell
+refuses a member that holds any other resource, or a deployment that is still
+running or reports an unknown state, so a member whose cleanup failed or was
+cut off stays out of use until it is emptied. A source or published pool cell
+cleans up in its own teardown, which has no step limit and leaves no
+reconciliation receipt, so when that cleanup is cut off, remove the resources
+the run created from the member by hand. Deployments are checked first, and
+one resource listing gives both the baseline check and the snapshot.
+Reconciliation finds the original group of each Site case from its ownership
+record: a pool member, even in a reordered pool, the Site group of an attempt
+from before the pool, or the group the attempt owned. It takes that group's
+lock, and stops when no configured group matches. Without a pool, reconcile an
+attempt that used ephemeral groups before you set `E2E_SITE_RESOURCE_GROUP`,
+because reconciliation then reads that group instead.
 
 Cleanup runs after a failed step and must confirm that everything the attempt
 created is gone. Residual or unknown state fails the case. A cancelled run or
@@ -706,29 +707,32 @@ step.
 
 The masking guarantee: configured values (resource groups, the Arc cluster
 name, Site names and string values in the overrides, and the Site selector)
-and GUIDs are masked in their plain form without regard to case, and in each
-of these single-layer encodings: URL encoding, form encoding, JSON escaping
-(ASCII or not, with an escaped slash, with HTML-safe escapes) and Python
-escaping (`repr` and backslash-escaped quotes). One two-layer form is also
-covered: the Python `repr` of a JSON string, as pytest prints it. In an
-encoded form, ASCII letters match in any case, and a value written entirely in
-upper or lower case is covered. Matching is per line, after terminal escape
-codes, including the `#x1B` form in a report, are removed. A report is
-uploaded only after masking succeeds, and its count, duration and timestamp
-attributes stay as written, so a numeric configured value cannot make it
-invalid.
+are masked in their plain form under full Unicode case folding, so `ß` matches
+`SS` and the ligature `ﬁ` matches `fi`. GUIDs match without regard to case.
+Both are also masked in each of these single-layer encodings: URL encoding,
+form encoding, JSON escaping (ASCII or not, with an escaped slash, with
+HTML-safe escapes) and Python escaping (`repr` and backslash-escaped quotes).
+One two-layer form is also covered: the Python `repr` of a JSON string, as
+pytest prints it. In an encoded form, ASCII letters match in any case, and a
+value written entirely in upper case, lower case or case-folded form is
+covered. Matching is per line, after terminal escape codes, including the
+`#x1B` form in a report, are removed. A report is uploaded only after masking
+succeeds, and its count, duration and timestamp attributes stay as written, so
+a numeric configured value cannot make it invalid.
 
 Common credential formats (authorization headers, bearer tokens, SharedKey
 signatures, JWTs, SAS signatures and account keys) are masked as a best
 effort, whole, in their plain, URL encoded and JSON escaped forms. Encodings
 not listed here, such as base64 or HTML entities, other nested or repeated
-encodings, mixed case of non-ASCII letters inside an encoded form, values that
-the output splits across lines, and numbers and booleans in the overrides are
-not covered. Credentials, configured values and GUIDs are found in the same
-text, so a value that overlaps a GUID, a credential or another value is hidden
-together with it, and an overlap with a credential takes the credential's
-placeholder. Logging commands such as `##vso[` and `::warning::` in test
-output get a space after their prefix, so they stay readable but inert.
+encodings, composed versus decomposed forms and other canonical or
+compatibility normalizations, full-width letters, mixed case of non-ASCII
+letters inside an encoded form, values that the output splits across lines,
+and numbers and booleans in the overrides are not covered. Credentials,
+configured values and GUIDs are found in the same text, so a value that
+overlaps a GUID, a credential or another value is hidden together with it, and
+an overlap with a credential takes the credential's placeholder. Logging
+commands such as `##vso[` and `::warning::` in test output get a space after
+their prefix, so they stay readable but inert.
 
 ## Running locally
 

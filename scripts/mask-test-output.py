@@ -14,19 +14,21 @@ lists other names the same way, such as the Arc cluster name, `SITE_OVERRIDES`
 holds the override JSON, whose Site names and string values are masked, and
 `INTEGRATION_SELECTOR` holds the Site selector.
 
-Guaranteed: configured values and GUIDs are masked in their plain form without
-regard to case, and in each of these single-layer encodings: URL encoding
-(`quote` with `safe=""` and with the default), form encoding (`quote_plus`,
-also keeping slashes), JSON escaping (ASCII or not, with an escaped slash, with
-HTML-safe escapes) and Python escaping (`repr`, and backslash-escaped quotes
-with or without doubled backslashes). One two-layer form is also covered: the
-Python `repr` of a JSON string, as pytest prints it, in either quote style. In
-an encoded form, ASCII letters match in any case, and a value written entirely
-in upper or lower case is covered. Matching is per line, after terminal escape
-codes are removed, and takes time linear in the length of the line. A JUnit
-report is published only after masking succeeds. Its count, duration, line and
-timestamp attributes stay as written when they hold only such a value, so the
-report stays valid.
+Guaranteed: configured values are masked in their plain form under full Unicode
+case folding, so `ß` matches `SS` and the ligature `ﬁ` matches `fi`. GUIDs
+match without regard to case. Both are also masked in each of these
+single-layer encodings: URL encoding (`quote` with `safe=""` and with the
+default), form encoding (`quote_plus`, also keeping slashes), JSON escaping
+(ASCII or not, with an escaped slash, with HTML-safe escapes) and Python
+escaping (`repr`, and backslash-escaped quotes with or without doubled
+backslashes). One two-layer form is also covered: the Python `repr` of a JSON
+string, as pytest prints it, in either quote style. In an encoded form, ASCII
+letters match in any case, and a value written entirely in upper case, lower
+case or case-folded form is covered. Matching is per line, after terminal
+escape codes are removed, and takes time linear in the length of the line. A
+JUnit report is published only after masking succeeds. Its count, duration,
+line and timestamp attributes stay as written when they hold only such a value,
+so the report stays valid.
 
 Best effort: common credential formats (Authorization headers, bearer tokens,
 SharedKey signatures, JWTs, SAS signatures and account keys) are masked in
@@ -37,13 +39,14 @@ configured value cannot split each other. An overlap that includes a credential
 takes that credential's placeholder, `<token>` or `<secret>`.
 
 Not covered: encodings not listed here, such as base64 or HTML entities, other
-nested or repeated encodings, mixed case of non-ASCII letters inside an encoded
-form, values split across lines, and numbers and booleans in Site overrides.
+nested or repeated encodings, composed versus decomposed forms and other
+canonical or compatibility normalizations, full-width letters, mixed case of
+non-ASCII letters inside an encoded form, values split across lines, and
+numbers and booleans in Site overrides.
 
 A value that overlaps a GUID, a credential or another value is hidden together
-with it.
-Logging commands in the output are made inert, so test output cannot drive the
-CI host.
+with it. Logging commands in the output are made inert, so test output cannot
+drive the CI host.
 """
 
 import argparse
@@ -53,7 +56,7 @@ import re
 import sys
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
-from urllib.parse import quote, quote_plus, unquote_plus
+from urllib.parse import quote, quote_plus
 
 # A canonical GUID, also inside a compound identifier such as `name_<guid>`.
 GUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
@@ -107,7 +110,7 @@ def _credentials(text: str):
     for pattern, placeholder in SECRETS:
         for match in pattern.finditer(text):
             if match.end(1) < match.end():
-                yield match.end(1), match.end(), placeholder
+                yield match.end(1), match.end(), placeholder, 0, ""
 
 
 def _encoded(value: str) -> set[str]:
@@ -144,15 +147,35 @@ def _forms(value: str) -> set[str]:
     return {form for cased in cases for form in _escaped(cased)}
 
 
-def _literals(values) -> re.Pattern[str] | None:
+def _folded(text: str) -> tuple[str, list[int] | None, list[int] | None]:
+    """The text under full Unicode case folding, the index in the text of each folded character, and the
+    index in the folded text where each character of the text starts, with the folded length last.
+
+    Each character folds on its own and in place. Text whose characters each fold to one character,
+    such as ASCII, needs neither list.
+    """
+    folded = text.casefold()
+    if len(folded) == len(text):
+        return folded, None, None
+    offsets, starts = [], []
+    for index, character in enumerate(text):
+        starts.append(len(offsets))
+        offsets.extend([index] * len(character.casefold()))
+    starts.append(len(offsets))
+    return folded, offsets, starts
+
+
+def _literals(values, *, ignore_case: bool) -> re.Pattern[str] | None:
     """A pattern that finds every occurrence of the values, also where occurrences overlap.
 
-    The longest value goes first, so a value that contains another is found whole. A value
-    that is empty, only whitespace or itself a GUID is left to the GUID rule or ignored.
+    The longest value goes first, so a value that contains another is found whole. A value that is
+    empty or only whitespace is ignored. A value shaped like a GUID stays, and the overlap rule lets a
+    GUID match keep its numbered placeholder.
     """
-    values = sorted({value for value in values if value.strip() and not GUID.fullmatch(value)},
-                    key=len, reverse=True)
-    return re.compile("(?=(" + "|".join(map(re.escape, values)) + "))", re.IGNORECASE) if values else None
+    values = sorted({value for value in values if value.strip()}, key=len, reverse=True)
+    if not values:
+        return None
+    return re.compile("(?=(" + "|".join(map(re.escape, values)) + "))", re.IGNORECASE if ignore_case else 0)
 
 
 def configured(environ=os.environ) -> tuple[list[str], list[str]]:
@@ -189,11 +212,20 @@ class Masker:
     def __init__(self, groups=(), secrets=()) -> None:
         self.guids: dict[str, str] = {}
         self.groups: dict[str, str] = {}
-        # A group also matches in its encoded forms, and shares one placeholder with them.
+        # A group also matches in its encoded forms, and shares one placeholder with them. Each folded form
+        # names its configured group, so a match carries that group to its placeholder.
         forms = {form: name for name in groups for form in _forms(name)}
         self.group_keys = {form.casefold(): name.casefold() for form, name in forms.items()}
-        self.group_names = _literals(forms)
-        self.secret_values = _literals(form for value in secrets for form in _forms(value))
+        values = {form for value in secrets for form in _forms(value)}
+        # Exact matching finds what simple case folding equates, as before. Folded matching adds what only
+        # full case folding equates, such as `ß` and `SS`. Both sets of matches are kept.
+        self.exact = ((_literals(values, ignore_case=True), "secret"), (_literals(forms, ignore_case=True), "group"))
+        self.folded = ((_literals({value.casefold() for value in values}, ignore_case=False), "secret"),
+                       (_literals(self.group_keys, ignore_case=False), "group"))
+
+    def _key(self, kind: str, folded: str) -> str:
+        """The configured group that a group match names, found from the folded text it matched."""
+        return self.group_keys.get(folded, folded) if kind == "group" else ""
 
     def _placeholder(self, value: str, start: int, end: int, spans: list) -> str:
         # An overlap that includes a credential takes the placeholder of the credential that starts first.
@@ -201,30 +233,44 @@ class Masker:
         if credentials:
             return min(credentials, key=lambda span: (span[0], -span[1]))[2]
         # A GUID or group that covers the whole overlap keeps its numbered placeholder.
-        whole = {kind for first, last, kind in spans if (first, last) == (start, end)}
-        if "guid" in whole:
+        whole = [span for span in spans if span[:2] == (start, end)]
+        if any(span[2] == "guid" for span in whole):
             # One GUID keeps one placeholder in either case.
             return self.guids.setdefault(value.casefold(), f"<guid-{len(self.guids) + 1}>")
-        if "group" in whole:
-            key = self.group_keys.get(value.casefold(), unquote_plus(value).casefold())
-            return self.groups.setdefault(key, f"<resource-group-{len(self.groups) + 1}>")
+        # An exact match names the group first, then a folded match of the whole fold of its characters, and
+        # a match of part of a character's fold only when nothing else matched.
+        groups = [span[3:] for span in whole if span[2] == "group"]
+        if groups:
+            return self.groups.setdefault(min(groups)[1], f"<resource-group-{len(self.groups) + 1}>")
         return "<secret>"
 
     def __call__(self, text: str) -> str:
         # Every match is found in the same text, so a credential and a configured value cannot split each other.
         text = ANSI.sub("", text)
+        # Configured values match in the text and in its folded copy, where each match maps back to the
+        # original characters it came from. Credentials and GUIDs match in the text.
+        folded, offsets, starts = _folded(text)
+
+        def original(start: int, end: int) -> tuple[int, int, int]:
+            """The original span of a folded span, ranked 1 when it covers whole folds and 2 when it covers part."""
+            if offsets is None:
+                return start, end, 1
+            first, last = offsets[start], offsets[end - 1] + 1
+            return first, last, 1 if (starts[first], starts[last]) == (start, end) else 2
+
         spans = sorted([
             *_credentials(text),
-            *((match.start(), match.start() + len(match[1]), "secret")
-              for match in (self.secret_values.finditer(text) if self.secret_values else ())),
-            *((match.start(), match.start() + len(match[1]), "group")
-              for match in (self.group_names.finditer(text) if self.group_names else ())),
-            *((match.start(), match.end(), "guid") for match in GUID.finditer(text)),
+            *((match.start(), match.end(), "guid", 0, "") for match in GUID.finditer(text)),
+            *((match.start(), match.start() + len(match[1]), kind, 0, self._key(kind, match[1].casefold()))
+              for pattern, kind in self.exact if pattern for match in pattern.finditer(text)),
+            *((first, last, kind, rank, self._key(kind, match[1]))
+              for pattern, kind in self.folded if pattern for match in pattern.finditer(folded)
+              for first, last, rank in (original(match.start(), match.start() + len(match[1])),)),
         ])
         # Overlapping matches are hidden together, so no part of either stays visible.
         pieces, position, index = [], 0, 0
         while index < len(spans):
-            start, end, _ = spans[index]
+            start, end = spans[index][:2]
             overlap = [spans[index]]
             index += 1
             while index < len(spans) and spans[index][0] < end:

@@ -272,9 +272,15 @@ CORPUS_ENVIRONMENT = {
         "umlaut": "kv-m\u00fcnchen-private",
         # A credential pattern can start inside this value.
         "vault-url": "https://kv-private-munich.vault.azure.net/",
+        # Values whose case folding changes length, and a value the output can write with a ligature.
+        "street": "Stra\u00dfe-in-Wei\u00df", "ligature": "file-share-key",
+        # Values next to combining marks that belong to the text around them, and a value that only simple
+        # case folding equates with the output.
+        "accent": "g\u00f3", "mark-first": "\u0323go", "mark-last": "a\u0323", "dotted-i": "istanbul-key",
     }}),
     "INTEGRATION_SELECTOR": "name=selected-site-private,environment=e2e",
-    "MASK_VALUES": " arc-private-cluster , ",
+    # The second value folds to the shape of a GUID.
+    "MASK_VALUES": " arc-private-cluster , caf\ufb00ace-0000-0000-0000-000000000000 ",
 }
 UPPER_HTML = str.maketrans({"<": "\\u003C", ">": "\\u003E", "&": "\\u0026", "'": "\\u0027"})
 CORPUS = [
@@ -329,6 +335,23 @@ CORPUS = [
      ["https", "kv-private", ".vault.azure.net"], ["retry with bearer <token> done"]),
     ("value-inside-a-credential", "retry with bearer abckv-private-munichdef456 done", ["abc", "kv-private", "def456"],
      ["retry with bearer <token> done"]),
+    # Plain values match under full case folding and canonical decomposition, and each match maps back to
+    # exactly the characters it came from.
+    ("full-case-fold", "found STRASSE-in-Wei\u00df here", ["strasse-in-weiss"], ["found <secret> here"]),
+    ("partial-expansions", "a strasse-IN-weiss b Stra\u00dfe-IN-WEISS c STRA\u00dfE-in-Weiss d",
+     ["strasse", "stra\u00dfe"], ["a <secret> b <secret> c <secret> d"]),
+    ("ligature-fold", "x \ufb01le-share-key y \ufb01LE-SHARE-key z", ["file-share", "\ufb01le"],
+     ["x <secret> y <secret> z"]),
+    ("length-changing-fold-at-the-edges",
+     "\u00dfSTRASSE-in-Wei\u00df\u00df \ufb01 then Stra\u00dfe-IN-WEISS\u00df end", ["strasse-in-weiss"],
+     ["\u00df<secret>\u00df \ufb01 then <secret>\u00df end"]),
+    # Folded matches add to exact matches, so everything that exact matching masked stays masked.
+    ("mark-after-a-value", "|g\u00f3\u0323|", ["g\u00f3"], ["|<secret>\u0323|"]),
+    ("mark-before-a-value", "|a\u0301\u0323go|", ["\u0323go"], ["|a\u0301<secret>|"]),
+    ("value-shaped-like-a-guid", "id caf\ufb00ace-0000-0000-0000-000000000000 end", ["caf\ufb00ace", "-0000-0000"],
+     ["id <secret> end"]),
+    ("mark-span-is-exact", "|a\u0323\u0301|", ["a\u0323"], ["|<secret>\u0301|"]),
+    ("dotted-capital-i", "x \u0130STANBUL-key y", ["stanbul"], ["x <secret> y"]),
     ("selector-in-fixture-error", "RuntimeError: zero sites (selector='name=selected-site-private,environment=e2e', "
      "manifest.selector=None)", ["selected-site-private"], ["(selector='<secret>', manifest.selector=None)"]),
     # Logging commands stay readable but inert: Azure Pipelines and the older GitHub form run them anywhere in
@@ -439,9 +462,10 @@ ENCODERS = {
 # Each value holds characters that the encoders change, non-ASCII letters in both cases, and markers at both
 # ends that no encoder changes.
 MATRIX_VALUES = {
-    "group": ("qx3grpA-Pr\u00efvate-M\u00dcnchen(1).e2e_zz9grpB", ["qx3grpA", "zz9grpB"]),
-    "cluster": ("qx3cluA/priv'\u00e9\u00c9\"(3)+x\\\x7fzz9cluB", ["qx3cluA", "zz9cluB"]),
-    "override": ("qx3ovrA priv/at'e \"vault\" (\u00e9\u00d6)+x\\y <&>\t\x7f zz9ovrB", ["qx3ovrA", "zz9ovrB"]),
+    "group": ("qx3grpA-Pr\u00efvate-M\u00dcnchen-Stra\u00dfe-Wei\u00df(1).e2e_zz9grpB", ["qx3grpA", "zz9grpB"]),
+    "cluster": ("qx3cluA/priv'\u00e9\u00c9\ufb01le\ufb01\"(3)+x\\\x7fzz9cluB", ["qx3cluA", "zz9cluB"]),
+    "override": ("qx3ovrA priv/at'e \"vault\u00df\" (\u00e9\u00d6\u00df)+x\\y <&>\t\x7f zz9ovrB",
+                 ["qx3ovrA", "zz9ovrB"]),
     "selector": ("name=qx3selA.site,environment=e2e/x:zz9selB", ["qx3selA", "zz9selB"]),
     "guid": ("0b5D4c1E-2F3a-4B6c-8d9E-0f1A2b3C4d5E", ["0b5D4c1E", "0f1A2b3C4d5E"]),
 }
@@ -464,10 +488,11 @@ CASES = {
     "upper": lambda encode, value: encode(value).upper(),
     "upper-before": lambda encode, value: encode(value.upper()),
     "lower-before": lambda encode, value: encode(value.lower()),
+    "casefold-before": lambda encode, value: encode(value.casefold()),
 }
 
 
-@pytest.mark.parametrize("case", ["upper", "upper-before", "lower-before"])
+@pytest.mark.parametrize("case", ["upper", "upper-before", "lower-before", "casefold-before"])
 @pytest.mark.parametrize("encoder", sorted(ENCODERS))
 def test_encoded_group_names_share_the_placeholder_of_the_plain_name(encoder, case):
     module, _ = _masker()
@@ -484,6 +509,42 @@ def test_configured_values_are_masked_in_each_guaranteed_encoding(tmp_path, kind
     value, markers = MATRIX_VALUES[kind]
     encoded = CASES[case](ENCODERS[encoder], value)
     _assert_masked(tmp_path, MATRIX_ENVIRONMENT, _inside(encoded), [*markers, encoded], [])
+
+
+# In plain form, values match under full case folding, also partly expanded.
+FOLDED = {
+    "casefold": str.casefold,
+    "upper": str.upper,
+    # Only the first of two characters expands, so no uniform spelling of the value matches.
+    "partly-expanded": lambda value: value.replace("\u00df", "Ss", 1).replace("\ufb01", "fI", 1),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(FOLDED))
+@pytest.mark.parametrize("kind", sorted(MATRIX_VALUES))
+def test_plain_values_match_under_full_case_folding(tmp_path, kind, variant):
+    value, markers = MATRIX_VALUES[kind]
+    written = FOLDED[variant](value)
+    # The placeholder replaces exactly the value, so the text on either side stays whole.
+    _assert_masked(tmp_path, MATRIX_ENVIRONMENT, _inside(written), [*markers, written], ["before <", "> after"])
+
+
+def test_a_group_keeps_its_placeholder_where_a_fold_maps_back_to_a_wider_character():
+    module, _ = _masker()
+    mask = module.Masker(*module.configured({"MASK_RESOURCE_GROUPS": "rg-f"}))
+    # The ligature folds to `ffi`, so the group matches part of it, and the match names the configured group.
+    assert mask("rg-f | rg-\ufb03 | rg-f\n") == "<resource-group-1> | <resource-group-1> | <resource-group-1>\n"
+
+
+@pytest.mark.parametrize(("groups", "text"), [
+    ("\u00df-prod,s-prod", "\u00df-prod | ss-prod | s-prod\n"),
+    ("ss-prod,s-prod", "ss-prod | \u00df-prod | s-prod\n"),
+], ids=["sharp-s-configured", "double-s-configured"])
+def test_a_whole_fold_names_the_group_before_part_of_a_fold(tmp_path, groups, text):
+    # The fold `ss-prod` of `\u00df-prod` and its partial fold `s-prod` map to the same characters, and the whole
+    # fold names the group. An exact match would name it first.
+    _assert_masked(tmp_path, {"MASK_RESOURCE_GROUPS": groups}, text, ["prod"],
+                   ["<resource-group-1> | <resource-group-1> | <resource-group-2>"])
 
 
 @pytest.mark.parametrize("encoder", sorted(ENCODERS))
@@ -533,6 +594,9 @@ LONG_TEXTS = {
     "token-prefixes": "eyJ" * 200_000,
     "token-prefixes-after-hyphens": "-eyJ" * 150_000,
     "blank-lines": "\n" * 600_000,
+    # Alternating combining marks, also after a character whose fold changes length.
+    "combining-marks": "\u0301\u0323" * 100_000,
+    "combining-marks-after-a-fold": "\u00df" + "\u0301\u0323" * 100_000,
 }
 TIMED = """
 import importlib.util, json, os, sys, time
@@ -540,7 +604,7 @@ spec = importlib.util.spec_from_file_location("masker", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 mask = module.Masker(*module.configured(json.loads(os.environ["CONFIGURED"])))
-text = sys.stdin.read()
+text = sys.stdin.buffer.read().decode("utf-8")
 began = time.perf_counter()
 mask(text)
 print(time.perf_counter() - began)

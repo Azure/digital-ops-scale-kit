@@ -3061,6 +3061,17 @@ def test_pool_assigns_each_cell_one_member_and_moves_a_retry_to_the_next(candida
     assert len({cell["1"] for cell in assignments.values()}) == len(assignments)
 
 
+def test_the_guide_states_the_attempt_limit_that_the_pool_assigns():
+    jobs = cached_safe_load(_workflow())["jobs"]
+    groups = next(step for step in jobs["site-groups"]["steps"] if step.get("id") == "groups")["run"]
+    # The selection assigns a member to each attempt up to the limit, and a later attempt finds none.
+    limit = int(re.search(r"for attempt in range\(1, (\d+)\)", groups)[1]) - 1
+    stated = f"A cell runs at most {limit} attempts."
+    select = next(step for step in jobs["e2e"]["steps"] if step.get("name") == "Select the pool member")["run"]
+    guide = " ".join((ROOT / "docs" / "e2e-testing.md").read_text(encoding="utf-8").split())
+    assert stated in select and stated in guide
+
+
 @pytest.mark.parametrize(("site", "fleet", "pool", "development"), [
     ("", "", "rg-pool-alpha,RG-POOL-ALPHA", ""),
     ("RG-Pool-Beta", "", POOL, ""),
