@@ -4,14 +4,24 @@
 # step cannot run under run-before-teardown.sh, so it takes this value as its
 # `timeout-minutes` and ends by the deadline. Less than one minute left fails.
 #
-# Usage, as a step: `run: bash scripts/minutes-before-teardown.sh <cap>`
+# A refusal leaves a marker under $RUNNER_TEMP/e2e-unfinished-steps, as
+# run-before-teardown.sh does. With a marker name, a pending marker is written
+# for the bounded step, and a later step removes it when that step succeeded.
+#
+# Usage, as a step: `run: bash scripts/minutes-before-teardown.sh <cap> [marker]`
 set -euo pipefail
 
 cap="$1"
+markers="$RUNNER_TEMP/e2e-unfinished-steps"
+mkdir -p "$markers"
 remaining=$(( E2E_PRE_TEARDOWN_DEADLINE - $(date +%s) ))
 if (( remaining < 60 )); then
+  : > "$markers/refused-$$-$(date +%s%N)"
   echo "::error::No time is left for the next step before teardown."
   exit 1
+fi
+if [[ -n "${2:-}" ]]; then
+  : > "$markers/$2"
 fi
 minutes=$(( remaining / 60 ))
 echo "minutes=$(( minutes < cap ? minutes : cap ))" >> "$GITHUB_OUTPUT"

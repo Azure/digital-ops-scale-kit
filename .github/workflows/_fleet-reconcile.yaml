@@ -312,7 +312,9 @@ jobs:
           fi
           # The preceding download verifies the selected original artifact's digest.
           OWNERSHIP_SHA="$(sha256sum "$RUNNER_TEMP/fleet/ownership/ownership.json" | cut -d ' ' -f 1)"
-          "$PYTHON" -B scripts/manage-release-fleet.py cleanup --execute "${scope[@]}" "${bound[@]}" \
+          # Reconciliation follows a cleanup that did not complete and can start soon after the original run,
+          # so it always waits out Azure's visibility window before its first read.
+          "$PYTHON" -B scripts/manage-release-fleet.py cleanup --execute --after-interruption "${scope[@]}" "${bound[@]}" \
             --admission "$RUNNER_TEMP/fleet/admission/receipt.json" --expected-admission-sha "$ADMISSION_SHA" \
             --ownership "$RUNNER_TEMP/fleet/ownership/ownership.json" --expected-ownership-sha "$OWNERSHIP_SHA" \
             --private-logs "$RUNNER_TEMP/fleet/reconcile-private" --output "$RUNNER_TEMP/fleet/reconciled.json"

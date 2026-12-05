@@ -2,6 +2,8 @@
 # Licensed under the MIT License.
 
 import hashlib
+import importlib.util
+import inspect
 import io
 import json
 import os
@@ -20,6 +22,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from siteops.executor import DEPLOYMENT_NOTFOUND_GRACE_SECONDS
 from siteops.orchestrator import Orchestrator
 from siteops.planning import PlanIntent, PlanProjection, serialize_plan_json
 from siteops.reporting import _KIND as DEPLOYMENT_KIND
@@ -2140,92 +2143,159 @@ def _bash_path(path: Path) -> str:
 
 # A shell function answers the Azure CLI calls inside the step's own shell. Exported, it also
 # reaches the shells that xargs starts for parallel deletes.
-_PERSISTENT_AZ_DOUBLE = """az() {
+_PERSISTENT_AZ_DOUBLE = """#!/usr/bin/env bash
   printf '%s\\n' "$*" >> "$FAKE_AZ_LOG"
+  # With a fake clock, record when each call starts, and let each call take FAKE_AZ_CALL_SECONDS.
+  if [[ -n "${FAKE_CLOCK:-}" ]]; then
+    read -r now < "$FAKE_CLOCK"
+    printf '%s %s\\n' "$now" "$*" >> "$FAKE_AZ_TIMES"
+    printf '%s\\n' "$(( now + ${FAKE_AZ_CALL_SECONDS:-0} ))" > "$FAKE_CLOCK"
+  fi
   if [[ "$1 $2" == "resource list" ]]; then
     # The snapshot lists each resource with its baseline tag.
     if [[ "$*" == *siteops-e2e-baseline* ]]; then
       case "$FAKE_AZ_MODE" in
-        snapshot-failure|baseline-unchecked) printf 'provider error for %s\\n' "$FAKE_AZ_RESOURCE_ID" >&2; return 1 ;;
+        snapshot-failure|baseline-unchecked) printf 'provider error for %s\\n' "$FAKE_AZ_RESOURCE_ID" >&2; exit 1 ;;
         baseline-dirty|snapshot-success) printf '%s\\t\\n' "$FAKE_AZ_RESOURCE_ID" ;;
         # The deployment that ran at the first read has since left an untagged resource.
         deployment-race) [[ "$(wc -l < "$FAKE_AZ_LOG")" -gt 1 ]] && printf '%s\\t\\n' "$FAKE_AZ_RESOURCE_ID" ;;
         *) printf '%s\\ttrue\\n' "$FAKE_AZ_RESOURCE_ID" ;;
       esac
-      return 0
+      exit 0
     fi
     if [[ "$FAKE_AZ_MODE" == "snapshot-failure" || "$FAKE_AZ_MODE" == "teardown-unlisted" ]]; then
       printf 'provider error for %s\\n' "$FAKE_AZ_RESOURCE_ID" >&2
-      return 1
+      exit 1
+    fi
+    # A request that a stopped step sent is listed from FAKE_AZ_VISIBLE_AT, or three seconds later when its
+    # deployment creates it, until teardown deletes it.
+    if [[ "$FAKE_AZ_MODE" == teardown-visible-* ]]; then
+      visible=$FAKE_AZ_VISIBLE_AT
+      [[ "$FAKE_AZ_MODE" == teardown-visible-deployment ]] && visible=$(( visible + 3 ))
+      if (( $(date +%s) >= visible )) && [[ ! -f "$FAKE_AZ_COUNT.deleted" ]]; then
+        printf '%s\\n' "$FAKE_AZ_RESOURCE_ID"
+      fi
+      exit 0
     fi
 
-    local n=0
+    n=0
     [[ ! -f "$FAKE_AZ_COUNT" ]] || read -r n < "$FAKE_AZ_COUNT"
     printf '%s\\n' "$((n + 1))" > "$FAKE_AZ_COUNT"
     # The provider spells a kept resource differently than the snapshot did, and the run created one more.
     if [[ "$FAKE_AZ_MODE" == "teardown-recased" ]]; then
       printf '%s\\n' "$FAKE_AZ_BASELINE"
       [[ "$n" == "0" ]] && printf '%s\\n' "$FAKE_AZ_RESOURCE_ID"
-      return 0
+      exit 0
     fi
     # A clean listing ends cleanup, so no listing may follow it.
     if [[ "$FAKE_AZ_MODE" == "teardown-clean-then-unlisted" && "$n" -ge 2 ]]; then
       printf 'provider error for %s\\n' "$FAKE_AZ_RESOURCE_ID" >&2
-      return 1
+      exit 1
     fi
     # Deletes converge only after the last pass, and the first confirmation listing fails.
-    if [[ "$FAKE_AZ_MODE" == "teardown-late" ]]; then
+    if [[ "$FAKE_AZ_MODE" == teardown-late* ]]; then
       (( n < 5 )) && printf '%s\\n' "$FAKE_AZ_RESOURCE_ID"
-      (( n != 5 )) && return 0
+      (( n != 5 )) && exit 0
       printf 'provider error for %s\\n' "$FAKE_AZ_RESOURCE_ID" >&2
-      return 1
+      exit 1
     fi
     if [[ "$FAKE_AZ_MODE" == "teardown-failure" || "$n" == "0" ]]; then
       printf '%s\\n' "$FAKE_AZ_RESOURCE_ID"
     fi
-    return 0
+    exit 0
   fi
   if [[ "$1 $2" == "resource delete" ]]; then
+    [[ "$FAKE_AZ_MODE" == teardown-visible-* ]] && : > "$FAKE_AZ_COUNT.deleted"
     if [[ "$FAKE_AZ_MODE" == "teardown-failure" ]]; then
       printf 'provider error for %s\\n' "$FAKE_AZ_RESOURCE_ID" >&2
-      return 1
+      exit 1
     fi
     printf 'provider accepted %s\\n' "$FAKE_AZ_RESOURCE_ID"
-    return 0
+    exit 0
   fi
   if [[ "$1 $2" == "extension add" ]]; then
-    return 0
+    exit 0
   fi
-  # The deployment check of a pool member lists the state of each deployment.
+  # The deployment check of a pool member and of teardown lists the state of each deployment.
   if [[ "$1 $2 $3" == "deployment group list" ]]; then
-    [[ "$FAKE_AZ_MODE" == "deployment-unchecked" ]] && return 1
-    [[ "$FAKE_AZ_MODE" == "deployment-running" ]] && printf 'Running\\n' && return 0
-    [[ "$FAKE_AZ_MODE" == "deployment-race" && "$(wc -l < "$FAKE_AZ_LOG")" -eq 1 ]] && printf 'Running\\n' && return 0
+    [[ "$FAKE_AZ_MODE" == "deployment-unchecked" || "$FAKE_AZ_MODE" == "teardown-deployments-unreadable" ]] && exit 1
+    [[ "$FAKE_AZ_MODE" == "deployment-running" || "$FAKE_AZ_MODE" == "teardown-deploying" ]] && printf 'Running\\n' && exit 0
+    [[ "$FAKE_AZ_MODE" == "deployment-race" && "$(wc -l < "$FAKE_AZ_LOG")" -eq 1 ]] && printf 'Running\\n' && exit 0
+    # A deployment that the cutoff left running finishes during the wait.
+    if [[ "$FAKE_AZ_MODE" == "teardown-deploying-then-done" && "$(grep -c '^deployment group list' "$FAKE_AZ_LOG")" -le 2 ]]; then
+      printf 'Running\\n'
+      exit 0
+    fi
+    # A deployment starts again before the final residual check.
+    if [[ "$FAKE_AZ_MODE" == "teardown-late-redeploying" && "$(grep -c '^resource list' "$FAKE_AZ_LOG")" -ge 5 ]]; then
+      printf 'Running\\n'
+      exit 0
+    fi
+    # The deployment that a stopped step submitted is listed from FAKE_AZ_VISIBLE_AT and runs three seconds.
+    if [[ "$FAKE_AZ_MODE" == teardown-visible-deployment ]]; then
+      now=$(date +%s)
+      (( now < FAKE_AZ_VISIBLE_AT )) && exit 0
+      (( now < FAKE_AZ_VISIBLE_AT + 3 )) && printf 'Running\\n' && exit 0
+      printf 'Succeeded\\n'
+      exit 0
+    fi
+    # A listing that would answer long after the budget.
+    if [[ "$FAKE_AZ_MODE" == "teardown-deployments-slow" ]]; then
+      sleep 60 > /dev/null 2>&1 &
+      wait $!
+      exit 0
+    fi
     printf 'Succeeded\\n'
-    return 0
+    exit 0
   fi
   if [[ "$1 $2" == "connectedk8s list" ]]; then
     if [[ "$FAKE_AZ_MODE" == "preflight-failure" ]]; then
       printf 'provider error for %s\\n' "$FAKE_AZ_RESOURCE_ID" >&2
-      return 1
+      exit 1
     fi
     printf '0\\n'
-    return 0
+    exit 0
   fi
   printf 'Unexpected Azure command\\n' >&2
-  return 99
-}
-export -f az
+  exit 99
 """
+
+
+_FAKE_DATE = '#!/usr/bin/env bash\ncat "$FAKE_CLOCK"\n'
+_FAKE_SLEEP = '#!/usr/bin/env bash\nread -r now < "$FAKE_CLOCK"\nprintf "%s\\n" "$(( now + ${1%%.*} ))" > "$FAKE_CLOCK"\n'
+
+
+def _fake_clock(directory: Path, start: int) -> Path:
+    """Shadow `date` and `sleep` with a clock file, so a test controls the time a step sees."""
+    directory.mkdir(exist_ok=True)
+    write_executable(directory / "date", _FAKE_DATE)
+    write_executable(directory / "sleep", _FAKE_SLEEP)
+    clock = directory.parent / "clock.txt"
+    clock.write_text(f"{start}\n", encoding="utf-8", newline="\n")
+    return clock
+
+
+def _timed_calls(path: Path, prefix: str) -> list[int]:
+    return [int(line.split(" ", 1)[0]) for line in path.read_text(encoding="utf-8").splitlines()
+            if line.split(" ", 1)[1].startswith(prefix)]
+
+
+def _release_fleet():
+    if "release_fleet" not in sys.modules:
+        spec = importlib.util.spec_from_file_location("release_fleet", ROOT / "scripts" / "release_fleet.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["release_fleet"] = module
+        spec.loader.exec_module(module)
+    return sys.modules["release_fleet"]
 
 
 def _run_persistent_step(name: str, tmp_path: Path, mode: str, extra: dict | None = None):
     bash = _bash_executable()
     tools = tmp_path / "tools"
-    tools.mkdir()
-    # The az function answers every call. This program only runs if that function is missing.
+    tools.mkdir(exist_ok=True)
+    # The double is a program, so a step can run it under `timeout`.
     stub = tools / "az"
-    stub.write_text("#!/usr/bin/env bash\nexit 99\n", encoding="utf-8", newline="\n")
+    stub.write_text(_PERSISTENT_AZ_DOUBLE, encoding="utf-8", newline="\n")
     stub.chmod(0o700)
     resource_id = (
         "/subscriptions/00000000-0000-0000-0000-000000000001/"
@@ -2245,6 +2315,8 @@ def _run_persistent_step(name: str, tmp_path: Path, mode: str, extra: dict | Non
         "FAKE_AZ_COUNT": _bash_path(tmp_path / "az-count.txt"),
         "FAKE_AZ_MODE": mode,
         "SystemRoot": os.environ.get("SystemRoot", ""),
+        "DEPLOYMENT_WAIT_SECONDS": "30", "DEPLOYMENT_CHECK_SECONDS": "15", "DEPLOYMENT_POLL_SECONDS": "1",
+        "ARM_VISIBILITY_SECONDS": "120", "E2E_JOB_END": str(int(time.time()) + 3600),
         **(extra or {}),
     }
     run = _step_run(name)
@@ -2253,7 +2325,9 @@ def _run_persistent_step(name: str, tmp_path: Path, mode: str, extra: dict | Non
         run = run.replace("sleep 30", ":")
     # A file keeps the script whole, where a Windows command line would cut a long one short.
     script = tmp_path / "workflow-step.sh"
-    script.write_text(_PERSISTENT_AZ_DOUBLE + run, encoding="utf-8", newline="\n")
+    # Git's bash launcher puts its own tools first, so a fake clock must come before them.
+    preamble = f'export PATH={shlex.quote(_bash_path(tools))}:"$PATH"\n' if "FAKE_CLOCK" in env else ""
+    script.write_text(preamble + run, encoding="utf-8", newline="\n")
     # The teardown passes start many short processes, which Git Bash runs slowly on a busy host.
     result = subprocess.run(
         [str(bash), _bash_path(script)], cwd=tmp_path, env=env,
@@ -2264,6 +2338,208 @@ def _run_persistent_step(name: str, tmp_path: Path, mode: str, extra: dict | Non
         summary.read_text(encoding="utf-8") if summary.exists() else ""
     )
     return result, public, resource_id
+
+
+_TEARDOWN = "Teardown (persistent mode, delta cleanup, keep RG)"
+_CLUSTER_ID = ("/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-private-marker/providers/"
+               "Microsoft.Kubernetes/connectedClusters/arc-private-marker")
+
+
+def _teardown_snapshot(tmp_path):
+    snapshot = tmp_path / "e2e-teardown" / "pre-ids.txt"
+    snapshot.parent.mkdir()
+    snapshot.write_text(_CLUSTER_ID + "\n", encoding="utf-8")
+
+
+_SHORT_WAIT = {"DEPLOYMENT_WAIT_SECONDS": "3", "DEPLOYMENT_CHECK_SECONDS": "3"}
+# Each check after the first waits only the check budget, so the final check ends well before the first wait would.
+_SHORT_CHECK = {"DEPLOYMENT_WAIT_SECONDS": "600", "DEPLOYMENT_CHECK_SECONDS": "3"}
+
+
+@pytest.mark.parametrize(("mode", "code", "budget"), [
+    ("teardown-deploying", 1, _SHORT_WAIT),
+    ("teardown-deployments-unreadable", 1, _SHORT_WAIT),
+    ("teardown-deployments-slow", 1, _SHORT_WAIT),
+    ("teardown-deploying-then-done", 0, None),
+    ("teardown-late-redeploying", 1, _SHORT_CHECK),
+])
+def test_persistent_teardown_lists_only_after_every_deployment_finishes(tmp_path, mode, code, budget):
+    _teardown_snapshot(tmp_path)
+    began = time.monotonic()
+    result, public, resource_id = _run_persistent_step(_TEARDOWN, tmp_path, mode, budget)
+    # The wait ends by its budget: before a slow listing answers after 60 seconds, and well before the first
+    # wait would end when only a later check runs.
+    assert time.monotonic() - began < (50 if mode == "teardown-deployments-slow" else 150)
+    assert result.returncode == code, public
+    calls = (tmp_path / "az-calls.log").read_text(encoding="utf-8").splitlines()
+    assert not any(call.startswith("deployment group cancel") for call in calls)
+    assert "rg-private-marker" not in public and resource_id not in public
+    stopped = "::error::A deployment in the selected RG is still running or its state could not be read"
+    assert (stopped in public) is (code == 1)
+    if mode in ("teardown-deploying", "teardown-deployments-unreadable", "teardown-deployments-slow"):
+        # Nothing is listed or deleted while a deployment may still create resources.
+        assert not any(call.startswith(("resource list", "resource delete")) for call in calls)
+    if mode == "teardown-deploying-then-done":
+        assert sum(call.startswith("deployment group list") for call in calls) >= 3
+    if mode == "teardown-late-redeploying":
+        # The passes deleted what they listed, and the final check refused to confirm cleanup.
+        assert sum(call.startswith("resource list") for call in calls) == 5
+
+
+@pytest.mark.parametrize("mode", ["teardown-success", "teardown-late", "teardown-deploying-then-done"])
+def test_each_teardown_listing_follows_a_deployment_check(tmp_path, mode):
+    _teardown_snapshot(tmp_path)
+    result, public, _ = _run_persistent_step(_TEARDOWN, tmp_path, mode)
+    assert result.returncode == 0, public
+    calls = (tmp_path / "az-calls.log").read_text(encoding="utf-8").splitlines()
+    listings = [index for index, call in enumerate(calls) if call.startswith("resource list")]
+    # Both ways to confirm cleanup, a clean pass and the final residual check, check deployments first.
+    assert listings and all(calls[index - 1].startswith("deployment group list") for index in listings)
+
+
+@pytest.mark.parametrize("mode", ["teardown-visible-resource", "teardown-visible-deployment"])
+@pytest.mark.parametrize("stopped", [True, False], ids=["after-a-stopped-step", "no-stopped-step"])
+def test_persistent_teardown_waits_out_the_visibility_window_after_a_stopped_step(tmp_path, mode, stopped):
+    _teardown_snapshot(tmp_path)
+    if stopped:
+        (tmp_path / "e2e-unfinished-steps").mkdir()
+        (tmp_path / "e2e-unfinished-steps" / "step-1").write_text("", encoding="utf-8")
+    # A direct write, or a deployment record and what it creates, that Azure lists only after the first
+    # possible read. The fake clock makes the window and the late listing exact.
+    start = 1_000_000
+    clock = _fake_clock(tmp_path / "tools", start)
+    result, public, _ = _run_persistent_step(_TEARDOWN, tmp_path, mode, {
+        "FAKE_CLOCK": _bash_path(clock), "FAKE_AZ_TIMES": _bash_path(tmp_path / "az-times.log"),
+        "E2E_JOB_END": str(start + 3600), "ARM_VISIBILITY_SECONDS": "120",
+        "FAKE_AZ_VISIBLE_AT": str(start + 119)})
+    assert result.returncode == 0, public
+    calls = (tmp_path / "az-calls.log").read_text(encoding="utf-8").splitlines()
+    assert ("A step stopped before it finished, so teardown waits 120s" in public) is stopped
+    # After a stopped step the late request is found and deleted. Without one, teardown reads at once.
+    assert any(call.startswith("resource delete") for call in calls) is stopped
+
+
+def test_the_deployment_wait_never_starts_a_poll_after_its_deadline(tmp_path):
+    _teardown_snapshot(tmp_path)
+    start = 1_000_000
+    clock = _fake_clock(tmp_path / "tools", start)
+    times = tmp_path / "az-times.log"
+    result, public, _ = _run_persistent_step(_TEARDOWN, tmp_path, "teardown-deploying", {
+        "FAKE_CLOCK": _bash_path(clock), "FAKE_AZ_TIMES": _bash_path(times), "E2E_JOB_END": str(start + 3600),
+        "DEPLOYMENT_WAIT_SECONDS": "3", "DEPLOYMENT_CHECK_SECONDS": "3", "DEPLOYMENT_POLL_SECONDS": "1"})
+    assert result.returncode == 1, public
+    # A three-second budget polls at 0, 1 and 2 seconds, and none at or after its deadline.
+    assert _timed_calls(times, "deployment group list") == [start, start + 1, start + 2]
+
+
+def test_persistent_teardown_starts_no_listing_or_delete_after_its_end(tmp_path):
+    _teardown_snapshot(tmp_path)
+    start = 1_000_000
+    clock = _fake_clock(tmp_path / "tools", start)
+    times = tmp_path / "az-times.log"
+    # Each call takes ten seconds and teardown ends 45 seconds in, a minute before the job end.
+    result, public, _ = _run_persistent_step(_TEARDOWN, tmp_path, "teardown-failure", {
+        "FAKE_CLOCK": _bash_path(clock), "FAKE_AZ_TIMES": _bash_path(times), "FAKE_AZ_CALL_SECONDS": "10",
+        "E2E_JOB_END": str(start + 105)})
+    assert result.returncode == 1, public
+    calls = times.read_text(encoding="utf-8").splitlines()
+    assert calls and all(int(call.split(" ", 1)[0]) < start + 45 for call in calls)
+    assert any(" resource list " in f" {call} " for call in calls)
+    assert any(" resource delete " in f" {call} " for call in calls)
+    assert "[delete-skipped pass=2] no time is left before the job limit." in public
+
+
+def test_the_deployment_wait_fits_the_cleanup_reserve():
+    steps = cached_safe_load(_workflow())["jobs"]["e2e"]["steps"]
+    names = [step.get("name") for step in steps]
+    teardown = steps[names.index(_TEARDOWN)]
+    environment = teardown["env"]
+    # Five passes and three final checks each check deployments first, so seven checks follow the first wait.
+    # Each check can run five seconds past its budget before it is killed.
+    assert teardown["run"].count("require_finished_deployments\n") == 2
+    assert 'timeout --kill-after=5 "$left" az deployment group list' in teardown["run"]
+    assert re.search(r"for i in 1 2 3 4 5; do\n\s+require_finished_deployments\n", teardown["run"])
+    assert re.search(r"attempt <= 3; attempt\+\+ \)\); do\n\s+require_finished_deployments\n", teardown["run"])
+    between = steps[names.index("Run E2E integration tests") + 1:names.index("Keep cluster alive (pre-teardown hold)")]
+    publication = sum(step["timeout-minutes"] * 60 for step in between if step.get("if", "").startswith("always()"))
+    wait, check = int(environment["DEPLOYMENT_WAIT_SECONDS"]), int(environment["DEPLOYMENT_CHECK_SECONDS"])
+    visibility = int(environment["ARM_VISIBILITY_SECONDS"])
+    release_fleet = _release_fleet()
+    # A hung test ends two minutes after the deadline, then the reports, the visibility window and every
+    # deployment check, which leaves at least five minutes of the reserve to delete.
+    assert 120 + publication + visibility + (wait + 5) + 7 * (check + 5) <= 2400 - 300
+    assert check < wait and int(environment["DEPLOYMENT_POLL_SECONDS"]) < check
+    # The ephemeral teardown and the Site cleanup wait inside their own step limits, and cleanup leaves five
+    # minutes of its step for the receipt.
+    ephemeral = steps[names.index("Teardown (ephemeral mode, delete RG)")]
+    assert (int(ephemeral["env"]["DELETE_BUDGET_SECONDS"]) + int(ephemeral["env"]["ARM_VISIBILITY_SECONDS"]) + 60
+            <= ephemeral["timeout-minutes"] * 60)
+    budget = inspect.signature(release_fleet.cleanup).parameters["timeout"].default
+    site = steps[names.index("Remove Site resources created by this attempt")]
+    fleet = next(step for step in _fleet_workflow()["jobs"]["cleanup"]["steps"]
+                 if step.get("name") == "Reconcile owned resource groups")
+    assert all(budget + 300 <= step["timeout-minutes"] * 60 for step in (site, fleet))
+    # Every wait uses the window Site Ops waits after a submission.
+    assert visibility == int(ephemeral["env"]["ARM_VISIBILITY_SECONDS"]) == release_fleet.VISIBILITY_SECONDS
+    assert release_fleet.VISIBILITY_SECONDS == DEPLOYMENT_NOTFOUND_GRACE_SECONDS
+
+
+def test_a_create_step_that_fails_keeps_its_marker_so_cleanup_waits(tmp_path):
+    steps = {step.get("name"): step for step in cached_safe_load(_workflow())["jobs"]["e2e"]["steps"]}
+    create = steps["Prepare the Site resource group"]
+    assert create["shell"] == "bash scripts/run-before-teardown.sh {0}"
+    wrapper, script = tmp_path / "run-before-teardown.sh", tmp_path / "step.sh"
+    write_executable(wrapper, (ROOT / "scripts" / "run-before-teardown.sh").read_text(encoding="utf-8"))
+    write_executable(script, create["run"])
+    arguments = tmp_path / "arguments.txt"
+    # The Azure CLI gave up on the creation with a provider timeout, while Azure may still accept it.
+    write_executable(tmp_path / "fleet-python", "#!/usr/bin/env bash\n"
+                     f'printf "%s\\n" "$@" >> {shlex.quote(arguments.as_posix())}\n[[ "$3" != create ]]\n')
+    (tmp_path / "fleet").mkdir()
+    environment = {
+        "RUNNER_TEMP": tmp_path.as_posix(), "FLEET_PYTHON": (tmp_path / "fleet-python").as_posix(),
+        "SLOT": "existing", "ADMISSION_SHA": "a" * 64, "OWNERSHIP_SHA": "b" * 64, "LOCATION": "eastus2",
+        "E2E_PRE_TEARDOWN_DEADLINE": str(int(time.time()) + 600),
+    }
+    result = run_script('bash "$WRAPPER" "$STEP"', tmp_path, {
+        **environment, "WRAPPER": wrapper.as_posix(), "STEP": script.as_posix()})
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert len(list((tmp_path / "e2e-unfinished-steps").iterdir())) == 1
+    result = run_script(steps["Remove Site resources created by this attempt"]["run"], tmp_path, environment)
+    assert result.returncode == 0, result.stderr
+    assert "--after-interruption" in arguments.read_text(encoding="utf-8").splitlines()
+
+
+def test_cleanup_after_a_stopped_step_waits_out_the_visibility_window(tmp_path):
+    steps = cached_safe_load(_workflow())["jobs"]["e2e"]["steps"]
+    site = next(step for step in steps if step.get("name") == "Remove Site resources created by this attempt")
+    (tmp_path / "fleet").mkdir()
+    arguments = tmp_path / "arguments.txt"
+    write_executable(tmp_path / "fleet-python", f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > {shlex.quote(arguments.as_posix())}\n')
+    for stopped in (False, True):
+        if stopped:
+            (tmp_path / "e2e-unfinished-steps").mkdir()
+            (tmp_path / "e2e-unfinished-steps" / "step-1").write_text("", encoding="utf-8")
+        result = run_script(site["run"], tmp_path, {
+            "RUNNER_TEMP": tmp_path.as_posix(), "FLEET_PYTHON": (tmp_path / "fleet-python").as_posix(),
+            "SLOT": "existing", "ADMISSION_SHA": "a" * 64, "OWNERSHIP_SHA": "b" * 64,
+        })
+        assert result.returncode == 0, result.stderr
+        assert ("--after-interruption" in arguments.read_text(encoding="utf-8").splitlines()) is stopped
+    # Fleet cleanup waits when a job that writes to Azure did not succeed, and reconciliation always waits.
+    fleet = next(step for step in _fleet_workflow()["jobs"]["cleanup"]["steps"]
+                 if step.get("name") == "Reconcile owned resource groups")
+    expression = fleet["env"]["STOPPED"].removeprefix("${{").removesuffix("}}")
+    for prepare, controller, expected in (("success", "success", False), ("success", "failure", True),
+                                          ("cancelled", "success", True), ("success", "cancelled", True)):
+        needs = {"prepare": {"result": prepare}, "controller": {"result": controller}}
+        assert evaluate(expression, {"needs": needs}) is expected
+    assert 'if [[ "$STOPPED" == "true" ]]; then\n  after=(--after-interruption)\nfi' in fleet["run"]
+    assert '"$PYTHON" -B scripts/manage-release-fleet.py cleanup --execute "${after[@]}"' in fleet["run"]
+    reconcile = cached_safe_load((ROOT / ".github" / "workflows" / "_fleet-reconcile.yaml").read_text(encoding="utf-8"))
+    run = next(step["run"] for job in reconcile["jobs"].values() for step in job.get("steps", [])
+               if step.get("id") == "reconcile")
+    assert "manage-release-fleet.py cleanup --execute --after-interruption " in run
 
 
 def test_persistent_teardown_compares_resource_ids_without_regard_to_case(tmp_path):
@@ -3286,8 +3562,14 @@ def test_arc_connection_has_the_fleet_step_limit():
     # The E2E cell also ends the connection by the pre-teardown deadline.
     steps = cached_safe_load(_workflow())["jobs"]["e2e"]["steps"]
     connect = next(index for index, step in enumerate(steps) if step.get("uses") == "./.github/actions/connect-arc")
-    assert steps[connect - 1]["run"] == "bash scripts/minutes-before-teardown.sh 25"
+    assert steps[connect - 1]["run"] == "bash scripts/minutes-before-teardown.sh 25 arc-connection"
     assert steps[connect]["timeout-minutes"] == "${{ fromJSON(steps.arc-budget.outputs.minutes) }}"
+    # The pending marker goes only after a connection that succeeded.
+    clear = steps[connect + 1]
+    assert steps[connect]["id"] == "arc" and clear["if"] == "steps.arc.outcome == 'success'"
+    assert clear["run"] == 'rm -f "$RUNNER_TEMP/e2e-unfinished-steps/arc-connection"'
+    for outcome, expected in (("success", True), ("failure", False), ("cancelled", False)):
+        assert truthy(evaluate(clear["if"], {"steps": {"arc": {"outcome": outcome}}})) is expected
 
 
 _BEFORE_TEARDOWN = "bash scripts/run-before-teardown.sh {0}"
@@ -3317,29 +3599,43 @@ def test_setup_from_the_first_azure_write_stops_at_the_pre_teardown_deadline(tmp
     write_executable(script, steps[names.index("Create resource group (ephemeral mode)")]["run"])
     result = run_script('bash "$WRAPPER" "$STEP"', tmp_path, {
         "WRAPPER": wrapper.as_posix(), "STEP": script.as_posix(), "RG": "rg-e2e-42-1-site",
-        "E2E_PRE_TEARDOWN_DEADLINE": str(int(time.time()) - 1),
+        "E2E_PRE_TEARDOWN_DEADLINE": str(int(time.time()) - 1), "RUNNER_TEMP": tmp_path.as_posix(),
     })
     assert result.returncode == 1 and "No time is left for this step before teardown." in result.stdout
     assert not log.exists()
+    # The refusal leaves a marker, so teardown waits out Azure's visibility window.
+    assert len(list((tmp_path / "e2e-unfinished-steps").iterdir())) == 1
     # A composite action gets the whole minutes left, capped at its own limit, and none below one minute.
     minutes = tmp_path / "minutes-before-teardown.sh"
     write_executable(minutes, (ROOT / "scripts" / "minutes-before-teardown.sh").read_text(encoding="utf-8"))
     for left, expected in ((30, None), (630, "minutes=10\n"), (7200, "minutes=25\n")):
-        output = tmp_path / f"output-{left}"
-        result = run_script('bash "$SCRIPT" 25', tmp_path, {
-            "SCRIPT": minutes.as_posix(), "GITHUB_OUTPUT": output.as_posix(),
+        output, runner = tmp_path / f"output-{left}", tmp_path / f"runner-{left}"
+        runner.mkdir()
+        result = run_script('bash "$SCRIPT" 25 arc-connection', tmp_path, {
+            "SCRIPT": minutes.as_posix(), "GITHUB_OUTPUT": output.as_posix(), "RUNNER_TEMP": runner.as_posix(),
             "E2E_PRE_TEARDOWN_DEADLINE": str(int(time.time()) + left),
         })
         assert (output.read_text(encoding="utf-8") if output.exists() else None) == expected
         assert (result.returncode == 0) is (expected is not None)
+        # A refusal leaves its own marker. Otherwise the named step's marker waits for a later step to clear it.
+        markers = [item.name for item in (runner / "e2e-unfinished-steps").iterdir()]
+        assert (markers[0].startswith("refused-") if expected is None else markers == ["arc-connection"])
+        assert len(markers) == 1
 
 
 # The first `group exists` call is the guard before deletion. Later calls observe the deletion. The double is a
 # program, because the step runs each later check under `timeout`.
 _EPHEMERAL_AZ_DOUBLE = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_AZ_LOG"
+[[ -z "${FAKE_CLOCK:-}" ]] || printf '%s %s\n' "$(cat "$FAKE_CLOCK")" "$*" >> "$FAKE_AZ_TIMES"
 case "$1 $2" in
   "group exists")
+    [[ "$FAKE_AZ_MODE" == unreadable ]] && exit 1
+    # A creation that a stopped step sent is listed from FAKE_AZ_VISIBLE_AT until the delete.
+    if [[ "$FAKE_AZ_MODE" == appears-later ]]; then
+      if [[ ! -f "$FAKE_AZ_COUNT.deleted" ]] && (( $(date +%s) >= FAKE_AZ_VISIBLE_AT )); then echo true; else echo false; fi
+      exit 0
+    fi
     n=0
     [[ ! -f "$FAKE_AZ_COUNT" ]] || read -r n < "$FAKE_AZ_COUNT"
     printf '%s\n' "$((n + 1))" > "$FAKE_AZ_COUNT"
@@ -3351,7 +3647,7 @@ case "$1 $2" in
     if [[ "$FAKE_AZ_MODE" == slow ]]; then sleep 60 > /dev/null 2>&1 & wait $!; echo false; exit 0; fi
     exit 1 ;;
   "group show") printf '%s\n' '{"managedBy": "siteops-e2e", "ephemeral": "true", "run_id": "42", "run_attempt": "1"}' ;;
-  "group delete") [[ "$FAKE_AZ_MODE" != refused ]] ;;
+  "group delete") [[ "$FAKE_AZ_MODE" != appears-later ]] || : > "$FAKE_AZ_COUNT.deleted"; [[ "$FAKE_AZ_MODE" != refused ]] ;;
   *) exit 99 ;;
 esac
 """
@@ -3359,11 +3655,11 @@ esac
 
 @pytest.mark.parametrize(("mode", "budget", "outcome"), [
     ("refused", "60", "::error::Ephemeral RG delete failed"),
-    ("deleted", "0", "RG 'rg-e2e-42-1-site' is deleted."),
+    ("deleted", "5", "RG 'rg-e2e-42-1-site' is deleted."),
     ("deleted-later", "60", "RG 'rg-e2e-42-1-site' is deleted."),
     # Azure accepted the delete, but the group outlasts the budget or cannot be checked.
-    ("lingering", "0", "::error::RG 'rg-e2e-42-1-site' still exists after the deletion budget"),
-    ("unchecked", "0", "::error::RG 'rg-e2e-42-1-site' could not be checked after the deletion budget"),
+    ("lingering", "5", "::error::RG 'rg-e2e-42-1-site' still exists after the deletion budget"),
+    ("unchecked", "5", "::error::RG 'rg-e2e-42-1-site' could not be checked after the deletion budget"),
     # A check that answers after the budget is cut off at the budget.
     ("slow", "3", "::error::RG 'rg-e2e-42-1-site' could not be checked after the deletion budget"),
 ])
@@ -3374,8 +3670,9 @@ def test_ephemeral_teardown_confirms_the_group_is_gone(tmp_path, mode, budget, o
     result = run_script(_step_run("Teardown (ephemeral mode, delete RG)"), tmp_path, {
         **double_environment(tmp_path), "RG": "rg-e2e-42-1-site", "EXPECTED_RUN_ID": "42",
         "EXPECTED_RUN_ATTEMPT": "1", "RG_CREATED": "success", "DELETE_BUDGET_SECONDS": budget,
-        "DELETE_POLL_SECONDS": "0", "FAKE_AZ_MODE": mode, "FAKE_AZ_LOG": (tmp_path / "az.log").as_posix(),
+        "DELETE_POLL_SECONDS": "0" if mode == "deleted-later" else "10", "FAKE_AZ_MODE": mode, "FAKE_AZ_LOG": (tmp_path / "az.log").as_posix(),
         "FAKE_AZ_COUNT": (tmp_path / "count").as_posix(), "GITHUB_STEP_SUMMARY": (tmp_path / "summary.md").as_posix(),
+        "RUNNER_TEMP": tmp_path.as_posix(), "ARM_VISIBILITY_SECONDS": "120",
     })
     assert time.monotonic() - began < 40
     assert result.returncode == (0 if mode.startswith("deleted") else 1), result.stdout + result.stderr
@@ -3385,6 +3682,72 @@ def test_ephemeral_teardown_confirms_the_group_is_gone(tmp_path, mode, budget, o
     assert logged.count("group exists --name rg-e2e-42-1-site -o tsv --only-show-errors") == {
         "refused": 1, "deleted": 2, "deleted-later": 3, "lingering": 2, "unchecked": 2, "slow": 2,
     }[mode]
+
+
+def test_ephemeral_teardown_never_starts_a_poll_after_its_deadline(tmp_path):
+    install_doubles(tmp_path, {})
+    write_executable(tmp_path / "bin" / "az", _EPHEMERAL_AZ_DOUBLE)
+    clock = _fake_clock(tmp_path / "bin", 1_000_000)
+    times = tmp_path / "az-times.log"
+    result = run_script(_step_run("Teardown (ephemeral mode, delete RG)"), tmp_path, {
+        **double_environment(tmp_path), "RG": "rg-e2e-42-1-site", "EXPECTED_RUN_ID": "42",
+        "EXPECTED_RUN_ATTEMPT": "1", "RG_CREATED": "success", "DELETE_BUDGET_SECONDS": "3",
+        "DELETE_POLL_SECONDS": "1", "FAKE_AZ_MODE": "lingering", "FAKE_AZ_LOG": (tmp_path / "az.log").as_posix(),
+        "FAKE_AZ_COUNT": (tmp_path / "count").as_posix(), "GITHUB_STEP_SUMMARY": (tmp_path / "summary.md").as_posix(),
+        "RUNNER_TEMP": tmp_path.as_posix(), "ARM_VISIBILITY_SECONDS": "120",
+        "FAKE_CLOCK": clock.as_posix(), "FAKE_AZ_TIMES": times.as_posix(),
+    })
+    # A check cut at its one-second cap reads as unchecked, so either outcome follows the same polls.
+    assert result.returncode == 1 and "after the deletion budget" in result.stdout
+    deleted = _timed_calls(times, "group delete")[0]
+    # A three-second budget checks at 0, 1 and 2 seconds after the delete, and none at or after its deadline.
+    assert _timed_calls(times, "group exists")[1:] == [deleted, deleted + 1, deleted + 2]
+
+
+@pytest.mark.parametrize(("created", "code"), [("failure", 1), ("cancelled", 1), ("skipped", 0)])
+def test_an_unreadable_first_check_is_absence_only_when_creation_never_ran(tmp_path, created, code):
+    install_doubles(tmp_path, {})
+    write_executable(tmp_path / "bin" / "az", _EPHEMERAL_AZ_DOUBLE)
+    (tmp_path / "e2e-unfinished-steps").mkdir()
+    (tmp_path / "e2e-unfinished-steps" / "step-1").write_text("", encoding="utf-8")
+    result = run_script(_step_run("Teardown (ephemeral mode, delete RG)"), tmp_path, {
+        **double_environment(tmp_path), "RG": "rg-e2e-42-1-site", "EXPECTED_RUN_ID": "42",
+        "EXPECTED_RUN_ATTEMPT": "1", "RG_CREATED": created, "DELETE_BUDGET_SECONDS": "30",
+        "DELETE_POLL_SECONDS": "1", "FAKE_AZ_MODE": "unreadable", "FAKE_AZ_LOG": (tmp_path / "az.log").as_posix(),
+        "FAKE_AZ_COUNT": (tmp_path / "count").as_posix(), "GITHUB_STEP_SUMMARY": (tmp_path / "summary.md").as_posix(),
+        "RUNNER_TEMP": tmp_path.as_posix(), "ARM_VISIBILITY_SECONDS": "1",
+    })
+    assert result.returncode == code, result.stdout + result.stderr
+    # A failed or cancelled creation may have reached Azure, so a read that fails proves nothing.
+    failed = "::error::RG 'rg-e2e-42-1-site' cannot be queried, and its creation may have reached Azure"
+    assert (failed in result.stdout) is (code == 1)
+    assert ("its creation never ran" in result.stdout) is (code == 0)
+
+
+@pytest.mark.parametrize("stopped", [True, False], ids=["after-a-stopped-step", "no-stopped-step"])
+def test_ephemeral_teardown_waits_for_a_group_creation_that_azure_lists_late(tmp_path, stopped):
+    install_doubles(tmp_path, {})
+    write_executable(tmp_path / "bin" / "az", _EPHEMERAL_AZ_DOUBLE)
+    if stopped:
+        (tmp_path / "e2e-unfinished-steps").mkdir()
+        (tmp_path / "e2e-unfinished-steps" / "step-1").write_text("", encoding="utf-8")
+    # The cutoff stopped the group creation, and Azure lists the group only after the first possible check.
+    clock = _fake_clock(tmp_path / "bin", 1_000_000)
+    result = run_script(_step_run("Teardown (ephemeral mode, delete RG)"), tmp_path, {
+        **double_environment(tmp_path), "RG": "rg-e2e-42-1-site", "EXPECTED_RUN_ID": "42",
+        "EXPECTED_RUN_ATTEMPT": "1", "RG_CREATED": "failure", "DELETE_BUDGET_SECONDS": "30",
+        "DELETE_POLL_SECONDS": "1", "FAKE_AZ_MODE": "appears-later", "FAKE_AZ_LOG": (tmp_path / "az.log").as_posix(),
+        "FAKE_AZ_COUNT": (tmp_path / "count").as_posix(), "GITHUB_STEP_SUMMARY": (tmp_path / "summary.md").as_posix(),
+        "RUNNER_TEMP": tmp_path.as_posix(), "ARM_VISIBILITY_SECONDS": "120",
+        "FAKE_AZ_VISIBLE_AT": str(1_000_000 + 60), "FAKE_CLOCK": clock.as_posix(),
+        "FAKE_AZ_TIMES": (tmp_path / "az-times.log").as_posix(),
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert ("A step stopped before it finished, so teardown waits 120s" in result.stdout) is stopped
+    logged = (tmp_path / "az.log").read_text(encoding="utf-8").splitlines()
+    # After a stopped step the group is found and deleted. Without one, the first check comes at once.
+    assert ("group delete --name rg-e2e-42-1-site --yes --no-wait" in logged) is stopped
+    assert ("RG 'rg-e2e-42-1-site' is deleted." in result.stdout) is stopped
 
 
 def test_the_job_clock_starts_at_job_setup_and_reserves_the_teardown_window(tmp_path):
@@ -3414,7 +3777,7 @@ def test_the_job_clock_starts_at_job_setup_and_reserves_the_teardown_window(tmp_
         started = int(output.read_text(encoding="utf-8").removeprefix("started="))
         assert started == written if written < now else now <= started <= int(time.time())
         assert environment.read_text(encoding="utf-8") == (
-            f"E2E_PRE_TEARDOWN_DEADLINE={started + 180 * 60 - 2400}\n")
+            f"E2E_PRE_TEARDOWN_DEADLINE={started + 180 * 60 - 2400}\nE2E_JOB_END={started + 180 * 60}\n")
     steps = {step.get("name"): step for step in job["steps"]}
     assert steps["Deploy AIO through the published engine and package"]["env"]["JOB_START_EPOCH"] == (
         "${{ steps.clock.outputs.started }}")
@@ -3450,11 +3813,24 @@ def test_pytest_stops_at_the_pre_teardown_deadline(tmp_path, name):
         **environment, "E2E_PRE_TEARDOWN_DEADLINE": str(int(time.time()) + LEAD)})
     assert result.returncode != 0 and time.monotonic() - began < 90, result.stdout + result.stderr
     assert signal.read_text(encoding="utf-8").strip() == "interrupted"
+    markers = tmp_path / "e2e-unfinished-steps"
+    # A stopped run keeps its marker, so teardown waits out Azure's visibility window.
+    assert len(list(markers.iterdir())) == 1
+    shutil.rmtree(markers)
     signal.unlink()
     result = run_script(_step_run(name), tmp_path, {
         **environment, "E2E_PRE_TEARDOWN_DEADLINE": str(int(time.time()) - 1)})
     assert result.returncode == 1 and "::error::No time is left for tests before teardown." in result.stdout
     assert not signal.exists()
+    assert len(list(markers.iterdir())) == 1
+    shutil.rmtree(markers)
+    # Only a run that exits 0 by itself before the deadline removes its marker.
+    for code in (0, 1):
+        shutil.rmtree(markers, ignore_errors=True)
+        write_executable(tmp_path / "bin" / "pytest", f"#!/usr/bin/env bash\nexit {code}\n")
+        result = run_script(_step_run(name), tmp_path, {
+            **environment, "E2E_PRE_TEARDOWN_DEADLINE": str(int(time.time()) + 600)})
+        assert result.returncode == code and len(list(markers.iterdir())) == (1 if code else 0)
 
 
 _DEPLOYMENT_STEPS = ("Deploy AIO through the published engine and package", "Create the existing Key Vault",
@@ -3472,7 +3848,10 @@ echo finished > "$RUNNER_TEMP/step-signal.txt"
     ("false\necho unreachable\n", 60, 1, None),
     ("echo deployed\nexit 3\n", 60, 3, None),
     (_INTERRUPTIBLE_STEP, -1, 1, None),
-], ids=["interrupted-at-deadline", "fails-fast", "keeps-exit-code", "no-time-left"])
+    ("kill -TERM $$\necho unreachable\n", 60, 143, None),
+    ("echo deployed\n", 60, 0, None),
+], ids=["interrupted-at-deadline", "fails-fast", "keeps-exit-code", "no-time-left", "stopped-by-a-signal",
+        "succeeds"])
 def test_deployment_steps_stop_at_the_pre_teardown_deadline(tmp_path, step, left, code, signal):
     steps = {item.get("name"): item for item in cached_safe_load(_workflow())["jobs"]["e2e"]["steps"]}
     # Each candidate Site step from the deployment to cleanup runs under the same deadline as the tests.
@@ -3491,6 +3870,9 @@ def test_deployment_steps_stop_at_the_pre_teardown_deadline(tmp_path, step, left
     marker = tmp_path / "step-signal.txt"
     assert (marker.read_text(encoding="utf-8").strip() if marker.exists() else None) == signal
     assert ("::error::No time is left for this step before teardown." in result.stdout) is (left < 0)
+    # Only a step that exits 0 by itself before the deadline removes its marker. Any other exit keeps it, so
+    # teardown waits out Azure's visibility window.
+    assert len(list((tmp_path / "e2e-unfinished-steps").iterdir())) == (0 if code == 0 else 1)
 
 def test_work_between_the_tests_and_teardown_fits_the_reserve():
     steps = cached_safe_load(_workflow())["jobs"]["e2e"]["steps"]

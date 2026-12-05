@@ -48,6 +48,13 @@ CREATION_TIMESTAMP = re.compile(
     r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})"
 )
 DEPLOYMENT_DURATION = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?")
+# Site Ops waits this long after a submission before it treats a missing deployment as absent, and
+# cleanup waits the same after a stopped step, so a request that Azure lists late is still found.
+VISIBILITY_SECONDS = 120
+# Calls and waits end this long before the cleanup budget does, which covers one call's process shutdown,
+# so an incomplete receipt is still written. No call starts with less than a second to answer.
+RECEIPT_SECONDS = 5
+MIN_CALL_SECONDS = 1
 
 
 class FleetError(ValueError):
@@ -62,7 +69,7 @@ class FleetError(ValueError):
             "invalid-receipt", "select-new-output-and-log-paths", "candidate-not-admitted",
             "private-diagnostics-failed", "invalid-allocation", "allocation-context-mismatch",
             "persistent-group-missing", "persistent-group-occupied", "invalid-resource-response",
-            "invalid-deployment-response", "pool-member-not-clean", "pool-member-deploying",
+            "invalid-deployment-response", "pool-member-not-clean", "pool-member-deploying", "cleanup-deadline",
         }:
             raise ValueError("Unsupported fleet failure category.")
         self.retryable = retryable
@@ -261,7 +268,7 @@ class AzureGroups:
 
     def __init__(
         self, scope: FleetScope, private_logs: Path, *,
-        runner: Callable[[list[str]], tuple[int, bytes, bytes]] = _run_az,
+        runner: Callable[..., tuple[int, bytes, bytes]] = _run_az,
         owners: dict[str, str] | None = None,
     ) -> None:
         self.scope = scope
@@ -271,6 +278,17 @@ class AzureGroups:
         self.runner = runner
         self.owners = owners
         self.counter = 0
+        self.call_deadline: float | None = None
+        self.clock = time.monotonic
+
+    def stop_calls_at(self, deadline: float, clock: Callable[[], float]) -> None:
+        """Cap each later call at the time left before `deadline`, and start none without a second left."""
+        self.call_deadline, self.clock = deadline, clock
+
+    def _check_deadline(self) -> None:
+        # A call that ended at or after the deadline, its startup and shutdown included, stops cleanup.
+        if self.call_deadline is not None and self.clock() >= self.call_deadline:
+            raise FleetError("cleanup-deadline")
 
     def _call(self, operation: str, slot: str, extra: list[str], *, output: str) -> bytes:
         return self._run(operation, slot, [
@@ -280,9 +298,16 @@ class AzureGroups:
 
     def _run(self, label: str, slot: str, arguments: list[str]) -> bytes:
         self.counter += 1
+        limit = None
+        if self.call_deadline is not None:
+            limit = self.call_deadline - self.clock()
+            if limit < MIN_CALL_SECONDS:
+                raise FleetError("cleanup-deadline")
         try:
-            code, stdout, stderr = self.runner(["az", *arguments])
+            argv = ["az", *arguments]
+            code, stdout, stderr = self.runner(argv) if limit is None else self.runner(argv, timeout=limit)
         except ArmResourceError as error:
+            self._check_deadline()
             if error.code == "TIMEOUT":
                 raise FleetError("provider-timeout", retryable=True) from None
             raise FleetError("provider-process-failed") from None
@@ -294,6 +319,7 @@ class AzureGroups:
                 path.chmod(0o600)
         except OSError:
             raise FleetError("private-diagnostics-failed") from None
+        self._check_deadline()
         if code:
             raise FleetError("provider-request-failed")
         return stdout
@@ -600,7 +626,7 @@ def _poll(read, done, *, timeout: float, interval: float, clock, sleep):
 def purge_vaults(
     scope: FleetScope, groups: AzureGroups, observed: dict, *, complete: bool,
     interval: float, clock, sleep, created_before: datetime | None = None,
-    record_timeout: float = 120, purge_timeout: float = 300,
+    record_timeout: float = 120, purge_timeout: float = 300, deadline: float | None = None,
 ) -> str:
     """Purge only soft deleted vaults this attempt created in a group it used.
 
@@ -608,8 +634,13 @@ def purge_vaults(
     or found in a persistent group's created delta, plus the vault name bound
     to this attempt for the existing Site slot. An unobserved bound name is
     checked once without waiting. Each deleted record must name the selected group.
-    A purge outcome never changes the cleanup exit, and provider details stay private.
+    Each wait also ends by the cleanup deadline. A purge outcome never changes the
+    cleanup exit, and provider details stay private.
     """
+
+    def left(limit: float) -> float:
+        return limit if deadline is None else max(0.0, min(limit, deadline - clock()))
+
     if not complete:
         return "not-attempted"
     if any(names is None for names in observed.values()):
@@ -627,7 +658,7 @@ def purge_vaults(
         try:
             if seen:
                 record, found = _poll(lambda: groups.deleted_vault(slot, name), lambda value: value is not None,
-                                      timeout=record_timeout, interval=interval, clock=clock, sleep=sleep)
+                                      timeout=left(record_timeout), interval=interval, clock=clock, sleep=sleep)
             else:
                 # A bound name that the run never observed is checked once without waiting.
                 record = groups.deleted_vault(slot, name)
@@ -646,7 +677,7 @@ def purge_vaults(
                 continue
             groups.purge_vault(slot, name, properties["location"])
             _, done = _poll(lambda: groups.deleted_vault(slot, name), lambda value: value is None,
-                            timeout=purge_timeout, interval=interval, clock=clock, sleep=sleep)
+                            timeout=left(purge_timeout), interval=interval, clock=clock, sleep=sleep)
             if not done:
                 result = "failed"
                 continue
@@ -656,14 +687,13 @@ def purge_vaults(
     return result if result == "failed" or purged else "not-applicable"
 
 
-def _delete_groups(scope, slots, groups, results, vaults, *, timeout, interval, clock, sleep):
+def _delete_groups(scope, slots, groups, results, vaults, *, deadline, interval, clock, sleep):
     pending = {}
     for slot in scope.slots:
         if slots[slot]["admittedAbsent"]:
             pending[slot] = "inspect"
         else:
             results[slot] = {"state": "not-attempted", "reason": "ownership-not-established"}
-    deadline = clock() + timeout
     while pending:
         requested = False
         for slot in tuple(pending):
@@ -700,17 +730,20 @@ def _delete_groups(scope, slots, groups, results, vaults, *, timeout, interval, 
             sleep(min(interval, remaining))
 
 
-def _delete_created(scope, slots, groups, results, vaults, *, timeout, interval, clock, sleep,
+def _delete_created(scope, slots, groups, results, vaults, *, deadline, interval, clock, sleep,
                     created_before=None, retry_after=180):
     """Delete the created delta and confirm it is empty.
 
-    A bounded reconciliation waits for deployments started within the original
-    job window and extends the bound to their completion. Missing creation
-    times keep the slot incomplete without deleting those resources.
+    A deadline, timeout or cancellation that stops a step leaves its deployment
+    running, and the deployment can still create resources. So every deployment
+    in the group must finish before a listing counts, and a running one keeps
+    the slot residual within the bound. A bounded reconciliation considers only
+    deployments started within the original job window and extends the bound to
+    their completion. Missing creation times keep the slot incomplete without
+    deleting those resources.
     """
     pending = {slot: "inspect" for slot in scope.slots}
     requested = {}
-    deadline = clock() + timeout
     while pending:
         for slot in tuple(pending):
             try:
@@ -719,15 +752,17 @@ def _delete_created(scope, slots, groups, results, vaults, *, timeout, interval,
                     del pending[slot]
                     continue
                 effective_bound = created_before
+                deployments = groups.deployments(slot)
                 if created_before is not None:
                     deployments = [
-                        item for item in groups.deployments(slot)
+                        item for item in deployments
                         if _creation_time(item["timestamp"]) - _deployment_duration(item["duration"])
                         <= created_before + CREATION_CLOCK_TOLERANCE
                     ]
-                    if deployment_running(deployments):
-                        results[slot] = {"state": "residual", "reason": "deployment-running"}
-                        continue
+                if deployment_running(deployments):
+                    results[slot] = {"state": "residual", "reason": "deployment-running"}
+                    continue
+                if created_before is not None:
                     effective_bound = max([
                         created_before, *(_creation_time(item["timestamp"]) for item in deployments),
                     ])
@@ -781,17 +816,28 @@ def _delete_created(scope, slots, groups, results, vaults, *, timeout, interval,
 def cleanup(
     scope: FleetScope, lease: dict, groups: AzureGroups, *, operation_exit: int = 0,
     timeout: float = 1200, interval: float = 15, clock=time.monotonic, sleep=time.sleep,
-    created_before: datetime | None = None,
+    created_before: datetime | None = None, after_interruption: bool = False,
+    reserve: float = RECEIPT_SECONDS,
 ) -> tuple[int, dict]:
     """Remove what this attempt created, confirm it is absent, and preserve the operation exit.
 
     Ephemeral groups are deleted once and polled until absent. Persistent groups
-    are never deleted. Without a bound, their created delta is removed and
-    polled until empty. A bounded reconciliation waits for deployments started
-    within the original job window and extends its resource bound to their
-    completion, allowing the clock tolerance. Running deployments and resources
-    without a usable creation time leave cleanup incomplete. Site scopes then
-    purge only the vaults eligible for deletion.
+    are never deleted. Their created delta is removed and polled until empty,
+    and a listing counts only after every deployment in the group finishes. A
+    bounded reconciliation waits only for deployments started within the
+    original job window and extends its resource bound to their completion,
+    allowing the clock tolerance. Running deployments and resources without a
+    usable creation time leave cleanup incomplete. Site scopes then purge only
+    the vaults eligible for deletion.
+
+    Calls and waits, the vault purge included, end by one deadline: the budget
+    less the reserve, so the receipt is still written. Each Azure call is capped
+    at the time left when it starts, none starts with less than a second, and a
+    call that ends past the deadline, its startup and shutdown included, stops
+    cleanup.
+    After a step that a deadline, timeout or cancellation stopped, Azure can
+    still list a request that the step sent, so the first read starts after
+    Azure's visibility window.
     """
     slots = validate_ownership(scope, lease)
     if (
@@ -801,12 +847,21 @@ def cleanup(
         or created_before is not None and (
             not isinstance(created_before, datetime) or created_before.utcoffset() is None
         )
+        or type(after_interruption) is not bool
+        or type(reserve) not in {int, float} or not 0 <= reserve < timeout
     ):
         raise FleetError("invalid-cleanup-bound")
     results, vaults = {}, {}
+    deadline = clock() + timeout - reserve
+    if isinstance(groups, AzureGroups):
+        groups.stop_calls_at(deadline, clock)
+    if after_interruption:
+        wait = min(VISIBILITY_SECONDS, deadline - clock())
+        if wait > 0:
+            sleep(wait)
     remove = _delete_created if scope.groups else _delete_groups
     options = {"created_before": created_before} if scope.groups else {}
-    remove(scope, slots, groups, results, vaults, timeout=timeout, interval=interval, clock=clock, sleep=sleep,
+    remove(scope, slots, groups, results, vaults, deadline=deadline, interval=interval, clock=clock, sleep=sleep,
            **options)
     complete = all(result["state"] == "absent" for result in results.values())
     receipt = {
@@ -818,6 +873,6 @@ def cleanup(
         receipt["kind"] = "SiteCleanup"
         receipt["vaultPurge"] = purge_vaults(
             scope, groups, vaults, complete=complete, interval=interval, clock=clock, sleep=sleep,
-            created_before=created_before if scope.groups else None,
+            created_before=created_before if scope.groups else None, deadline=deadline,
         )
     return operation_exit or (0 if complete else 1), receipt

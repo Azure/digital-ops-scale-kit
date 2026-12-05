@@ -651,12 +651,19 @@ jobs:
         env:
           PYTHON: ${{ steps.tools.outputs.python }}
           ADMISSION_SHA: ${{ needs.select.outputs.admission-sha }}
+          STOPPED: ${{ needs.prepare.result != 'success' || needs.controller.result != 'success' }}
         run: |
           set -euo pipefail
           umask 077
+          # A preparation or controller job that failed, timed out or was cancelled may have sent a request
+          # that Azure lists only later, so cleanup then waits out Azure's visibility window.
+          after=()
+          if [[ "$STOPPED" == "true" ]]; then
+            after=(--after-interruption)
+          fi
           # The preceding download verifies the selected original artifact's digest.
           OWNERSHIP_SHA="$(sha256sum "$RUNNER_TEMP/fleet/ownership/ownership.json" | cut -d ' ' -f 1)"
-          "$PYTHON" -B scripts/manage-release-fleet.py cleanup --execute \
+          "$PYTHON" -B scripts/manage-release-fleet.py cleanup --execute "${after[@]}" \
             --admission "$RUNNER_TEMP/fleet/admission/receipt.json" --expected-admission-sha "$ADMISSION_SHA" \
             --ownership "$RUNNER_TEMP/fleet/ownership/ownership.json" --expected-ownership-sha "$OWNERSHIP_SHA" \
             --private-logs "$RUNNER_TEMP/fleet/cleanup-private" --output "$RUNNER_TEMP/fleet/cleanup.json"

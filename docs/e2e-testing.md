@@ -62,7 +62,9 @@ group. The run never creates or deletes a persistent group. Before any write
 it commits a private snapshot of the group and refuses a group that already
 hosts an AIO instance. Cleanup deletes only resources missing from that
 snapshot. Use groups dedicated to acceptance and distinct from each other,
-and do not deploy into them while a run is active. Group names stay in the
+and do not deploy into them while a run is active. A `resource-group` input or
+`E2E_SITE_RESOURCE_GROUP` must be dedicated to E2E, because E2E teardown
+removes whatever appears in it after its snapshot. Group names stay in the
 secrets and never appear in logs, outputs or receipts.
 
 With a pool, every pool member, the Site group, both fleet groups and the
@@ -93,7 +95,9 @@ attempt that used ephemeral groups before you set `E2E_SITE_RESOURCE_GROUP`,
 because reconciliation then reads that group instead.
 
 Cleanup runs after a failed step and must confirm that everything the attempt
-created is gone. Residual or unknown state fails the case. A cancelled run or
+created is gone. Residual or unknown state fails the case. When a step that
+may have written to Azure did not succeed, cleanup first waits 2 minutes,
+Azure's visibility window, so it also finds a request that Azure lists late. A cancelled run or
 a job timeout can stop cleanup, so reconcile that attempt as described below.
 Only after confirmed cleanup does the
 case purge the soft deleted Key Vaults it created: the vault named for the
@@ -168,6 +172,11 @@ Reconciliation jobs use `Reconcile original Site case (<scenario>)`.
   names and its own snapshot, and the newest attempt of each case governs.
 - The fleet must pass within one attempt. Rerunning only its failed jobs stops
   before any Azure work and asks for **Re-run all jobs**.
+- In a persistent group, an attempt's own cleanup lists the group only after
+  every deployment in it finishes, because Azure keeps running a deployment
+  after a deadline or timeout stops the step that started it. A deployment
+  still running when the 20-minute cleanup bound ends leaves the case
+  incomplete.
 - Reconcile an attempt whose cleanup did not complete with
   `scenario=site-cleanup` or `scenario=fleet-cleanup`,
   `original-run` and `original-attempt` from that run, the same `candidate`
@@ -668,7 +677,7 @@ Ephemeral teardown runs three independent guards before `az group delete`. Any s
 2. **Tag provenance.** RG must carry `managedBy=siteops-e2e`, `ephemeral=true`, `run_id=<this run>`, `run_attempt=<this attempt>`. Tags are written by the `Create resource group (ephemeral mode)` step and are never applied by the persistent path, so an RG that an operator supplies cannot accidentally carry them.
 3. **Existence.** A missing RG is treated as idempotent success (not failure), so reruns after manual cleanup do not fail spuriously.
 
-Persistent teardown deletes the Arc cluster only if it was not present in the snapshot taken before the run (only clusters this run registered). A cluster with the same name that an operator owns is preserved. Resource deletion is bounded to the snapshot delta (after minus before): the workflow records every resource ID present in the RG before it creates anything in Azure and deletes only what was added during the run. Missing snapshot → skip delta cleanup (manual inspection). A listing with nothing this run created confirms cleanup. Resources that remain after the final pass, or an RG that cannot be listed, fail the cell. Ephemeral teardown waits up to 20 minutes for the deleted RG to disappear, and fails the cell when it remains or cannot be checked. The job clock starts when the runner sets up the job. Tests, deployment steps, the upgrade setup and a keep-alive hold stop 40 minutes before the job limit. Report uploads after them are limited to a few minutes each, so teardown and Site case cleanup keep their window.
+Persistent teardown deletes the Arc cluster only if it was not present in the snapshot taken before the run (only clusters this run registered). A cluster with the same name that an operator owns is preserved. Resource deletion is bounded to the snapshot delta (after minus before): the workflow records every resource ID present in the RG before it creates anything in Azure and deletes only what was added during the run. Missing snapshot → skip delta cleanup (manual inspection). A listing with nothing this run created confirms cleanup. An empty listing does not prove that nothing is pending, so after a step that did not exit 0, including one that the cutoff refused or stopped, teardown first waits 2 minutes, Azure's visibility window, and ephemeral teardown waits the same before its first existence check. A first check that cannot be read counts as a group never created only when its creation never ran. Persistent teardown checks the time before each Azure call and ends a minute before the job limit. Azure keeps running a deployment after the cutoff stops the step that started it, so teardown waits up to 10 minutes for every deployment in the RG to finish before its first listing, and checks again before each later one. A deployment that is still running, or whose state cannot be read, fails the cell. Teardown never cancels a deployment, because its name cannot show which run started it. Resources that remain after the final pass, or an RG that cannot be listed, fail the cell. Ephemeral teardown waits up to 20 minutes for the deleted RG to disappear, and fails the cell when it remains or cannot be checked. The job clock starts when the runner sets up the job. Tests, deployment steps, the upgrade setup and a keep-alive hold stop 40 minutes before the job limit. Report uploads after them are limited to a few minutes each, so teardown and Site case cleanup keep their window.
 
 **Use a dedicated RG for persistent mode.** Anything added to the RG between the snapshot and teardown (by operators, automation, or a `keep-cluster-alive-minutes` hold) appears in the delta and is deleted.
 

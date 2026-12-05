@@ -854,8 +854,9 @@ jobs:
           started=$(stat -c %Y "$GITHUB_EVENT_PATH")
           (( started <= now )) || started=$now
           echo "started=$started" >> "$GITHUB_OUTPUT"
-          # Work before teardown stops 40 minutes before the job limit.
+          # Work before teardown stops 40 minutes before the job limit, and teardown ends by it.
           echo "E2E_PRE_TEARDOWN_DEADLINE=$(( started + JOB_TIMEOUT_MINUTES * 60 - 2400 ))" >> "$GITHUB_ENV"
+          echo "E2E_JOB_END=$(( started + JOB_TIMEOUT_MINUTES * 60 ))" >> "$GITHUB_ENV"
 
       # The cell knows its member only by hash, so the name stays in the environment secret.
       - name: Select the pool member
@@ -1481,9 +1482,10 @@ jobs:
       # action takes its limit from the minutes left, so it also ends by the deadline.
       - name: Bound the Arc connection by the pre-teardown deadline
         id: arc-budget
-        run: bash scripts/minutes-before-teardown.sh 25
+        run: bash scripts/minutes-before-teardown.sh 25 arc-connection
 
       - uses: ./.github/actions/connect-arc
+        id: arc
         timeout-minutes: ${{ fromJSON(steps.arc-budget.outputs.minutes) }}
         with:
           cluster-name: ${{ steps.names.outputs.cluster }}
@@ -1494,6 +1496,13 @@ jobs:
           # Secret Sync requires OIDC issuer and workload identity, so one
           # matrix axis intentionally controls all three settings.
           enable-workload-identity: ${{ matrix.secret-sync-mode != 'disabled' && 'true' || 'false' }}
+
+      # A connection that failed, timed out or was cancelled keeps its marker, because its Azure request may
+      # still become visible.
+      - name: Clear the Arc connection marker
+        if: steps.arc.outcome == 'success'
+        shell: bash scripts/run-before-teardown.sh {0}
+        run: rm -f "$RUNNER_TEMP/e2e-unfinished-steps/arc-connection"
 
       - name: Prepare guided AIO answers and plan
         id: guided
@@ -2004,7 +2013,14 @@ jobs:
         # validated it against a known test-phase allowlist.
         run: |
           set -euo pipefail
-          # pytest stops at the pre-teardown deadline, and a hung run ends two minutes later.
+          # pytest stops at the pre-teardown deadline, and a hung run ends two minutes later. Tests can write
+          # to Azure, so a run that does not succeed keeps its marker, and teardown waits out Azure's
+          # visibility window. The marker goes only when pytest exits 0 by itself before the deadline.
+          marker="$RUNNER_TEMP/e2e-unfinished-steps/pytest-$$-$(date +%s%N)"
+          mkdir -p "${marker%/*}"
+          : > "$marker"
+          trap 'stopped=1' INT TERM
+          trap 'status=$?; if [[ -z "${stopped:-}" ]] && (( status == 0 && $(date +%s) < E2E_PRE_TEARDOWN_DEADLINE )); then rm -f "$marker"; fi' EXIT
           remaining=$(( E2E_PRE_TEARDOWN_DEADLINE - $(date +%s) ))
           if (( remaining <= 0 )); then
             echo "::error::No time is left for tests before teardown."
@@ -2642,7 +2658,14 @@ jobs:
         #     test classes that operate purely on upgrade-step outputs.
         run: |
           set -euo pipefail
-          # pytest stops at the pre-teardown deadline, and a hung run ends two minutes later.
+          # pytest stops at the pre-teardown deadline, and a hung run ends two minutes later. Tests can write
+          # to Azure, so a run that does not succeed keeps its marker, and teardown waits out Azure's
+          # visibility window. The marker goes only when pytest exits 0 by itself before the deadline.
+          marker="$RUNNER_TEMP/e2e-unfinished-steps/pytest-$$-$(date +%s%N)"
+          mkdir -p "${marker%/*}"
+          : > "$marker"
+          trap 'stopped=1' INT TERM
+          trap 'status=$?; if [[ -z "${stopped:-}" ]] && (( status == 0 && $(date +%s) < E2E_PRE_TEARDOWN_DEADLINE )); then rm -f "$marker"; fi' EXIT
           remaining=$(( E2E_PRE_TEARDOWN_DEADLINE - $(date +%s) ))
           if (( remaining <= 0 )); then
             echo "::error::No time is left for tests before teardown."
@@ -2717,6 +2740,7 @@ jobs:
           RG_CREATED: "${{ steps.create-rg.outcome }}"
           DELETE_BUDGET_SECONDS: "1200"
           DELETE_POLL_SECONDS: "30"
+          ARM_VISIBILITY_SECONDS: "120"
         # Layered defense against ever deleting a non-ephemeral RG:
         #   1. Name must match `rg-e2e-<run_id>-<attempt>-*`, the exact
         #      shape `Compute names` emits in ephemeral mode.
@@ -2735,6 +2759,13 @@ jobs:
             echo "::error::Refusing to delete RG '$RG': name does not match this run's ephemeral pattern '${EXPECTED_PREFIX}*'."
             exit 1
           fi
+          # A step that was refused, stopped or cancelled may have sent a request, such as the group creation,
+          # that Azure lists only later. Its marker makes teardown wait out Azure's visibility window, the one
+          # Site Ops waits after a submission, so a group still being created is not taken as absent.
+          if compgen -G "$RUNNER_TEMP/e2e-unfinished-steps/*" > /dev/null; then
+            echo "A step stopped before it finished, so teardown waits ${ARM_VISIBILITY_SECONDS}s for Azure to list its requests."
+            sleep "$ARM_VISIBILITY_SECONDS"
+          fi
           # `az group exists` can fail rather than answer, for example when the
           # identity lacks subscription-scope read. That is distinct from the
           # RG being absent, so handle the query failure on its own terms
@@ -2745,12 +2776,13 @@ jobs:
           # resource group would read as absent. Nothing reads the merged stream.
           EXISTS=""
           if ! EXISTS=$(az group exists --name "$RG" -o tsv --only-show-errors 2>/dev/null); then
-            if [[ "$RG_CREATED" != "success" ]]; then
-              echo "Could not query RG '$RG' and creation did not succeed, so there is nothing this run made to remove."
+            # Only a creation that never ran sent nothing. A failed or cancelled one may have reached Azure.
+            if [[ "$RG_CREATED" == "skipped" ]]; then
+              echo "Could not query RG '$RG', and its creation never ran, so there is nothing this run made to remove."
               echo "- Ephemeral RG never created: \`$RG\`" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
-            echo "::error::RG '$RG' was created but cannot be queried, so it may survive this run. Delete it by hand."
+            echo "::error::RG '$RG' cannot be queried, and its creation may have reached Azure, so it may survive this run. Delete it by hand."
             echo "- Ephemeral RG may have leaked, delete by hand: \`$RG\`" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -2789,12 +2821,14 @@ jobs:
           fi
           # Azure accepts the delete before it completes. Check before each wait, within the budget,
           # and fail when the RG remains or its absence cannot be confirmed.
-          DEADLINE=$(( SECONDS + DELETE_BUDGET_SECONDS ))
+          DEADLINE=$(( $(date +%s) + DELETE_BUDGET_SECONDS ))
+          OBSERVED="could not be checked"
           while :; do
-            # Each check ends by the deadline, so a slow response cannot extend the wait. A check gets at least
-            # one second.
-            LEFT=$(( DEADLINE - SECONDS ))
-            if ! EXISTS=$(timeout "$(( LEFT > 1 ? LEFT : 1 ))" az group exists --name "$RG" -o tsv --only-show-errors \
+            # The deadline is checked before every check and every pause, so no check starts after it. Each
+            # check is cut at the time left, so a slow response cannot extend the wait.
+            LEFT=$(( DEADLINE - $(date +%s) ))
+            (( LEFT >= 1 )) || break
+            if ! EXISTS=$(timeout --kill-after=5 "$LEFT" az group exists --name "$RG" -o tsv --only-show-errors \
               2>/dev/null); then
               OBSERVED="could not be checked"
             elif [[ "$EXISTS" == "false" ]]; then
@@ -2804,9 +2838,9 @@ jobs:
             else
               OBSERVED="still exists"
             fi
-            REMAINING=$(( DEADLINE - SECONDS ))
-            (( REMAINING > 0 )) || break
-            sleep $(( REMAINING < DELETE_POLL_SECONDS ? REMAINING : DELETE_POLL_SECONDS ))
+            LEFT=$(( DEADLINE - $(date +%s) ))
+            (( LEFT >= 1 )) || break
+            sleep $(( LEFT < DELETE_POLL_SECONDS ? LEFT : DELETE_POLL_SECONDS ))
           done
           echo "::error::RG '$RG' $OBSERVED after the deletion budget, so it may linger. Delete it by hand."
           echo "- Ephemeral RG $OBSERVED after deletion, delete by hand: \`$RG\`" >> "$GITHUB_STEP_SUMMARY"
@@ -2818,6 +2852,10 @@ jobs:
         env:
           RG: "${{ steps.names.outputs.rg }}"
           CLUSTER: "${{ steps.names.outputs.cluster }}"
+          DEPLOYMENT_WAIT_SECONDS: "600"
+          DEPLOYMENT_CHECK_SECONDS: "30"
+          DEPLOYMENT_POLL_SECONDS: "15"
+          ARM_VISIBILITY_SECONDS: "120"
         # Deletes only resources that did not exist in the pre-run snapshot
         # (see `Snapshot RG resources` step). If the snapshot file is missing
         # we refuse to compute a delta and skip cleanup. An operator must
@@ -2828,6 +2866,20 @@ jobs:
         run: |
           set +e
           umask 077
+          # Teardown ends a minute before the job limit, so its summary is still written. No Azure call
+          # below starts with less than a second left, and each is cut at the time left and killed five
+          # seconds later.
+          TEARDOWN_END=$(( E2E_JOB_END - 60 ))
+          export TEARDOWN_END
+          out_of_time() {
+            echo "::error::Persistent-mode teardown ran out of time before the job limit, so it cannot confirm cleanup. Inspect the selected RG privately."
+            echo "- Persistent-mode teardown ran out of time" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          time_left() {
+            LEFT=$(( TEARDOWN_END - $(date +%s) ))
+            (( LEFT >= 1 )) || out_of_time
+          }
           PRE_FILE="$RUNNER_TEMP/e2e-teardown/pre-ids.txt"
           if [[ ! -f "$PRE_FILE" ]]; then
             echo "::warning::Snapshot file missing. Skipping delta cleanup. Inspect the selected RG privately."
@@ -2854,13 +2906,15 @@ jobs:
           delete_arc_cluster_arm() {
             local rg="$1" cluster="$2"
             local sub uri
-            sub=$(az account show --query id -o tsv 2>/dev/null)
+            time_left
+            sub=$(timeout --kill-after=5 "$LEFT" az account show --query id -o tsv 2>/dev/null)
             if [[ -z "$sub" ]]; then
               echo "::warning::[connectedk8s delete] cannot resolve subscription id"
               return 1
             fi
             uri="/subscriptions/${sub}/resourceGroups/${rg}/providers/Microsoft.Kubernetes/connectedClusters/${cluster}?api-version=2024-01-01"
-            if az rest --method DELETE --uri "$uri" --only-show-errors \
+            time_left
+            if timeout --kill-after=5 "$LEFT" az rest --method DELETE --uri "$uri" --only-show-errors \
               > "$RUNNER_TEMP/e2e-teardown/cluster-delete.out" \
               2> "$RUNNER_TEMP/e2e-teardown/cluster-delete.err"; then
               echo "[connectedk8s delete] ARM DELETE accepted"
@@ -2886,11 +2940,56 @@ jobs:
               { key = tolower($0); sub(/\/+$/, "", key) }
               key != "" && !(key in before) && !(key in seen) { seen[key]; print }'
           }
+          # Azure keeps running a deployment after the pre-teardown deadline stops the step that started it,
+          # so a listing could miss what the deployment still creates. Before each listing, every deployment
+          # in the RG must reach a terminal state, by the rule pool admission uses. The first check waits
+          # within the wait budget and each later one within the check budget, both ending by the teardown
+          # end. The deadline is checked before every call and every pause, no call starts with less than a
+          # second left, and each is cut at the time left and killed five seconds later. Site Ops deployment
+          # names cannot prove that this run started a deployment, so teardown never cancels one. A
+          # deployment still running, or states that cannot be read, fail the cell.
+          WAIT_BUDGET=$DEPLOYMENT_WAIT_SECONDS
+          deployments_unconfirmed() {
+            echo "::error::A deployment in the selected RG is still running or its state could not be read, so teardown cannot confirm cleanup. Inspect it privately."
+            echo "- Persistent-mode teardown stopped: a deployment is still running or unreadable" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          require_finished_deployments() {
+            local deadline left states running
+            deadline=$(( $(date +%s) + WAIT_BUDGET ))
+            (( deadline < TEARDOWN_END )) || deadline=$TEARDOWN_END
+            WAIT_BUDGET=$DEPLOYMENT_CHECK_SECONDS
+            while :; do
+              left=$(( deadline - $(date +%s) ))
+              (( left >= 1 )) || deployments_unconfirmed
+              if states=$(timeout --kill-after=5 "$left" az deployment group list -g "$RG" -o tsv \
+                --query "[].[properties.provisioningState || 'none']" 2>> "$RUNNER_TEMP/e2e-teardown/deployments.err"); then
+                running=$(printf '%s' "$states" | awk '{ state = tolower($0) }
+                  state != "succeeded" && state != "failed" && state != "canceled" { running++ }
+                  END { print running + 0 }')
+                [[ "$running" == "0" ]] && return 0
+              fi
+              left=$(( deadline - $(date +%s) ))
+              (( left >= 1 )) || deployments_unconfirmed
+              sleep $(( left < DEPLOYMENT_POLL_SECONDS ? left : DEPLOYMENT_POLL_SECONDS ))
+            done
+          }
+          # An empty deployment list does not prove that nothing is pending. A step that was refused, stopped
+          # or cancelled may have sent a request that Azure lists only later, so its marker makes teardown wait
+          # out Azure's visibility window, the one Site Ops waits after a submission. Every listing, including
+          # the one that confirms cleanup, then starts after the window.
+          if compgen -G "$RUNNER_TEMP/e2e-unfinished-steps/*" > /dev/null; then
+            echo "A step stopped before it finished, so teardown waits ${ARM_VISIBILITY_SECONDS}s for Azure to list its requests."
+            (( TEARDOWN_END - $(date +%s) > ARM_VISIBILITY_SECONDS )) || out_of_time
+            sleep "$ARM_VISIBILITY_SECONDS"
+          fi
           LIST_OK=0
           CLEAN=0
           for i in 1 2 3 4 5; do
+            require_finished_deployments
             LIST_ERR="$RUNNER_TEMP/e2e-teardown/list-err-$i.log"
-            POST_IDS=$(az resource list -g "$RG" --query "[].id" -o tsv 2>"$LIST_ERR")
+            time_left
+            POST_IDS=$(timeout --kill-after=5 "$LEFT" az resource list -g "$RG" --query "[].id" -o tsv 2>"$LIST_ERR")
             if [[ $? -ne 0 ]]; then
               echo "::warning::Teardown pass $i: resource enumeration failed; private diagnostic retained."
               sleep 30
@@ -2920,14 +3019,19 @@ jobs:
               key=$(printf "%s" "$id" | sha256sum | cut -d " " -f 1)
               out="$RUNNER_TEMP/e2e-teardown/delete-$2-$key.out"
               err="$RUNNER_TEMP/e2e-teardown/delete-$2-$key.err"
+              left=$(( TEARDOWN_END - $(date +%s) ))
+              if (( left < 1 )); then
+                echo "::warning::[delete-skipped pass=$2] no time is left before the job limit."
+                exit 0
+              fi
               if [[ "$id" =~ /providers/Microsoft\.Kubernetes/connectedClusters/[^/]+$ ]]; then
-                if az rest --method DELETE --uri "${id}?api-version=2024-01-01" \
+                if timeout --kill-after=5 "$left" az rest --method DELETE --uri "${id}?api-version=2024-01-01" \
                   --only-show-errors > "$out" 2> "$err"; then
                   echo "[delete-ok pass=$2] connectedk8s ARM"
                 else
                   echo "::warning::[delete-failed pass=$2] connectedk8s ARM; private diagnostic retained."
                 fi
-              elif az resource delete --ids "$id" --verbose > "$out" 2> "$err"; then
+              elif timeout --kill-after=5 "$left" az resource delete --ids "$id" --verbose > "$out" 2> "$err"; then
                 echo "[delete-ok pass=$2] resource"
               else
                 echo "::warning::[delete-failed pass=$2] resource; private diagnostic retained."
@@ -2944,8 +3048,10 @@ jobs:
           # A listing with no resources from this run confirms cleanup. When the last pass still
           # deleted resources, list again with bounded retries until one listing succeeds.
           for (( attempt = 1; CLEAN == 0 && attempt <= 3; attempt++ )); do
+            require_finished_deployments
             FINAL_ERR="$RUNNER_TEMP/e2e-teardown/list-err-final-$attempt.log"
-            POST_IDS=$(az resource list -g "$RG" --query "[].id" -o tsv 2>"$FINAL_ERR")
+            time_left
+            POST_IDS=$(timeout --kill-after=5 "$LEFT" az resource list -g "$RG" --query "[].id" -o tsv 2>"$FINAL_ERR")
             if [[ $? -ne 0 ]]; then
               echo "::warning::Final residual check $attempt: resource enumeration failed. Private diagnostic retained."
               sleep 30
@@ -2984,7 +3090,13 @@ jobs:
           set -euo pipefail
           umask 077
           root="$RUNNER_TEMP/fleet"
-          "$FLEET_PYTHON" -B scripts/manage-release-fleet.py cleanup --execute --kind site --slot "$SLOT" \
+          # A step that was refused, stopped or cancelled leaves a marker, so cleanup waits out Azure's
+          # visibility window before its first read.
+          after=()
+          if compgen -G "$RUNNER_TEMP/e2e-unfinished-steps/*" > /dev/null; then
+            after=(--after-interruption)
+          fi
+          "$FLEET_PYTHON" -B scripts/manage-release-fleet.py cleanup --execute --kind site --slot "$SLOT" "${after[@]}" \
             --admission "$root/admission/receipt.json" --expected-admission-sha "$ADMISSION_SHA" \
             --ownership "$root/ownership.json" --expected-ownership-sha "$OWNERSHIP_SHA" \
             --private-logs "$root/cleanup-private" --output "$root/site-cleanup.json"

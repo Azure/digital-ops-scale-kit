@@ -627,6 +627,52 @@ def test_a_slow_azure_cli_start_gets_its_answer_while_a_hang_still_stops(
     assert process.stopped
 
 
+def test_a_call_limit_counts_the_process_startup(controlled_process, monkeypatch):
+    run, _, _, _ = controlled_process
+    cli = SlowAzureCli(None, b"")
+    monkeypatch.setattr(arm_resources_azure_cli, "time", cli)
+
+    class Launched(FakeProcess):
+        def poll(self):
+            return self.returncode if self.stopped or cli.due.is_set() else None
+
+    process = Launched(returncode=1, running=True)
+    process.stderr = cli
+    run(process)
+    launch = arm_resources_azure_cli.subprocess.Popen
+
+    def slow_launch(argv, **kwargs):
+        # Starting the process takes half a second.
+        cli.now += 0.5
+        return launch(argv, **kwargs)
+
+    monkeypatch.setattr(arm_resources_azure_cli.subprocess, "Popen", slow_launch)
+    with pytest.raises(ArmResourceError) as error:
+        arm_resources_azure_cli._run_az(["az", "group", "exists"], timeout=2.0)
+    assert error.value.code == "TIMEOUT"
+    assert 2.0 <= cli.now <= 2.1
+
+
+@pytest.mark.parametrize(("limit", "ends_at"), [(5.0, 5.0), (600.0, 60.0)], ids=["shorter", "longer"])
+def test_a_call_limit_can_shorten_the_cli_deadline_but_never_extend_it(controlled_process, monkeypatch, limit, ends_at):
+    run, _, _, _ = controlled_process
+    cli = SlowAzureCli(None, b"")
+    monkeypatch.setattr(arm_resources_azure_cli, "time", cli)
+
+    class Launched(FakeProcess):
+        def poll(self):
+            return self.returncode if self.stopped or cli.due.is_set() else None
+
+    process = Launched(returncode=1, running=True)
+    process.stderr = cli
+    run(process)
+    with pytest.raises(ArmResourceError) as error:
+        arm_resources_azure_cli._run_az(["az", "group", "exists"], timeout=limit)
+    assert error.value.code == "TIMEOUT"
+    assert ends_at <= cli.now <= ends_at + 0.1
+    assert process.stopped
+
+
 @pytest.mark.parametrize(
     ("stderr", "code"),
     [
