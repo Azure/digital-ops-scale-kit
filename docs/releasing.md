@@ -24,6 +24,9 @@ the reviewed files on `main`.
 
 CI run titles identify the selected mode and branch. The **Overview** summary
 shows ordinary checks and only the optional path selected for that run.
+Every pull request to `main` runs CI. **Overview** fails when a check it shows
+does not pass or any job it needs fails or is cancelled, so it can stand for
+the whole run.
 The graph still contains the workflow's other branches because GitHub controls
 its layout. Detailed installation and release reports remain in their jobs.
 
@@ -764,12 +767,13 @@ needs Owner on the subscription. To use existing groups instead, add these
 
 | Secret | Value | Effect |
 |---|---|---|
-| `E2E_SITE_RESOURCE_GROUP` | One existing group name | The single Site cases run one after another in that group |
+| `E2E_SITE_RESOURCE_GROUPS` | Existing group names separated by commas, without spaces | The single Site cases run in parallel up to the number of groups, each on its own group |
+| `E2E_SITE_RESOURCE_GROUP` | One existing group name | Without `E2E_SITE_RESOURCE_GROUPS`, the single Site cases run one after another in that group |
 | `E2E_FLEET_RESOURCE_GROUPS` | Two group names separated by a comma, without spaces | Each fleet slot uses one of them |
 
 Each name uses only letters, digits, `.`, `_`, `(`, `)` and `-`, has at most
 90 characters and does not end with `.`. All names must differ, including the
-Site group and both fleet groups. Each receipt row records whether its
+pool groups, the Site group and both fleet groups. Each receipt row records whether its
 scenario used `ephemeral` or `persistent` groups. Publication accepts either
 mode.
 

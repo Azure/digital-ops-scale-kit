@@ -99,11 +99,32 @@ jobs:
               env:
                 SITE_OVERRIDES: $(SITE_OVERRIDES)
 
+            # Azure Pipelines expands a `$(...)` macro in the inserted selector before any step can check it, so a
+            # selector with a dollar sign stops the run before any step reads it.
+            - ${{ if contains(parameters.selector, '$') }}:
+              - script: |
+                  echo "The selector must not contain a dollar sign." >&2
+                  exit 1
+                displayName: Refuse a selector with a dollar sign
+
+            # The same pattern as the GitHub workflow, so a selector cannot carry a logging command.
+            - script: |
+                set -euo pipefail
+                if [[ -n "$SELECTOR" && ! "$SELECTOR" =~ ^[a-zA-Z0-9_=,./:-]+$ ]]; then
+                  echo "Invalid selector format" >&2
+                  exit 1
+                fi
+              displayName: Validate the selector
+              env:
+                SELECTOR: ${{ parameters.selector }}
+
             - task: AzureCLI@2
               displayName: Run integration tests
               inputs:
                 azureSubscription: ${{ variables.siteopsServiceConnection }}
                 keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+                # The sign-in output names the tenant and subscription before the masker can see it.
+                visibleAzLogin: false
                 scriptType: bash
                 scriptLocation: inlineScript
                 inlineScript: |
@@ -117,17 +138,31 @@ jobs:
                   pytest $PYTEST_ARGS \
                     -v --tb=long \
                     -m integration \
-                    --junitxml="$RESULTS_DIRECTORY/integration-results.xml"
+                    --junitxml="$RESULTS_DIRECTORY/integration-results.xml" \
+                    2>&1 | python3 -I -S -B scripts/mask-test-output.py stream
               env:
                 MANIFEST: ${{ parameters.manifest }}
                 SITE_OVERRIDES: $(SITE_OVERRIDES)
                 INTEGRATION_SKIP_CLEANUP: ${{ parameters.skipCleanup }}
                 INTEGRATION_SELECTOR: ${{ parameters.selector }}
-                RESULTS_DIRECTORY: $(Build.ArtifactStagingDirectory)
+                RESULTS_DIRECTORY: $(Agent.TempDirectory)/test-reports
+
+            # Failures, warnings and properties can carry identifiers. pytest writes the raw report to the agent
+            # temporary directory, and only the masked copy is published, also when the tests fail. The report is
+            # published only when this step masked it.
+            - script: |
+                set -euo pipefail
+                python3 -I -S -B scripts/mask-test-output.py junit "$(Agent.TempDirectory)/test-reports/integration-results.xml" "$(Build.ArtifactStagingDirectory)/integration-results.xml"
+                echo "##vso[task.setvariable variable=testReportMasked]true"
+              displayName: Mask test results
+              condition: always()
+              env:
+                SITE_OVERRIDES: $(SITE_OVERRIDES)
+                INTEGRATION_SELECTOR: ${{ parameters.selector }}
 
             - task: PublishTestResults@2
               displayName: Publish test results
-              condition: succeededOrFailed()
+              condition: and(succeededOrFailed(), eq(variables.testReportMasked, 'true'))
               inputs:
                 testResultsFormat: JUnit
                 testResultsFiles: "$(Build.ArtifactStagingDirectory)/integration-results.xml"

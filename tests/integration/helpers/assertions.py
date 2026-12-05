@@ -2,6 +2,8 @@
 
 from typing import Any
 
+import pytest
+
 from siteops.results import (
     OperationResult,
     OperationStatus,
@@ -15,6 +17,20 @@ from siteops.sanitize import is_redaction_enabled, site_name_for_output
 def outcome_reason_for_output(reason: OutcomeReason) -> str:
     """Publish fixed reason text in CI and retain authorized local detail."""
     return reason.summary if is_redaction_enabled() else reason.local_message()
+
+
+def assert_same_resource_id(before: object, after: object, label: str) -> None:
+    """Fail when two resource IDs differ other than in case, without printing either ID.
+
+    Azure Resource Manager compares resource IDs without regard to case, and a
+    failure message reaches public logs and reports.
+    """
+    if isinstance(before, str) and isinstance(after, str):
+        same = before.casefold() == after.casefold()
+    else:
+        same = before == after
+    if not same:
+        pytest.fail(f"{label} resource ID changed on redeploy.", pytrace=False)
 
 
 def site_results(result: RunResult) -> tuple[SiteResult, ...]:

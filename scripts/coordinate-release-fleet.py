@@ -4,6 +4,7 @@
 """Coordinate exact fleet and Site case job state without publishing target identities."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -18,12 +19,15 @@ sys.path.insert(1, str(Path(__file__).resolve().parent))
 from fleet_process import FleetProcessError  # noqa: E402
 from fleet_process import run as run_private  # noqa: E402
 from fleet_workflow import (  # noqa: E402
+    GROUP_SECRETS,
+    POOL_SECRET,
     CoordinationError,
     FleetBudget,
     FleetCandidate,
     check_inputs,
     jobs,
     named_job,
+    original_group,
     run_jobs,
     scope_for,
     wait_for_job_state,
@@ -93,7 +97,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=(
         "select", "check-inputs", "scope", "check-ownership", "wait-participants", "wait-ready", "wait-deployed",
-        "wait-observed", "wait-cleanup", "ownership", "policy", "evidence",
+        "wait-observed", "wait-cleanup", "ownership", "original-groups", "policy", "evidence",
     ))
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--kind", choices=("fleet", "site"), default="fleet")
@@ -194,6 +198,23 @@ def main() -> int:
             with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
                 stream.write(f"FLEET_LOCATION={location}\n")
             print(f"The selected fleet slot uses its {scope.mode} resource group.")
+        elif args.operation == "original-groups":
+            # Each Site case ownership receipt was downloaded with its digest verified, or the case created no group.
+            groups = {}
+            for slot in SITE_SLOTS:
+                path = args.root / "ownership" / slot / "ownership.json"
+                if not path.exists():
+                    continue
+                ownership = load_artifact_json(path.read_bytes(), limit=1024 * 1024, label="Fleet ownership")
+                name = original_group(
+                    selected, args.root, ownership, run=int(os.environ["FLEET_RUN_ID"]),
+                    attempt=int(os.environ["FLEET_RUN_ATTEMPT"]), subscription=os.environ["AZURE_SUBSCRIPTION_ID"],
+                    slot=slot, groups=[*os.environ.get(POOL_SECRET, "").split(","), os.environ.get(GROUP_SECRETS["site"], "")],
+                )
+                # A configured group is known by its hash. An empty value names the group the attempt owned.
+                groups[slot] = hashlib.sha256(name.casefold().encode("utf-8")).hexdigest() if name else ""
+            output({"groups": json.dumps(groups, separators=(",", ":"))})
+            print("Reconciliation found the original group of each Site case.")
         elif args.operation == "policy":
             # Each preparation or deployment phase starts a fresh policy, valid for one hour, from admitted roots.
             if args.state is None:
@@ -248,7 +269,7 @@ def main() -> int:
                 attempt=int(os.environ["FLEET_RUN_ATTEMPT"]), subscription=os.environ["AZURE_SUBSCRIPTION_ID"],
                 slot=site_slot,
             )
-            reader = GitHubReads(args.root / "ownership-metadata")
+            reader = GitHubReads(args.root / f"ownership-metadata-{site_slot or 'fleet'}")
             original_completed = ""
             if scope.run != int(os.environ["GITHUB_RUN_ID"]):
                 original = reader.read(f"{prefix}/runs/{scope.run}/attempts/{scope.attempt}")
