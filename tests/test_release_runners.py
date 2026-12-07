@@ -575,12 +575,13 @@ def test_ci_overview_reports_only_the_selected_path(tmp_path, monkeypatch, mode,
         "LINUX_RESULT": "success", "WINDOWS_RESULT": "failure", "PIP_RESULT": "success",
         "RESTRICTED_RESULT": "failure",
         "RUNNER_RESULT": "success", "INSTALLER_RESULT": "skipped", "PREVIEW_RESULT": "cancelled",
-        "ATTESTATION_RESULT": "failure",
+        "ATTESTATION_RESULT": "failure", "NEEDS": json.dumps({"test": {"result": "failure"}}),
         "GITHUB_STEP_SUMMARY": str(summary),
     }
     for key, value in values.items():
         monkeypatch.setenv(key, value)
-    exec(compile(job["steps"][0]["run"], "<ci-overview>", "exec"), {})
+    with pytest.raises(SystemExit, match="::error::"):
+        exec(compile(job["steps"][0]["run"], "<ci-overview>", "exec"), {})
     text = summary.read_text()
     assert "| Lint | Passed |" in text and "| Unit tests | Failed |" in text
     assert "| Manifests | Passed |" in text
@@ -625,3 +626,52 @@ def test_ci_overview_does_not_publish_unsupported_values(tmp_path, monkeypatch, 
     with pytest.raises(SystemExit, match="::error::"):
         exec(compile(workflow("ci.yaml")["jobs"]["overview"]["steps"][0]["run"], "<ci-overview>", "exec"), {})
     assert summary.read_text() == "existing\n"
+
+
+def test_ci_reports_overview_on_every_pull_request_to_main():
+    # A path filter would leave a pull request without the Overview check.
+    assert workflow("ci.yaml")[True]["pull_request"] == {"branches": ["main"]}
+
+
+@pytest.mark.parametrize(("mode", "change", "passes"), [
+    ("ci-only", {}, True),
+    ("ci-only", {"test": "failure"}, False),
+    ("ci-only", {"pip-consumer": "cancelled"}, False),
+    ("ci-only", {"validate": "skipped"}, False),
+    # A job outside the selected checks still fails Overview when it fails or is cancelled.
+    ("ci-only", {"release-preview": "cancelled"}, False),
+    ("installer-check", {}, True),
+    ("installer-check", {"installer-check": "skipped"}, False),
+    ("installer-check", {"linux-bootstrap": "failure"}, False),
+])
+def test_ci_overview_passes_only_when_every_selected_check_passes(tmp_path, monkeypatch, mode, change, passes):
+    keys = {
+        "lint": "LINT_RESULT", "test": "TEST_RESULT", "linux-bootstrap": "LINUX_RESULT",
+        "windows-bootstrap": "WINDOWS_RESULT", "pip-consumer": "PIP_RESULT",
+        "restricted-network": "RESTRICTED_RESULT", "validate": "VALIDATE_RESULT", "release-runner": "RUNNER_RESULT",
+        "installer-check": "INSTALLER_RESULT", "release-preview": "PREVIEW_RESULT",
+        "attestation-check": "ATTESTATION_RESULT",
+    }
+    job = workflow("ci.yaml")["jobs"]["overview"]
+    env = job["steps"][0]["env"]
+    assert job["if"] == "always()" and set(keys) == set(job["needs"])
+    assert all(env[key] == "${{ needs." + name + ".result }}" for name, key in keys.items())
+    assert env["NEEDS"] == "${{ toJSON(needs) }}"
+    selected = {"lint", "test", "validate"} | (
+        {"linux-bootstrap", "windows-bootstrap", "pip-consumer", "restricted-network"}
+        if mode == "ci-only" else {"release-runner", "installer-check"}
+    )
+    results = {name: "success" if name in selected else "skipped" for name in keys} | change
+    monkeypatch.setenv("CI_MODE", mode)
+    monkeypatch.setenv("SOURCE_SHA", "a" * 40)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    monkeypatch.setenv("NEEDS", json.dumps({name: {"result": result, "outputs": {}} for name, result in results.items()}))
+    for name, key in keys.items():
+        monkeypatch.setenv(key, results[name])
+    run = compile(job["steps"][0]["run"], "<ci-overview>", "exec")
+    if passes:
+        exec(run, {})
+    else:
+        with pytest.raises(SystemExit, match="::error::A required CI check did not pass"):
+            exec(run, {})
+    assert "| Lint |" in (tmp_path / "summary").read_text()

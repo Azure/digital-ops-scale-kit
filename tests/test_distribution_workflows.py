@@ -10,6 +10,7 @@ fakes, so a change that widens the boundary fails here.
 """
 
 import copy
+import fnmatch
 import hashlib
 import itertools
 import json
@@ -78,13 +79,13 @@ EXTRA_CELLS = (
 STANDARD_USER_STEP = "Install as a standard user with the signed PowerShell bootstrap"
 WHEEL_NAME = "siteops-1.0.0b1+build.42.1.gcccccccccccc-py3-none-any.whl"
 
-ACTION_PINS = {
-    "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
-    "actions/setup-python": "5fda3b95a4ea91299a34e894583c3862153e4b97",
-    "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-    "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
-    "actions/attest": "1e69f48acb82d1966a394da916b4c1698aa569d6",
-}
+# The workflows that build, sign and publish use only these actions.
+DISTRIBUTION_ACTIONS = frozenset({
+    "actions/checkout", "actions/setup-python", "actions/upload-artifact", "actions/download-artifact", "actions/attest",
+})
+# A full commit SHA, and the version comment that Dependabot maintains beside it.
+ACTION_PIN = re.compile(r"(?P<action>[\w.-]+/[\w./-]+)@(?P<sha>[0-9a-f]{40})")
+VERSION_COMMENT = re.compile(r"# v?\d+(?:\.\d+)*")
 
 VERIFY_FLAGS = (
     "--bundle",
@@ -406,15 +407,105 @@ def test_staging_uploads_never_overwrite_and_fail_on_empty_input():
         )
 
 
-def test_every_action_is_pinned_to_the_reviewed_commit():
+def test_distribution_workflows_use_only_the_reviewed_actions():
     for document in (REUSABLE, CANDIDATE, RELEASE, CI):
         for step in _all_steps(document):
             reference = step.get("uses")
             if reference is None or reference.startswith("./"):
                 continue
-            action, _, sha = reference.partition("@")
-            assert action in ACTION_PINS, action
-            assert sha == ACTION_PINS[action], action
+            assert reference.partition("@")[0] in DISTRIBUTION_ACTIONS, reference
+
+
+def _action_references(root: Path):
+    """Yield the location, reference and trailing comment of every remote action a manifest uses."""
+    github = root / ".github"
+    for path in (*(github / "workflows").glob("*.y*ml"), *(github / "actions").rglob("action.y*ml")):
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        nodes = [yaml.compose(text, Loader=yaml.SafeLoader)]
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, yaml.SequenceNode):
+                nodes.extend(node.value)
+            elif isinstance(node, yaml.MappingNode):
+                for key, value in node.value:
+                    nodes.append(value)
+                    if key.value != "uses" or not isinstance(value, yaml.ScalarNode) or value.value.startswith("./"):
+                        continue
+                    comment = re.search(r"#.*", lines[value.end_mark.line][value.end_mark.column:])
+                    location = f"{path.relative_to(github).as_posix()}:{value.start_mark.line + 1}"
+                    yield location, value.value, comment[0].strip() if comment else ""
+
+
+def test_action_references_include_quoted_keys_and_nested_action_manifests(tmp_path):
+    workflow = tmp_path / ".github" / "workflows" / "ci.yaml"
+    nested = tmp_path / ".github" / "actions" / "tools" / "setup" / "action.yml"
+    for path in (workflow, nested):
+        path.parent.mkdir(parents=True)
+    workflow.write_text(f'jobs:\n  a:\n    steps:\n      - "uses": "actions/checkout@{"a" * 40}" # v7.0.1\n')
+    nested.write_text(f"runs:\n  steps:\n    - {{uses: actions/cache@{'b' * 40}}}\n    - uses: ./local\n")
+    assert sorted(_action_references(tmp_path)) == [
+        ("actions/tools/setup/action.yml:3", f"actions/cache@{'b' * 40}", ""),
+        ("workflows/ci.yaml:4", f"actions/checkout@{'a' * 40}", "# v7.0.1"),
+    ]
+
+
+def test_every_action_pins_one_full_commit_sha_with_its_version():
+    # Dependabot updates every pin of an action in one pull request, so a mixed pin is a partial update.
+    pins: dict[str, set[tuple[str, str]]] = {}
+    sources = set()
+    for location, reference, comment in _action_references(REPO_ROOT):
+        pin = ACTION_PIN.fullmatch(reference)
+        assert pin and VERSION_COMMENT.fullmatch(comment), (
+            f"{location}: pin the action to a full commit SHA followed by `# v<version>`"
+        )
+        pins.setdefault(pin["action"], set()).add((pin["sha"], comment))
+        sources.add(location.partition("/")[0])
+    assert sources == {"actions", "workflows"}
+    assert {action: sorted(found) for action, found in pins.items() if len(found) > 1} == {}
+
+
+def test_tests_never_repeat_an_action_pin():
+    # The pin check above owns SHA format and consistency, so an action update changes no test.
+    shas = {ACTION_PIN.fullmatch(reference)["sha"] for _, reference, _ in _action_references(REPO_ROOT)}
+    repeated = {
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in (REPO_ROOT / "tests").rglob("*.py")
+        if any(sha in path.read_text(encoding="utf-8") for sha in shas)
+    }
+    assert repeated == set()
+
+
+def test_dependabot_updates_the_actions_of_one_repository_together():
+    # A repository's actions, such as CodeQL's init and analyze, share one release and one pin.
+    updates = yaml.safe_load((REPO_ROOT / ".github" / "dependabot.yaml").read_text(encoding="utf-8"))["updates"]
+    groups = next(update for update in updates if update["package-ecosystem"] == "github-actions")["groups"]
+    actions: dict[str, set[str]] = {}
+    for _, reference, _ in _action_references(REPO_ROOT):
+        action = reference.partition("@")[0]
+        actions.setdefault("/".join(action.split("/")[:2]), set()).add(action)
+    for repository, members in actions.items():
+        if len(members) > 1:
+            group = next(
+                group for group in groups.values()
+                if any(fnmatch.fnmatchcase(member, pattern) for member in members for pattern in group["patterns"])
+            )
+            assert "group-by" not in group
+            assert all(any(fnmatch.fnmatchcase(member, pattern) for pattern in group["patterns"]) for member in members)
+    # An ordinary action used in several directories falls to the catch-all group, which updates it in all of them
+    # in one pull request.
+    directories: dict[str, set[str]] = {}
+    for location, reference, _ in _action_references(REPO_ROOT):
+        path = location.partition(":")[0]
+        directories.setdefault(reference.partition("@")[0], set()).add(
+            path.rpartition("/")[0] if path.startswith("actions/") else "workflows")
+    shared = [action for action, used in directories.items()
+              if len(used) > 1 and len(actions["/".join(action.split("/")[:2])]) == 1]
+    assert shared
+    for action in shared:
+        group = next(group for group in groups.values()
+                     if any(fnmatch.fnmatchcase(action, pattern) for pattern in group["patterns"]))
+        assert group.get("group-by") == "dependency-name" and group["patterns"] == ["*"], action
 
 
 # --- Qualification verifies the same bytes before touching them --------------

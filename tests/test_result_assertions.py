@@ -12,7 +12,7 @@ from siteops.results import (
     SiteResult,
 )
 from tests.integration.conftest import _assert_deployed
-from tests.integration.helpers.assertions import assert_step_succeeded
+from tests.integration.helpers.assertions import assert_same_resource_id, assert_step_succeeded
 
 
 def _run(status, *, interrupted=False):
@@ -86,3 +86,13 @@ def test_deployment_assertion_rejects_interrupted_observed_success():
 def test_deployment_assertion_retains_a_successful_result():
     result = _run(OperationStatus.SUCCEEDED)
     assert _assert_deployed(result, "sample") is result
+
+
+def test_a_redeployed_resource_id_compares_without_case_and_fails_without_printing_it():
+    before = ("/subscriptions/0b5d4c1e-2f3a-4b6c-8d9e-0f1a2b3c4d5e/resourceGroups/rg-private-marker/providers/"
+              "Microsoft.IoTOperations/instances/aio")
+    assert_same_resource_id(before, before.upper(), "Site 'munich': aio")
+    with pytest.raises(pytest.fail.Exception) as caught:
+        assert_same_resource_id(before, before + "-2", "Site 'munich': aio")
+    # The message names the output, never either ID.
+    assert str(caught.value) == "Site 'munich': aio resource ID changed on redeploy."

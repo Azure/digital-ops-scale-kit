@@ -7,29 +7,41 @@ import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+import yaml
+
+from siteops.arm_resources import ArmResourceError
+from tests.shell_helpers import run_script, write_executable
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from release_fleet import (  # noqa: E402
+    MIN_CALL_SECONDS,
     SITE_SLOTS,
     SLOTS,
+    VISIBILITY_SECONDS,
     AzureGroups,
     FleetError,
     FleetScope,
     cleanup,
     create,
+    deployment_running,
     preflight,
     validate_ownership,
 )
 
 SUBSCRIPTION = "00000000-0000-0000-0000-000000000001"
 OWNERS = {"one": "siteops-fleet-" + "1" * 64, "two": "siteops-fleet-" + "2" * 64}
+
+
+# The deployment state parity test runs one workflow step's shell, whose Azure CLI is a shell function.
+_POPEN = subprocess.Popen
 
 
 @pytest.fixture(autouse=True)
@@ -103,7 +115,7 @@ class Clock:
 def invoke(scope, lease, groups, *, operation_exit=0, created_before=None):
     clock = Clock()
     code, report = cleanup(
-        scope, lease, groups, operation_exit=operation_exit, timeout=3, interval=1,
+        scope, lease, groups, operation_exit=operation_exit, timeout=3, interval=1, reserve=0,
         clock=clock.now, sleep=clock.sleep, created_before=created_before,
     )
     return code, report, clock
@@ -164,7 +176,7 @@ def test_intervening_group_is_not_overwritten_or_deleted(
     state = {slot: None for slot in SLOTS}
     writes = []
 
-    def runner(arguments):
+    def runner(arguments, timeout=None):
         assert arguments[:2] == ["az", "group"]
         slot = next(slot for slot in SLOTS if scope.group(slot) == arguments[arguments.index("--name") + 1])
         operation = arguments[2]
@@ -751,8 +763,13 @@ def test_site_management_entrypoint_owns_one_case_and_reports_the_purge(tmp_path
         return selected[0]
 
     monkeypatch.setattr(module, "AzureGroups", groups)
-    monkeypatch.setattr(module, "cleanup", lambda *args, **kwargs: cleanup(
-        *args, **kwargs, timeout=3, interval=1, clock=lambda: 0, sleep=lambda _: None))
+    waits = []
+
+    def interrupted_cleanup(*args, **kwargs):
+        assert kwargs["after_interruption"] is True
+        return cleanup(*args, **kwargs, timeout=300, interval=1, clock=lambda: sum(waits), sleep=waits.append)
+
+    monkeypatch.setattr(module, "cleanup", interrupted_cleanup)
     ownership, allocation = tmp_path / "ownership.json", tmp_path / "allocation.json"
     for operation in ("preflight", "create", "cleanup"):
         output = ownership if operation == "preflight" else tmp_path / f"{operation}.json"
@@ -766,8 +783,12 @@ def test_site_management_entrypoint_owns_one_case_and_reports_the_purge(tmp_path
             args += ["--location", "eastus2"]
         if operation != "cleanup":
             args += ["--allocation-state", str(allocation)]
+        else:
+            args += ["--after-interruption"]
         monkeypatch.setattr(sys, "argv", args)
         assert module.main() == 0
+    # The cleanup waited out the visibility window first.
+    assert waits[0] == VISIBILITY_SECONDS
     assert set(json.loads(ownership.read_text())["slots"]) == {"existing"}
     assert json.loads((tmp_path / "create.json").read_text())["slots"] == ["existing"]
     report = json.loads((tmp_path / "cleanup.json").read_text())
@@ -792,6 +813,67 @@ def test_site_kind_and_slot_are_required_together(tmp_path, monkeypatch, argumen
     assert caught.value.code == 2
 
 
+@pytest.mark.parametrize("operation", ["preflight", "create"])
+def test_only_cleanup_waits_out_the_visibility_window(tmp_path, monkeypatch, operation):
+    spec = importlib.util.spec_from_file_location("manage_wait_refusal", ROOT / "scripts" / "manage-release-fleet.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "AzureGroups", lambda *args, **kwargs: pytest.fail("A refused flag reached Azure."))
+    monkeypatch.setattr(sys, "argv", [
+        "manage-release-fleet.py", operation, "--after-interruption", "--admission", str(tmp_path / "missing"),
+        "--expected-admission-sha", "0" * 64, "--output", str(tmp_path / "result"),
+        "--private-logs", str(tmp_path / "logs"), "--allocation-state", str(tmp_path / "allocation"),
+    ])
+    with pytest.raises(SystemExit) as caught:
+        module.main()
+    assert caught.value.code == 2
+
+
+@pytest.mark.parametrize("baseline", [True, False])
+def test_the_workflow_baseline_flag_refuses_a_dirty_pool_member(tmp_path, monkeypatch, capsys, baseline):
+    spec = importlib.util.spec_from_file_location("manage_pool_entry", ROOT / "scripts" / "manage-release-fleet.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    admission = tmp_path / "admission.json"
+    admission.write_text(json.dumps({
+        "apiVersion": "siteops.release.acceptance/v1", "kind": "CandidateInputAdmission", "status": "admitted",
+        "source": {"repository": "example/repository", "commit": "a" * 40, "ref": "refs/heads/main"},
+        "run": 40, "attempt": 1, "caller": ".github/workflows/release.yaml", "preview": False,
+        "artifacts": {"plan": 11, "inventory": 12, "payload": 13}, "planSha256": "d" * 64, "inventorySha256": "c" * 64,
+        "subjects": {"engine": 4, "workspace": 1}, "installation": "not-run", "deployment": "not-run",
+    }))
+    for key, value in {"GITHUB_REPOSITORY": "example/repository", "FLEET_RUN_ID": "42", "FLEET_RUN_ATTEMPT": "3",
+                       "AZURE_SUBSCRIPTION_ID": SUBSCRIPTION, "E2E_POOL_MEMBER": "rg-pool-member",
+                       "E2E_SITE_RESOURCE_GROUP": "rg-single-site", "E2E_FLEET_RESOURCE_GROUPS": ""}.items():
+        monkeypatch.setenv(key, value)
+    selected = []
+
+    def groups(scope, _logs, *, owners=None):
+        assert scope.groups == ("rg-pool-member",)
+        selected.append(PersistentGroups(scope, EXISTING))
+        return selected[0]
+
+    monkeypatch.setattr(module, "AzureGroups", groups)
+    monkeypatch.setattr(sys, "argv", [
+        "manage-release-fleet.py", "preflight", "--kind", "site", "--slot", "existing", *(["--baseline"] * baseline),
+        "--admission", str(admission), "--expected-admission-sha", hashlib.sha256(admission.read_bytes()).hexdigest(),
+        "--output", str(tmp_path / "ownership.json"), "--private-logs", str(tmp_path / "logs"),
+        "--allocation-state", str(tmp_path / "allocation.json"),
+    ])
+    assert module.main() == (1 if baseline else 0)
+    assert (("deployments", "existing") in selected[0].calls) is baseline
+    assert ("pool-member-not-clean" in capsys.readouterr().err) is baseline
+    monkeypatch.setattr(sys, "argv", [
+        "manage-release-fleet.py", "cleanup", "--baseline", "--admission", str(admission),
+        "--expected-admission-sha", "0" * 64, "--output", str(tmp_path / "cleanup.json"),
+        "--private-logs", str(tmp_path / "cleanup-logs"),
+    ])
+    with pytest.raises(SystemExit) as caught:
+        module.main()
+    assert caught.value.code == 2
+    assert "Only preflight accepts --baseline." in capsys.readouterr().err
+
+
 PERSISTENT = {"site": ("rg-PersistentSite.one",), "fleet": ("rg-fleet-one", "rg-fleet-two")}
 
 
@@ -811,6 +893,7 @@ class PersistentGroups:
         self.items = {slot: [] for slot in scope.slots}
         self.sticky, self.failures, self.list_errors, self.purge_errors = set(), {}, {}, set()
         self.deleted_vaults, self.calls, self.owners = {}, [], None
+        self.baselines = {}
         self.deployment_rows = {slot: [] for slot in scope.slots}
         for slot in scope.slots:
             for kind, name in existing:
@@ -840,11 +923,15 @@ class PersistentGroups:
     def delete(self, slot):
         pytest.fail("A persistent group must never be deleted.")
 
-    def resources(self, slot):
+    def resources(self, slot, baseline=False):
         self.calls.append(("resources", slot))
         if slot in self.list_errors:
             raise self.list_errors[slot]
-        return [dict(item) for item in self.items[slot]]
+        return [{**item, **({"baseline": self.baselines.get(item["id"])} if baseline else {})}
+                for item in self.items[slot]]
+
+    def tag_baseline(self):
+        self.baselines.update({item["id"]: "true" for items in self.items.values() for item in items})
 
     def deployments(self, slot):
         self.calls.append(("deployments", slot))
@@ -933,6 +1020,164 @@ def test_persistent_preflight_commits_a_private_snapshot_and_refuses_collisions(
     assert {call[0] for call in groups.calls} == {"exists", "show", "resources"}
 
 
+@pytest.mark.parametrize("tagged", [True, False])
+def test_a_pool_member_preflight_refuses_resources_outside_its_baseline(tagged):
+    scope = persistent_scope("site")
+    groups = PersistentGroups(scope, EXISTING)
+    if tagged:
+        groups.tag_baseline()
+        assert preflight(scope, groups, baseline=True)["slots"][scope.slots[0]]["snapshot"]
+    else:
+        with pytest.raises(FleetError, match="pool-member-not-clean"):
+            preflight(scope, groups, baseline=True)
+    reads = [call for call in groups.calls if call[0] in {"deployments", "resources"}]
+    assert reads == [("deployments", scope.slots[0]), ("resources", scope.slots[0])]
+
+
+class RacingGroups(PersistentGroups):
+    """After the first read, a deployment finishes and leaves an untagged resource."""
+
+    def __init__(self, scope, existing, *, running):
+        super().__init__(scope, existing)
+        self.tag_baseline()
+        self.finished = False
+        self.deployment_rows = {slot: [{"name": "deployment-private", "timestamp": "2026-10-09T12:40:00Z",
+                                        "duration": "PT5M", "state": "Running" if running else "Succeeded"}]
+                                for slot in scope.slots}
+
+    def _after_read(self, slot):
+        if not self.finished:
+            self.finished = True
+            self.deployment_rows[slot][0]["state"] = "Succeeded"
+            self.add(slot, "Microsoft.Storage/storageAccounts", "leftover")
+
+    def deployments(self, slot):
+        rows = super().deployments(slot)
+        self._after_read(slot)
+        return rows
+
+    def resources(self, slot, baseline=False):
+        rows = super().resources(slot, baseline)
+        self._after_read(slot)
+        return rows
+
+    def unapproved(self, slot):
+        # The count that a separate baseline read before the deployment check returned.
+        count = sum(self.baselines.get(item["id"]) != "true" for item in self.items[slot])
+        self._after_read(slot)
+        return count
+
+
+@pytest.mark.parametrize("running", [True, False], ids=["running-at-first-read", "finished-after-first-read"])
+def test_a_resource_left_between_pool_member_reads_is_never_snapshotted(running):
+    scope = persistent_scope("site")
+    groups = RacingGroups(scope, EXISTING, running=running)
+    with pytest.raises(FleetError, match="pool-member-deploying" if running else "pool-member-not-clean"):
+        preflight(scope, groups, baseline=True)
+
+@pytest.mark.parametrize(("state", "refused"), [
+    ("Succeeded", False), ("canceled", False), ("Failed", False), ("Running", True), ("Accepted", True), ("Unknown", True),
+])
+def test_a_pool_member_preflight_refuses_a_deployment_that_may_still_run(state, refused):
+    scope = persistent_scope("site")
+    groups = PersistentGroups(scope, EXISTING)
+    groups.tag_baseline()
+    groups.deployment_rows = {slot: [{"name": "deployment-private", "timestamp": "2026-10-09T12:40:00Z",
+                                      "duration": "PT5M", "state": state}] for slot in scope.slots}
+    if refused:
+        with pytest.raises(FleetError, match="pool-member-deploying"):
+            preflight(scope, groups, baseline=True)
+        assert not any(call[0] == "resources" for call in groups.calls)
+    else:
+        assert preflight(scope, groups, baseline=True)["slots"][scope.slots[0]]["snapshot"]
+    # Without a pool, a supplied group keeps the checks it had.
+    groups.calls.clear()
+    preflight(scope, groups)
+    assert not any(call[0] == "deployments" for call in groups.calls)
+
+
+_SOURCE_AZ = """az() {
+  case "$1 $2 $3" in
+    "deployment group list") printf '%s' "$FAKE_STATES" ;;
+    "resource list -g") return 0 ;;
+    *) return 99 ;;
+  esac
+}"""
+
+
+@pytest.mark.parametrize("states", [
+    ["Canceled"], ["canceled"], ["Running"], [None], ["Unknown"], [""], ["Succeeded", "FAILED"], [],
+], ids=["canceled", "lower-case", "running", "null", "unknown", "empty", "terminal-mixed-case", "none"])
+def test_source_and_candidate_pool_members_admit_the_same_deployment_states(tmp_path, monkeypatch, states):
+    rows = [{"name": f"deployment-{index}", "timestamp": "2026-10-09T12:40:00Z", "duration": "PT5M", "state": state}
+            for index, state in enumerate(states)]
+    scope = persistent_scope("site")
+    groups = AzureGroups(scope, tmp_path / "logs", runner=lambda arguments: (0, json.dumps(rows).encode(), b""))
+    try:
+        candidate = not deployment_running(groups.deployments(scope.slots[0]))
+    except FleetError:
+        candidate = False
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "e2e-test.yaml").read_text(encoding="utf-8"))
+    run = next(step["run"] for step in workflow["jobs"]["e2e"]["steps"]
+               if step.get("name") == "Snapshot RG resources (persistent mode)")
+    # The source query writes `none` for a missing or empty state, as JMESPath `||` does.
+    assert '--query "[].[properties.provisioningState || \'none\']"' in run
+    monkeypatch.setattr(subprocess, "Popen", _POPEN)
+    result = run_script(run, tmp_path, {
+        "RG": "rg-pool-member", "RUNNER_TEMP": tmp_path.as_posix(), "E2E_POOL_MEMBER": "rg-pool-member",
+        "CANDIDATE_MODE": "false", "FAKE_STATES": "".join(f"{state or 'none'}\n" for state in states),
+    }, functions=_SOURCE_AZ)
+    assert (result.returncode == 0) is candidate, result.stdout + result.stderr
+    # Persistent teardown waits for the same deployment states before it lists the group. Its check runs `az`
+    # under `timeout`, so the double is a program.
+    teardown = next(step for step in workflow["jobs"]["e2e"]["steps"]
+                    if step.get("name") == "Teardown (persistent mode, delta cleanup, keep RG)")
+    assert '--query "[].[properties.provisioningState || \'none\']"' in teardown["run"]
+    cell = tmp_path / "teardown"
+    (cell / "e2e-teardown").mkdir(parents=True)
+    (cell / "e2e-teardown" / "pre-ids.txt").write_text(
+        "/subscriptions/x/resourceGroups/rg-pool-member/providers/Microsoft.Kubernetes/connectedClusters/arc-member\n",
+        encoding="utf-8")
+    (cell / "bin").mkdir()
+    write_executable(cell / "bin" / "az", '#!/usr/bin/env bash\ncase "$1 $2 $3" in\n'
+                     '  "deployment group list") printf \'%s\' "$FAKE_STATES" ;;\n'
+                     '  "resource list -g") exit 0 ;;\n  *) exit 99 ;;\nesac\n')
+    result = run_script(teardown["run"], cell, {
+        "RG": "rg-pool-member", "CLUSTER": "arc-member", "RUNNER_TEMP": cell.as_posix(),
+        "GITHUB_STEP_SUMMARY": (cell / "summary.md").as_posix(), "DEPLOYMENT_WAIT_SECONDS": "2",
+        "E2E_JOB_END": str(int(time.time()) + 3600),
+        "DEPLOYMENT_CHECK_SECONDS": "2", "DEPLOYMENT_POLL_SECONDS": "1",
+        "FAKE_STATES": "".join(f"{state or 'none'}\n" for state in states),
+    })
+    assert (result.returncode == 0) is candidate, result.stdout + result.stderr
+
+@pytest.mark.parametrize(("baseline", "valid"), [("true", True), (None, True), ("false", True), (1, False),
+                                                 ("missing", False)])
+def test_a_pool_member_listing_carries_each_baseline_tag(tmp_path, baseline, valid):
+    scope = persistent_scope("site")
+    slot = scope.slots[0]
+    item = {"id": f"{scope.group_id(slot)}/providers/Microsoft.Storage/storageAccounts/kept", "type": "x",
+            "name": "kept", "createdTime": None, "baseline": baseline}
+    if baseline == "missing":
+        del item["baseline"]
+    calls = []
+
+    def runner(arguments):
+        calls.append(arguments)
+        return 0, json.dumps([item]).encode(), b""
+
+    groups = AzureGroups(scope, tmp_path / "logs", runner=runner)
+    if valid:
+        assert groups.resources(slot, baseline=True) == [item]
+    else:
+        with pytest.raises(FleetError, match="invalid-resource-response"):
+            groups.resources(slot, baseline=True)
+    arguments = calls[0]
+    assert arguments[:5] == ["az", "resource", "list", "--resource-group", scope.group(slot)]
+    assert arguments[arguments.index("--query") + 1] == (
+        "[].{id:id,type:type,name:name,createdTime:createdTime,baseline:tags.\"siteops-e2e-baseline\"}")
+    assert arguments[arguments.index("--subscription") + 1] == SUBSCRIPTION
+
 @pytest.mark.parametrize("change", ["snapshot", "ephemeral-scope", "other-groups", "ephemeral-row"])
 def test_persistent_ownership_binds_its_mode_groups_and_snapshot(change):
     scope = persistent_scope("fleet")
@@ -983,7 +1228,8 @@ def test_persistent_cleanup_removes_only_the_created_delta_and_confirms_absence(
     assert code == 0
     assert report["groups"] == "persistent" and report["status"] == "complete"
     assert report["slots"] == {slot: {"state": "absent", "reason": "confirmed-absent"} for slot in scope.slots}
-    assert not any(action == "deployments" for action, _ in groups.calls)
+    assert any(action == "resources" for action, _ in groups.calls)
+    assert listings_follow_deployment_checks(groups.calls)
     deleted = [name for operation, name in groups.calls if operation == "delete-resource"]
     assert "operatorstorage" not in deleted and "kvoperator" not in deleted
     assert deleted[0] == scope.cluster(scope.slots[0])
@@ -1105,7 +1351,7 @@ def test_bounded_reconciliation_waits_for_deployment_and_confirms_extended_delta
     groups.delete_resource = delete_resource
     groups.calls.clear()
     code, report = cleanup(
-        scope, lease, groups, timeout=3, interval=1, clock=clock.now, sleep=sleep,
+        scope, lease, groups, timeout=3, interval=1, reserve=0, clock=clock.now, sleep=sleep,
         created_before=datetime(2026, 10, 9, 12, 35, tzinfo=timezone.utc),
     )
     assert code == 0 and report["status"] == "complete"
@@ -1212,7 +1458,7 @@ def test_bounded_reconciliation_rejects_invalid_deployment_response(tmp_path, in
     lease = preflight(scope, PersistentGroups(scope, EXISTING))
     calls = []
 
-    def runner(args):
+    def runner(args, timeout=None):
         calls.append(args[1:4])
         if args[1:3] == ["group", "exists"]:
             return 0, b"true", b""
@@ -1235,7 +1481,7 @@ def test_bounded_reconciliation_rejects_malformed_deployment_json(tmp_path):
     scope = persistent_scope("site", "enabled")
     lease = preflight(scope, PersistentGroups(scope, EXISTING))
 
-    def runner(args):
+    def runner(args, timeout=None):
         return 0, b"true" if args[1:3] == ["group", "exists"] else b"{invalid", b"private"
 
     groups = AzureGroups(scope, tmp_path / "logs", runner=runner)
@@ -1299,7 +1545,55 @@ def test_unbounded_persistent_cleanup_still_deletes_later_vault():
     assert report["vaultPurge"] == "purged"
     assert ("delete-resource", "kvlater") in groups.calls
     assert ("purge", "kvlater") in groups.calls
-    assert not any(action == "deployments" for action, _ in groups.calls)
+    assert listings_follow_deployment_checks(groups.calls)
+
+
+def listings_follow_deployment_checks(calls):
+    return all(calls[index - 1] == ("deployments", slot) for index, (action, slot) in enumerate(calls)
+               if action == "resources")
+
+
+@pytest.mark.parametrize("kind", ["site", "fleet"])
+@pytest.mark.parametrize("deployment", ["finishes", "runs", "unreadable"])
+def test_unbounded_cleanup_lists_only_after_every_deployment_finishes(kind, deployment):
+    scope = persistent_scope(kind)
+    groups = PersistentGroups(scope, EXISTING)
+    lease = preflight(scope, groups)
+    slot = scope.slots[0]
+    # A deadline stopped the step that started this deployment, and Azure still runs it.
+    groups.deployment_rows[slot] = [{"name": "deployment-private", "timestamp": "2026-10-09T12:40:00Z",
+                                     "duration": "PT6M", "state": "Running"}]
+    if deployment == "unreadable":
+        read = groups.deployments
+
+        def deployments(selected):
+            if selected != slot:
+                return read(selected)
+            groups.calls.append(("deployments", selected))
+            raise FleetError("provider-request-failed")
+
+        groups.deployments = deployments
+    clock = Clock()
+
+    def sleep(duration):
+        clock.sleep(duration)
+        if clock.now() == 1:
+            # The deployment creates a resource after cleanup started.
+            groups.add(slot, "Microsoft.IoTOperations/instances", "aio-late")
+            if deployment == "finishes":
+                groups.deployment_rows[slot][0]["state"] = "Succeeded"
+
+    groups.calls.clear()
+    code, report = cleanup(scope, lease, groups, timeout=3, interval=1, reserve=0, clock=clock.now, sleep=sleep)
+    assert listings_follow_deployment_checks(groups.calls)
+    if deployment == "finishes":
+        assert code == 0 and report["slots"][slot] == {"state": "absent", "reason": "confirmed-absent"}
+        assert ("delete-resource", "aio-late") in groups.calls
+        return
+    assert code == 1 and report["status"] == "incomplete"
+    assert report["slots"][slot] == ({"state": "residual", "reason": "deployment-running"} if deployment == "runs"
+                                     else {"state": "unknown", "reason": "provider-request-failed"})
+    assert ("resources", slot) not in groups.calls
 
 
 def test_ephemeral_site_group_cleanup_ignores_creation_bound():
@@ -1464,7 +1758,7 @@ def test_persistent_management_entrypoint_never_writes_groups_or_publishes_their
 
     monkeypatch.setattr(module, "AzureGroups", groups)
     monkeypatch.setattr(module, "cleanup", lambda *args, **kwargs: cleanup(
-        *args, **kwargs, timeout=3, interval=1, clock=lambda: 0, sleep=lambda _: None))
+        *args, **kwargs, timeout=3, interval=1, reserve=0, clock=lambda: 0, sleep=lambda _: None))
     ownership, allocation = tmp_path / "ownership.json", tmp_path / "allocation.json"
     scope_args = ["--kind", "site", "--slot", "existing"] if kind == "site" else []
     for operation in ("preflight", "create", "cleanup"):
@@ -1500,3 +1794,132 @@ def test_persistent_management_entrypoint_never_writes_groups_or_publishes_their
                                       "--allocation-state", str(tmp_path / "again-allocation.json")])
     assert module.main() == 1
     assert "private-marker" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("late", ["resource", "deployment", "group"])
+@pytest.mark.parametrize("stopped", [True, False], ids=["after-a-stopped-step", "no-stopped-step"])
+def test_cleanup_after_a_stopped_step_reads_only_after_the_visibility_window(late, stopped):
+    clock = Clock()
+    if late == "group":
+        # A stopped step sent the creation of an ephemeral group, which Azure lists only after 60 seconds.
+        scope = site_scope()
+        groups = SiteGroups(scope, vaults=())
+        lease = preflight(scope, groups)
+        slot = scope.slots[0]
+        groups.created_owners[slot] = groups.owners[slot]
+        read = groups.exists
+
+        def exists(selected):
+            if clock.now() >= 60 and ("delete", selected) not in groups.calls:
+                groups.present[selected] = True
+            return read(selected)
+
+        groups.exists = exists
+    else:
+        scope = persistent_scope("site")
+        groups = PersistentGroups(scope, EXISTING)
+        lease = preflight(scope, groups)
+        slot = scope.slots[0]
+        listed, deployed, added = groups.resources, groups.deployments, []
+
+        # A direct write is listed from 60 seconds. A deployment is listed from 60 seconds, runs until 130 and
+        # then leaves its resource.
+        def deployments(selected):
+            if late == "deployment" and clock.now() >= 60:
+                groups.deployment_rows[selected] = [{
+                    "name": "deployment-private", "timestamp": "2026-10-09T12:40:00Z", "duration": "PT6M",
+                    "state": "Running" if clock.now() < 130 else "Succeeded",
+                }]
+            return deployed(selected)
+
+        def resources(selected, baseline=False):
+            if clock.now() >= (60 if late == "resource" else 130) and not added:
+                added.append(selected)
+                groups.add(selected, "Microsoft.IoTOperations/instances", "aio-late")
+            return listed(selected, baseline)
+
+        groups.deployments, groups.resources = deployments, resources
+    groups.calls.clear()
+    code, report = cleanup(scope, lease, groups, timeout=400, interval=15, clock=clock.now, sleep=clock.sleep,
+                           after_interruption=stopped)
+    assert (clock.sleeps[:1] == [VISIBILITY_SECONDS]) is stopped
+    removed = ("delete", slot) if late == "group" else ("delete-resource", "aio-late")
+    # After a stopped step the late request is found and removed. Without one, cleanup reads at once.
+    assert (removed in groups.calls) is stopped
+    assert code == 0 and report["slots"][slot] == {"state": "absent", "reason": "confirmed-absent"}
+
+
+def test_cleanup_stops_at_its_deadline_and_starts_no_call_without_time(tmp_path):
+    scope = persistent_scope("site", "enabled")
+    lease = preflight(scope, PersistentGroups(scope, EXISTING))
+    limits = []
+
+    def runner(args, timeout=None):
+        limits.append((args[1:4], timeout))
+        if args[1:3] == ["group", "exists"]:
+            return 0, b"true", b""
+        # The deployment read would answer after four seconds, so its cap stops it first.
+        time.sleep(max(0.0, min(4.0, timeout)))
+        if timeout < 4:
+            raise ArmResourceError("TIMEOUT")
+        return 0, b"[]", b""
+
+    groups = AzureGroups(scope, tmp_path / "logs", runner=runner)
+    began = time.monotonic()
+    code, report = cleanup(scope, lease, groups, timeout=3, interval=1, reserve=1)
+    assert time.monotonic() - began < 4
+    assert code == 1 and report["status"] == "incomplete"
+    assert report["slots"]["enabled"]["state"] == "unknown"
+    assert not any(call[:2] == ["resource", "list"] for call, _ in limits)
+    # Each call is capped at the time left before the receipt reserve, and none starts without a second.
+    assert limits and all(MIN_CALL_SECONDS <= limit <= 3 - 1 for _, limit in limits)
+
+
+def test_a_call_charges_its_startup_and_shutdown_and_cleanup_stops_before_its_reserve(tmp_path):
+    scope = persistent_scope("site", "enabled")
+    lease = preflight(scope, PersistentGroups(scope, EXISTING))
+    limits = []
+
+    def runner(args, timeout=None):
+        limits.append(timeout)
+        if args[1:3] == ["group", "exists"]:
+            return 0, b"true", b""
+        # Starting and stopping the process take half a second each. The read never answers, so it ends at
+        # its cap, which counts the startup, and then shuts down.
+        time.sleep(0.5)
+        time.sleep(max(0.0, timeout - 0.5))
+        time.sleep(0.5)
+        raise ArmResourceError("TIMEOUT")
+
+    groups = AzureGroups(scope, tmp_path / "logs", runner=runner)
+    began = time.monotonic()
+    code, report = cleanup(scope, lease, groups, timeout=4, interval=1, reserve=2)
+    elapsed = time.monotonic() - began
+    # Calls get two seconds. The shutdown runs into the reserve, and cleanup then stops at once.
+    assert limits[1] <= 2 and elapsed < 2 + 0.5 + 0.5
+    assert code == 1 and report["slots"]["enabled"] == {"state": "unknown", "reason": "cleanup-deadline"}
+
+
+def test_cleanup_never_waits_into_its_reserve():
+    scope = persistent_scope("site")
+    groups = PersistentGroups(scope, EXISTING)
+    lease = preflight(scope, groups)
+    groups.deployment_rows[scope.slots[0]] = [{"name": "deployment-private", "timestamp": "2026-10-09T12:40:00Z",
+                                               "duration": "PT6M", "state": "Running"}]
+    clock = Clock()
+    code, report = cleanup(scope, lease, groups, timeout=4, interval=1, reserve=2, clock=clock.now, sleep=clock.sleep)
+    assert code == 1 and report["slots"][scope.slots[0]]["reason"] == "deployment-running"
+    # Waits end by the budget less the reserve.
+    assert clock.value == 2
+
+
+def test_vault_purge_ends_by_the_cleanup_deadline():
+    scope = site_scope()
+    groups = SiteGroups(scope)
+    lease = preflight(scope, groups)
+    create(scope, lease, groups, "eastus2")
+    # The soft-deleted record never appears, so only the cleanup deadline ends the wait for it.
+    groups.delete = lambda slot: Groups.delete(groups, slot)
+    code, report, clock = invoke(scope, lease, groups)
+    assert code == 0 and report["vaultPurge"] == "failed"
+    assert clock.value <= 3

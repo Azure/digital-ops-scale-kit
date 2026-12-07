@@ -25,6 +25,10 @@ ROLES = {
 }
 # Environment secrets that select persistent groups. Empty selects ephemeral groups.
 GROUP_SECRETS = {"site": "E2E_SITE_RESOURCE_GROUP", "fleet": "E2E_FLEET_RESOURCE_GROUPS"}
+# The pool of Site groups. Each Site case attempt uses the member the workflow assigned to it.
+POOL_SECRET = "E2E_SITE_RESOURCE_GROUPS"
+# The pool member the workflow selected for this Site case attempt.
+POOL_MEMBER = "E2E_POOL_MEMBER"
 
 
 class CoordinationError(ValueError):
@@ -152,9 +156,12 @@ def supplied_groups(kind: str, environ=os.environ) -> tuple[str, ...] | None:
 
     The site secret holds one name. The fleet secret holds two names for slots
     one and two, separated by one comma without spaces. If both secrets are
-    present, their group names must differ. Errors never echo values.
+    present, their group names must differ. A Site case that the workflow
+    assigned to a pool member uses that member instead. Errors never echo values.
     """
     raw = environ.get(GROUP_SECRETS[kind], "")
+    if kind == "site" and environ.get(POOL_MEMBER, ""):
+        raw = environ[POOL_MEMBER]
     if raw == "":
         return None
     values = tuple(raw.split(",")) if kind == "fleet" else (raw,)
@@ -166,8 +173,33 @@ def supplied_groups(kind: str, environ=os.environ) -> tuple[str, ...] | None:
         value.casefold() for value in other.split(",")
     }:
         raise CoordinationError("The single Site group must differ from both fleet groups.")
+    pool = environ.get(POOL_SECRET, "") if kind == "fleet" else ""
+    if pool and {value.casefold() for value in values} & {value.casefold() for value in pool.split(",")}:
+        raise CoordinationError("The fleet groups must differ from every Site pool member.")
     return values
 
+
+def original_group(candidate: FleetCandidate, root: Path, ownership: object, *, run: int, attempt: int,
+                   subscription: str, slot: str, groups: list[str]) -> str | None:
+    """Return the configured group that the original Site case ownership binds, or None for its own group.
+
+    The binding commits to the group name, so a reordered pool still resolves
+    the member that the original attempt used, and an attempt from before the
+    pool resolves to the single Site group or to the group the attempt owned.
+    Errors never echo names.
+    """
+    admission = admission_for(candidate, root)
+    binding = ownership.get("scopeKey") if isinstance(ownership, dict) else None
+    matches = {(name or "").casefold(): name for name in (None, *filter(None, groups)) if FleetScope(
+        candidate.source["repository"], candidate.source["commit"], candidate.artifacts["admission"]["sha256"],
+        admission["inventorySha256"], run, attempt, subscription, "site", (slot,), (name,) if name else None,
+    ).key == binding}
+    if len(matches) != 1:
+        raise CoordinationError(
+            f"No configured group matches the original Site case ownership, so reconciliation cannot take its "
+            f"lock. Restore the original group in {POOL_SECRET} or {GROUP_SECRETS['site']}."
+        )
+    return next(iter(matches.values()))
 
 def scope_for(candidate: FleetCandidate, root: Path, *, run: int, attempt: int, subscription: str,
               slot: str | None = None) -> FleetScope:

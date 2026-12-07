@@ -64,9 +64,18 @@ def main() -> int:
     parser.add_argument("--operation-exit", type=int, default=0)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--created-before", type=created_before_arg)
+    parser.add_argument("--baseline", action="store_true",
+                        help="Preflight a pool member, which may hold only resources tagged as its baseline.")
+    parser.add_argument("--after-interruption", action="store_true",
+                        help="A step that may have written to Azure was stopped, so wait out Azure's visibility "
+                             "window before the first read.")
     args = parser.parse_args()
     if args.created_before is not None and args.operation != "cleanup":
         parser.error("Only cleanup accepts --created-before.")
+    if args.after_interruption and args.operation != "cleanup":
+        parser.error("Only cleanup accepts --after-interruption.")
+    if args.baseline and args.operation != "preflight":
+        parser.error("Only preflight accepts --baseline.")
     if args.operation != "preflight" and (
         not args.execute or args.ownership is None or args.expected_ownership_sha is None
     ):
@@ -111,7 +120,7 @@ def main() -> int:
         groups = AzureGroups(scope, args.private_logs, owners=owners)
         code = 0
         if args.operation == "preflight":
-            report = preflight(scope, groups)
+            report = preflight(scope, groups, baseline=args.baseline)
             descriptor = os.open(args.allocation_state, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 stream.write(json.dumps({"scopeKey": scope.key, "owners": owners}, sort_keys=True) + "\n")
@@ -124,7 +133,7 @@ def main() -> int:
             }
         else:
             code, report = cleanup(scope, ownership, groups, operation_exit=args.operation_exit,
-                                   created_before=args.created_before)
+                                   created_before=args.created_before, after_interruption=args.after_interruption)
         with args.output.open("x", encoding="utf-8") as stream:
             stream.write(json.dumps(report, sort_keys=True) + "\n")
     except (ValueError, OSError, KeyError, TypeError) as error:

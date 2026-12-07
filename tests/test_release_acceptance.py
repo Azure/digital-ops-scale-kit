@@ -777,12 +777,15 @@ def test_pull_request_and_push_workflows_cannot_reach_azure_authority():
 
 def test_guide_names_the_group_secrets_the_workflows_read():
     guide = (ROOT / "docs" / "e2e-testing.md").read_text(encoding="utf-8")
+    # The release guide configures the same acceptance environment.
+    release_guide = (ROOT / "docs" / "releasing.md").read_text(encoding="utf-8")
     e2e = (WORKFLOWS / "e2e-test.yaml").read_text(encoding="utf-8")
     for secret, workflows in (
         ("E2E_SITE_RESOURCE_GROUP", ("e2e-test.yaml", "_fleet-reconcile.yaml")),
+        ("E2E_SITE_RESOURCE_GROUPS", ("e2e-test.yaml", "_fleet-acceptance.yaml", "_fleet-reconcile.yaml")),
         ("E2E_FLEET_RESOURCE_GROUPS", ("e2e-test.yaml", "_fleet-acceptance.yaml", "_fleet-reconcile.yaml")),
     ):
-        assert f"`{secret}`" in guide
+        assert f"`{secret}`" in guide and f"`{secret}`" in release_guide, secret
         assert all(f"secrets.{secret}" in (WORKFLOWS / name).read_text(encoding="utf-8") for name in workflows)
     for value in ("scenario=release-acceptance", "**Re-run failed jobs**", "**Re-run all jobs**",
                   "scenario=site-cleanup", "`existingVault`"):

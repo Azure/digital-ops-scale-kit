@@ -51,7 +51,8 @@ Each scenario selects its groups from its own secret in the selected environment
 
 | Secret | Value | Effect |
 |---|---|---|
-| `E2E_SITE_RESOURCE_GROUP` | One resource group name | The single Site cases run one after another in this persistent group. |
+| `E2E_SITE_RESOURCE_GROUPS` | Resource group names separated by commas, without spaces | A pool for the single Site cases and for source runs without `resource-group`. Cells run in parallel up to the number of members, each on its own member. |
+| `E2E_SITE_RESOURCE_GROUP` | One resource group name | Without a pool, the single Site cases run one after another in this persistent group. |
 | `E2E_FLEET_RESOURCE_GROUPS` | Two names separated by one comma, without spaces | Fleet slots `one` and `two` use these persistent groups. |
 
 Without its secret, a scenario uses ephemeral groups. Each Site case or fleet
@@ -61,11 +62,42 @@ group. The run never creates or deletes a persistent group. Before any write
 it commits a private snapshot of the group and refuses a group that already
 hosts an AIO instance. Cleanup deletes only resources missing from that
 snapshot. Use groups dedicated to acceptance and distinct from each other,
-and do not deploy into them while a run is active. Group names stay in the
+and do not deploy into them while a run is active. A `resource-group` input or
+`E2E_SITE_RESOURCE_GROUP` must be dedicated to E2E, because E2E teardown
+removes whatever appears in it after its snapshot. Group names stay in the
 secrets and never appear in logs, outputs or receipts.
 
+With a pool, every pool member, the Site group, both fleet groups and the
+`resource-group` input must name different groups, ignoring case, or the run
+stops before any cell or the release acceptance fleet starts. Fleet groups
+serve only fleet runs, so in every mode the Site group and the
+`resource-group` input must differ from both fleet groups. Without a pool, the
+other checks are unchanged. Each cell takes the member assigned to its attempt
+and holds that member's lock through cleanup, so cells run in parallel up to
+the number of members and further cells wait in a queue. A rerun of a failed
+cell moves to the next member. A cell runs at most 10 attempts. An eleventh
+stops before it uses a member, so start a new run instead. With one member,
+cells run one after another on it, and a rerun uses the same member. A member
+starts empty. To keep a resource in it, tag the resource
+`siteops-e2e-baseline=true`. The workflow never writes that tag. A cell
+refuses a member that holds any other resource, or a deployment that is still
+running or reports an unknown state, so a member whose cleanup failed or was
+cut off stays out of use until it is emptied. A source or published pool cell
+cleans up in its own teardown, which has no step limit and leaves no
+reconciliation receipt, so when that cleanup is cut off, remove the resources
+the run created from the member by hand. Deployments are checked first, and
+one resource listing gives both the baseline check and the snapshot.
+Reconciliation finds the original group of each Site case from its ownership
+record: a pool member, even in a reordered pool, the Site group of an attempt
+from before the pool, or the group the attempt owned. It takes that group's
+lock, and stops when no configured group matches. Without a pool, reconcile an
+attempt that used ephemeral groups before you set `E2E_SITE_RESOURCE_GROUP`,
+because reconciliation then reads that group instead.
+
 Cleanup runs after a failed step and must confirm that everything the attempt
-created is gone. Residual or unknown state fails the case. A cancelled run or
+created is gone. Residual or unknown state fails the case. When a step that
+may have written to Azure did not succeed, cleanup first waits 2 minutes,
+Azure's visibility window, so it also finds a request that Azure lists late. A cancelled run or
 a job timeout can stop cleanup, so reconcile that attempt as described below.
 Only after confirmed cleanup does the
 case purge the soft deleted Key Vaults it created: the vault named for the
@@ -140,6 +172,11 @@ Reconciliation jobs use `Reconcile original Site case (<scenario>)`.
   names and its own snapshot, and the newest attempt of each case governs.
 - The fleet must pass within one attempt. Rerunning only its failed jobs stops
   before any Azure work and asks for **Re-run all jobs**.
+- In a persistent group, an attempt's own cleanup lists the group only after
+  every deployment in it finishes, because Azure keeps running a deployment
+  after a deadline or timeout stops the step that started it. A deployment
+  still running when the 20-minute cleanup bound ends leaves the case
+  incomplete.
 - Reconcile an attempt whose cleanup did not complete with
   `scenario=site-cleanup` or `scenario=fleet-cleanup`,
   `original-run` and `original-attempt` from that run, the same `candidate`
@@ -236,8 +273,9 @@ inside that reserve. The environment must allow approved host, controller
 and cleanup jobs to proceed without additional unattended approval stalls.
 Missing or late cleanup is a failing or unknown result, never success.
 
-Runs for the same fleet acceptance environment are serialized without
-cancelling the active run. Do not start unnecessary concurrent fleet runs
+Runs for the same fleet acceptance environment wait in a queue, so a new
+run cancels neither the active run nor a pending one. Do not start
+unnecessary concurrent fleet runs
 or reduce asserted workloads just to fit a runner. Existing source,
 guided cases for one Site, Secret Sync and workload cases remain in their owning
 lanes. Select relevant lanes during development and retain all required
@@ -438,13 +476,13 @@ From the **Actions** tab, dispatch **E2E Tests** with the defaults to run one AI
 |-------|--------------|-------|
 | `scenario` | `aio` | `aio` runs the AIO matrix described on this page. `release-acceptance` and `site-cleanup` run [release acceptance](#accept-one-release-candidate). `fleet` and `fleet-cleanup` run [fleet qualification](#qualify-one-exact-candidate-across-two-sites). `windows-installer-preflight` runs the [Windows runner check](#check-a-windows-runner-before-installer-qualification). |
 | `aio-releases` | `2609` or `2608,2609` | Separated by commas. Ephemeral mode runs them in parallel. Persistent mode serializes cells in the same RG. See [aio-releases.md](aio-releases.md) for how AIO releases are defined and pinned. |
-| `environment` | `dev` | GitHub Environment whose secrets/approvers apply. |
+| `environment` | `dev` | GitHub Environment whose secrets/approvers apply. With required reviewers, the jobs that select Site groups and reconciliation locks need approval too. |
 | `location` | `eastus2` | ephemeral mode only. Persistent derives from the RG. |
-| `resource-group` | empty (ephemeral) or existing RG (persistent) | |
-| `cluster-name` | empty | Arc cluster name to register. Generated automatically if empty. |
+| `resource-group` | empty (pool when `E2E_SITE_RESOURCE_GROUPS` is set, otherwise ephemeral) or existing RG (persistent) | A pool run behaves as a persistent run on each cell's member. A name that contains `/`, `\`, `?`, `#` or `%`, or is `.` or `..`, is refused. |
+| `cluster-name` | empty | Arc cluster name to register. Generated automatically if empty. The same characters are refused as for `resource-group`. |
 | `custom-locations-oid` | tenant value | See prerequisite 2. |
 | `skip-teardown` | false | Preserve the deployment for inspection. Scope depends on mode (see below). |
-| `keep-cluster-alive-minutes` | `0` | Hold the runner for N min before teardown for debugging. Clamped to what is left of the job budget so teardown still runs. Nothing should be added to the persistent RG during the hold (it'll be deleted by teardown). |
+| `keep-cluster-alive-minutes` | `0` | Hold the runner for N min before teardown for debugging. The hold ends 40 minutes before the job limit so teardown still runs. Nothing should be added to the persistent RG during the hold (it'll be deleted by teardown). |
 | `tests` | empty (run all) or `aio-install,enable-secretsync` | Allowlist of test phases to deploy and run, separated by commas. Valid values: `aio-install`, `enable-secretsync`, `sync-secrets`, `opc-ua-solution`, `dataflow-sample`, `aio-resources`, `resource-set-samples`, `aio-upgrade`. Useful for demos and focused debugging when paired with `keep-cluster-alive-minutes`. |
 | `upgrade-to` | empty or `2609` | Optional AIO release to upgrade to after the install phase tests pass. Empty skips the upgrade phase. Each cell skips it when it equals the cell's `aio-releases` value. Requires `aio-upgrade` to be in the `tests` allowlist (or `tests` empty). With `published-release`, see [upgrade from a published release](#upgrade-from-a-published-release). |
 | `upgrade-first-hop` | empty | Set it when `aio-upgrade` should refuse `upgrade-to`. It names the AIO release that the refusal must name to upgrade to first. The upgrade phase then checks only that refusal. |
@@ -639,13 +677,15 @@ Ephemeral teardown runs three independent guards before `az group delete`. Any s
 2. **Tag provenance.** RG must carry `managedBy=siteops-e2e`, `ephemeral=true`, `run_id=<this run>`, `run_attempt=<this attempt>`. Tags are written by the `Create resource group (ephemeral mode)` step and are never applied by the persistent path, so an RG that an operator supplies cannot accidentally carry them.
 3. **Existence.** A missing RG is treated as idempotent success (not failure), so reruns after manual cleanup do not fail spuriously.
 
-Persistent teardown deletes the Arc cluster only if it was not present in the snapshot taken before the run (only clusters this run registered). A cluster with the same name that an operator owns is preserved. Resource deletion is bounded to the snapshot delta (after minus before): the workflow records every resource ID present in the RG before it creates anything in Azure and deletes only what was added during the run. Missing snapshot → skip delta cleanup (manual inspection). Enumeration failure after the run → emit an error instead of declaring the RG clean.
+Persistent teardown deletes the Arc cluster only if it was not present in the snapshot taken before the run (only clusters this run registered). A cluster with the same name that an operator owns is preserved. Resource deletion is bounded to the snapshot delta (after minus before): the workflow records every resource ID present in the RG before it creates anything in Azure and deletes only what was added during the run. Missing snapshot → skip delta cleanup (manual inspection). A listing with nothing this run created confirms cleanup. An empty listing does not prove that nothing is pending, so after a step that did not exit 0, including one that the cutoff refused or stopped, teardown first waits 2 minutes, Azure's visibility window, and ephemeral teardown waits the same before its first existence check. A first check that cannot be read counts as a group never created only when its creation never ran. Persistent teardown checks the time before each Azure call and ends a minute before the job limit. Azure keeps running a deployment after the cutoff stops the step that started it, so teardown waits up to 10 minutes for every deployment in the RG to finish before its first listing, and checks again before each later one. A deployment that is still running, or whose state cannot be read, fails the cell. Teardown never cancels a deployment, because its name cannot show which run started it. Resources that remain after the final pass, or an RG that cannot be listed, fail the cell. Ephemeral teardown waits up to 20 minutes for the deleted RG to disappear, and fails the cell when it remains or cannot be checked. The job clock starts when the runner sets up the job. Tests, deployment steps, the upgrade setup and a keep-alive hold stop 40 minutes before the job limit. Report uploads after them are limited to a few minutes each, so teardown and Site case cleanup keep their window.
 
 **Use a dedicated RG for persistent mode.** Anything added to the RG between the snapshot and teardown (by operators, automation, or a `keep-cluster-alive-minutes` hold) appears in the delta and is deleted.
 
 Names that the operator supplies are masked before step environments can
 display them. Persistent runs serialize on a concurrency key that ignores
-case and does not contain the resource group name. For the published persistent snapshot and
+case and does not contain the resource group name. Further runs on the same
+key wait in a queue rather than replacing a pending run. For the published
+persistent snapshot and
 teardown, public logs and summaries report fixed reasons and aggregate counts.
 Those steps keep resource ID lists and provider diagnostics in private runner
 files. The published Arc connection also keeps provider diagnostics on the
@@ -662,6 +702,46 @@ the cell exercises the upgrade phase, a second artifact
 with the results of the upgrade tests. Published package mode instead uploads
 only `published-deployment.json` and `published-readiness.json`. They contain
 public release identities and aggregate counts, not Azure resource IDs.
+The workflows pass the integration test output through
+`scripts/mask-test-output.py` before it reaches the log. pytest writes the raw
+JUnit report outside the published paths, and only a masked copy is uploaded,
+also when the tests fail. Each upload runs only when its masking step
+succeeded, so a report that cannot be masked, whose configured values cannot
+be read, or whose earlier copy cannot be removed is never uploaded.
+Each GUID and each configured resource group becomes a placeholder such as
+`<guid-1>` or `<resource-group-1>`, numbered consistently within the log or
+the report, and an encoded group name shares the placeholder of the plain
+name. Each report masker receives the same configured values as its test
+step.
+
+The masking guarantee: configured values (resource groups, the Arc cluster
+name, Site names and string values in the overrides, and the Site selector)
+are masked in their plain form under full Unicode case folding, so `ß` matches
+`SS` and the ligature `ﬁ` matches `fi`. GUIDs match without regard to case.
+Both are also masked in each of these single-layer encodings: URL encoding,
+form encoding, JSON escaping (ASCII or not, with an escaped slash, with
+HTML-safe escapes) and Python escaping (`repr` and backslash-escaped quotes).
+One two-layer form is also covered: the Python `repr` of a JSON string, as
+pytest prints it. In an encoded form, ASCII letters match in any case, and a
+value written entirely in upper case, lower case or case-folded form is
+covered. Matching is per line, after terminal escape codes, including the
+`#x1B` form in a report, are removed. A report is uploaded only after masking
+succeeds, and its count, duration and timestamp attributes stay as written, so
+a numeric configured value cannot make it invalid.
+
+Common credential formats (authorization headers, bearer tokens, SharedKey
+signatures, JWTs, SAS signatures and account keys) are masked as a best
+effort, whole, in their plain, URL encoded and JSON escaped forms. Encodings
+not listed here, such as base64 or HTML entities, other nested or repeated
+encodings, composed versus decomposed forms and other canonical or
+compatibility normalizations, full-width letters, mixed case of non-ASCII
+letters inside an encoded form, values that the output splits across lines,
+and numbers and booleans in the overrides are not covered. Credentials,
+configured values and GUIDs are found in the same text, so a value that
+overlaps a GUID, a credential or another value is hidden together with it, and
+an overlap with a credential takes the credential's placeholder. Logging
+commands such as `##vso[` and `::warning::` in test output get a space after
+their prefix, so they stay readable but inert.
 
 ## Running locally
 
@@ -748,7 +828,7 @@ When `AIO_RELEASE_FROM` and `AIO_RELEASE_TO` differ, as the workflow sets them, 
 | An OPC UA test fails with `Event Hub receipt not observed.` or `Event Hub access denied.` | Telemetry did not reach the sample's Event Hub, or the SP could not read it. | See [Check that OPC UA telemetry reaches the Event Hub](#check-that-opc-ua-telemetry-reaches-the-event-hub). |
 | Teardown in persistent mode leaves resources | The snapshot step failed or was skipped. | Inspect the step summary warning and the `Snapshot RG resources (persistent mode)` step log. Clean up residual resources manually. |
 | Step summary shows `Persistent-mode teardown incomplete (N residual resource(s))` | One or more delta deletes did not converge in 5 retry passes. | Inspect the `[delete-failed pass=*]` warnings in the teardown step log. Clean up the named resources manually. For a connectedCluster, use `az connectedk8s delete -n <name> -g <rg> --yes --force`. |
-| connect-arc times out waiting for `Connected` | Arc registration or heartbeat did not reach `Connected`. Authentication, cluster reachability, or custom locations configuration may be involved. | Verify prerequisite 2. Rerun with `skip-teardown: true` and inspect `az connectedk8s show` from an authorized local session. |
+| connect-arc times out waiting for `Connected`, or its step stops at the 25 minute limit | Arc registration or heartbeat did not reach `Connected`. Authentication, cluster reachability, or custom locations configuration may be involved. | Verify prerequisite 2. Rerun with `skip-teardown: true` and inspect `az connectedk8s show` from an authorized local session. |
 
 ## Related docs
 

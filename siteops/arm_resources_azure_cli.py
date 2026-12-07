@@ -317,7 +317,13 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return document
 
 
-def _run_az(argv: list[str]) -> tuple[int, bytes, bytes]:
+def _run_az(argv: list[str], *, timeout: float | None = None) -> tuple[int, bytes, bytes]:
+    """Run one bounded az call. `timeout` can shorten the one-minute limit, never extend it.
+
+    The limit counts from the call, so process startup is charged to it.
+    """
+    limit = _CLI_TIMEOUT_SECONDS if timeout is None else min(timeout, _CLI_TIMEOUT_SECONDS)
+    deadline = time.monotonic() + limit
     try:
         prepared = prepare_process_args(argv)
     except (OSError, ValueError):
@@ -351,7 +357,6 @@ def _run_az(argv: list[str]) -> tuple[int, bytes, bytes]:
                 reader = threading.Thread(target=capture.read, args=(stream,), daemon=True)
                 reader.start()
                 readers.append(reader)
-            deadline = time.monotonic() + _CLI_TIMEOUT_SECONDS
             timed_out = False
             while True:
                 if stdout.exceeded.is_set() or stderr.exceeded.is_set():
