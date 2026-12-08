@@ -25,8 +25,10 @@ from tests.process_doubles import PosixLauncher, PosixSystem
 # The base interpreter, because a virtual environment's launcher on Windows
 # would add a process between the test and the launcher.
 PYTHON = getattr(sys, "_base_executable", None) or sys.executable
-# Long enough for the child to start on a busy runner before the deadline.
-TIMEOUT = 3
+# Long enough for the child to start on a busy runner before the deadline. The
+# deadline counts the launcher's and the child's starts, which took up to 8.9
+# seconds while two `pytest -n 8` runs of these tests loaded 16 processors.
+TIMEOUT = 10
 
 # Starts a child that beats into a file, then lives for argv[3] seconds. The
 # child keeps the launcher's output pipes unless argv[4] is "detached", as the
@@ -149,16 +151,19 @@ def test_a_completed_call_ends_a_child_that_released_the_pipes(site, heartbeat, 
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
-def test_repeated_windows_calls_reuse_their_native_types():
+def test_repeated_windows_calls_reuse_their_native_types(monkeypatch):
     def call():
         process_supervision.run([PYTHON, "-c", "pass"], timeout=30, env=None, stdout_limit=64, stderr_limit=64)
 
     call()
-    pointer_types = len(ctypes._pointer_type_cache)
+    declared = []
+    pointer, library = ctypes.POINTER, ctypes.WinDLL
+    monkeypatch.setattr(ctypes, "POINTER", lambda kind: declared.append(kind) or pointer(kind))
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: declared.append(args) or library(*args, **kwargs))
     for _ in range(3):
         call()
-    # ctypes keeps every pointer type it makes, so a structure declared per call would grow this.
-    assert len(ctypes._pointer_type_cache) == pointer_types
+    # ctypes keeps every pointer type it makes, so a type declared per call would stay for the process.
+    assert declared == []
     assert process_supervision._kernel32.cache_info().misses == 1
 
 

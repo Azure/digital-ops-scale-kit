@@ -9,6 +9,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -759,6 +760,7 @@ def test_failed_tree_cleanup_overrides_success_or_timeout(controlled_process, mo
 
         def stop(self, _process):
             self.attempted = True
+            self.stopped_at = clock.now
             raise process_supervision.ProcessSupervisionError("The tree did not stop.")
 
         def close(self):
@@ -767,14 +769,27 @@ def test_failed_tree_cleanup_overrides_success_or_timeout(controlled_process, mo
             self.closed = True
             process.kill()
 
+    readers = []
+
+    class Reader(threading.Thread):
+        def start(self):
+            readers.append(self)
+            super().start()
+
     group = UnstoppableGroup()
     monkeypatch.setattr(process_supervision, "process_tree", lambda: group)
-    monkeypatch.setattr(process_supervision, "time", StepClock())
-    monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0.05 if running else 0.25)
+    monkeypatch.setattr(process_supervision, "threading", SimpleNamespace(**{**vars(threading), "Thread": Reader}))
+    # Time passes only once both readers have ended, so the valid output is read before the deadline.
+    clock = StepClock(lambda: len(readers) == 2 and not any(reader.is_alive() for reader in readers))
+    monkeypatch.setattr(process_supervision, "time", clock)
+    limit = 0.05 if running else 0.25
+    monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", limit)
     with pytest.raises(ArmResourceError) as error:
         arm_resources_azure_cli.AzureCliArmReader().read(reference())
     assert error.value.code == "FAILED"
     assert group.attempted and group.closed and process.stopped
+    # The failed cleanup overrode the timeout, or the success read before it.
+    assert (group.stopped_at >= limit) is running
     assert process.stdout.closed and process.stderr.closed
     assert_safe(error, RESOURCE_ID)
 
