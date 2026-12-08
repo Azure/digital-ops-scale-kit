@@ -29,6 +29,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from siteops.process_args import prepare_process_args
@@ -247,6 +248,83 @@ class JobAccounting(ctypes.Structure):
     ]
 
 
+class _BasicLimits(ctypes.Structure):
+    _fields_ = [
+        ("per_process_user_time", ctypes.c_int64),
+        ("per_job_user_time", ctypes.c_int64),
+        ("limit_flags", wintypes.DWORD),
+        ("min_working_set", ctypes.c_size_t),
+        ("max_working_set", ctypes.c_size_t),
+        ("active_process_limit", wintypes.DWORD),
+        ("affinity", ctypes.c_size_t),
+        ("priority_class", wintypes.DWORD),
+        ("scheduling_class", wintypes.DWORD),
+    ]
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = [
+        (name, ctypes.c_uint64)
+        for name in (
+            "read_operations",
+            "write_operations",
+            "other_operations",
+            "read_bytes",
+            "write_bytes",
+            "other_bytes",
+        )
+    ]
+
+
+class _ExtendedLimits(ctypes.Structure):
+    _fields_ = [
+        ("basic_limits", _BasicLimits),
+        ("io_counters", _IoCounters),
+        ("process_memory_limit", ctypes.c_size_t),
+        ("job_memory_limit", ctypes.c_size_t),
+        ("peak_process_memory_used", ctypes.c_size_t),
+        ("peak_job_memory_used", ctypes.c_size_t),
+    ]
+
+
+class _ThreadEntry(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.DWORD),
+        ("usage", wintypes.DWORD),
+        ("thread_id", wintypes.DWORD),
+        ("owner_id", wintypes.DWORD),
+        ("base_priority", wintypes.LONG),
+        ("delta_priority", wintypes.LONG),
+        ("flags", wintypes.DWORD),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _kernel32() -> Any:
+    """Load the job and thread declarations once, since every Azure CLI call uses them."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    entry = ctypes.POINTER(_ThreadEntry)
+    for function, arguments, result in (
+        (kernel.CreateJobObjectW, [wintypes.LPVOID, wintypes.LPCWSTR], wintypes.HANDLE),
+        (kernel.SetInformationJobObject, [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD],
+         wintypes.BOOL),
+        (kernel.AssignProcessToJobObject, [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
+        (kernel.QueryInformationJobObject,
+         [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)],
+         wintypes.BOOL),
+        (kernel.TerminateJobObject, [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
+        (kernel.CloseHandle, [wintypes.HANDLE], wintypes.BOOL),
+        (kernel.CreateToolhelp32Snapshot, [wintypes.DWORD, wintypes.DWORD], wintypes.HANDLE),
+        (kernel.Thread32First, [wintypes.HANDLE, entry], wintypes.BOOL),
+        (kernel.Thread32Next, [wintypes.HANDLE, entry], wintypes.BOOL),
+        (kernel.OpenThread, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+        (kernel.ResumeThread, [wintypes.HANDLE], wintypes.DWORD),
+    ):
+        function.argtypes = arguments
+        function.restype = result
+    return kernel
+
+
 class WindowsJob:
     """Start the launcher suspended, then supervise it and its children as one job.
 
@@ -256,72 +334,12 @@ class WindowsJob:
     """
 
     def __init__(self) -> None:
-        class BasicLimits(ctypes.Structure):
-            _fields_ = [
-                ("per_process_user_time", ctypes.c_int64),
-                ("per_job_user_time", ctypes.c_int64),
-                ("limit_flags", wintypes.DWORD),
-                ("min_working_set", ctypes.c_size_t),
-                ("max_working_set", ctypes.c_size_t),
-                ("active_process_limit", wintypes.DWORD),
-                ("affinity", ctypes.c_size_t),
-                ("priority_class", wintypes.DWORD),
-                ("scheduling_class", wintypes.DWORD),
-            ]
-
-        class IoCounters(ctypes.Structure):
-            _fields_ = [
-                (name, ctypes.c_uint64)
-                for name in (
-                    "read_operations",
-                    "write_operations",
-                    "other_operations",
-                    "read_bytes",
-                    "write_bytes",
-                    "other_bytes",
-                )
-            ]
-
-        class ExtendedLimits(ctypes.Structure):
-            _fields_ = [
-                ("basic_limits", BasicLimits),
-                ("io_counters", IoCounters),
-                ("process_memory_limit", ctypes.c_size_t),
-                ("job_memory_limit", ctypes.c_size_t),
-                ("peak_process_memory_used", ctypes.c_size_t),
-                ("peak_job_memory_used", ctypes.c_size_t),
-            ]
-
-        self._kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel = self._kernel
-        kernel.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-        kernel.CreateJobObjectW.restype = wintypes.HANDLE
-        kernel.SetInformationJobObject.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_int,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-        ]
-        kernel.SetInformationJobObject.restype = wintypes.BOOL
-        kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        kernel.AssignProcessToJobObject.restype = wintypes.BOOL
-        kernel.QueryInformationJobObject.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_int,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-            ctypes.POINTER(wintypes.DWORD),
-        ]
-        kernel.QueryInformationJobObject.restype = wintypes.BOOL
-        kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-        kernel.TerminateJobObject.restype = wintypes.BOOL
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel.CloseHandle.restype = wintypes.BOOL
+        self._kernel = kernel = _kernel32()
         self._handle = kernel.CreateJobObjectW(None, None)
         if not self._handle:
             raise ProcessSupervisionError(_unsupervised("the process"))
         self._assigned = False
-        limits = ExtendedLimits()
+        limits = _ExtendedLimits()
         limits.basic_limits.limit_flags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not kernel.SetInformationJobObject(
             self._handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)
@@ -341,35 +359,13 @@ class WindowsJob:
         if not self._kernel.AssignProcessToJobObject(self._handle, process._handle):
             raise ProcessSupervisionError(_unsupervised("the process"))
         self._assigned = True
-
-        class ThreadEntry(ctypes.Structure):
-            _fields_ = [
-                ("size", wintypes.DWORD),
-                ("usage", wintypes.DWORD),
-                ("thread_id", wintypes.DWORD),
-                ("owner_id", wintypes.DWORD),
-                ("base_priority", wintypes.LONG),
-                ("delta_priority", wintypes.LONG),
-                ("flags", wintypes.DWORD),
-            ]
-
         kernel = self._kernel
-        kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        kernel.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
-        kernel.Thread32First.restype = wintypes.BOOL
-        kernel.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
-        kernel.Thread32Next.restype = wintypes.BOOL
-        kernel.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel.OpenThread.restype = wintypes.HANDLE
-        kernel.ResumeThread.argtypes = [wintypes.HANDLE]
-        kernel.ResumeThread.restype = wintypes.DWORD
         snapshot = kernel.CreateToolhelp32Snapshot(0x00000004, 0)
         if snapshot in (None, ctypes.c_void_p(-1).value):
             raise ProcessSupervisionError(_unsupervised("the process"))
         threads = []
         try:
-            entry = ThreadEntry()
+            entry = _ThreadEntry()
             entry.size = ctypes.sizeof(entry)
             if not kernel.Thread32First(snapshot, ctypes.byref(entry)):
                 raise ProcessSupervisionError(_unsupervised("the process"))

@@ -1,5 +1,6 @@
 """Every Azure CLI call stops its whole process tree at its deadline, limit or interrupt."""
 
+import ctypes
 import os
 import signal
 import site
@@ -145,6 +146,20 @@ def test_a_completed_call_ends_a_child_that_released_the_pipes(site, heartbeat, 
         assert outcome == (0, b"launched" + os.linesep.encode(), b"")
     assert elapsed < 10
     assert not _beats(heartbeat, within=1.5), "the child outlived the call"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
+def test_repeated_windows_calls_reuse_their_native_types():
+    def call():
+        process_supervision.run([PYTHON, "-c", "pass"], timeout=30, env=None, stdout_limit=64, stderr_limit=64)
+
+    call()
+    pointer_types = len(ctypes._pointer_type_cache)
+    for _ in range(3):
+        call()
+    # ctypes keeps every pointer type it makes, so a structure declared per call would grow this.
+    assert len(ctypes._pointer_type_cache) == pointer_types
+    assert process_supervision._kernel32.cache_info().misses == 1
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launchers")
