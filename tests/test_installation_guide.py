@@ -384,11 +384,16 @@ def test_every_windows_example_runs_the_bootstrap_in_its_own_process():
     assert len(invocations) >= 4
     for line in invocations:
         assert "powershell.exe -NoProfile -ExecutionPolicy Bypass -File " in line, line
-    # A personal curl configuration file must not change any documented download.
+    # A personal curl configuration file must not change any documented download, so -q comes first.
+    downloads = [
+        (surface.name, first)
+        for surface in surfaces
+        for block in re.findall(r"```[^\n]*\n(.*?)\n```", surface.read_text(encoding="utf-8"), re.DOTALL)
+        for first in re.findall(r'\bcurl(?:\.exe)?"?\s+(\S+)', block)
+    ]
+    assert len(downloads) >= 6
+    assert all(first == "-q" for _, first in downloads), downloads
     for surface in surfaces:
-        for line in surface.read_text(encoding="utf-8").splitlines():
-            if re.search(r'\bcurl(\.exe)?"? --', line):
-                assert re.search(r'\bcurl(\.exe)?"? -q --', line), line
         # An earlier PATH entry must not replace a Windows system tool.
         for block in re.findall(r"```powershell\n(.*?)\n```", surface.read_text(encoding="utf-8"), re.DOTALL):
             for line in block.splitlines():
