@@ -147,7 +147,7 @@ Exit codes follow the outcome:
 | `0` | The run succeeded or every operation was skipped |
 | `1` | Any operation failed, was left incomplete, was unconfirmed, or preparation was invalid |
 | `130` | The run was interrupted, whatever the observed operations achieved |
-| `143`, `129` | SIGTERM or SIGHUP ended the run, which writes no result. See [Interrupt a run](#interrupt-a-run) |
+| `143`, `129` | SIGTERM or SIGHUP ended the run, which writes no result or message. See [Interrupt a run](#interrupt-a-run) |
 
 A run where every operation was skipped is a legitimate success. The summary
 says so explicitly rather than implying that work was performed.
@@ -387,9 +387,9 @@ A request to terminate does not wait. When a CI runner, a supervisor or a
 closed terminal sends SIGTERM or SIGHUP, Site Ops asks the operating system to
 end every Azure CLI call it is running, including calls on other Sites, and
 exits at once with `128` plus the signal number, such as `143` for SIGTERM,
-without a result. On Windows, ending the Site Ops process ends its Azure CLI
-calls with it. Azure work already accepted is not cancelled, so inspect the
-Sites before retrying.
+without a result or a message. On Windows, ending the Site Ops process ends
+its Azure CLI calls with it. Azure work already accepted is not cancelled, so
+inspect the Sites before retrying.
 A signal that Site Ops starts with ignored stays ignored, so a run under
 `nohup` continues when its terminal closes.
 

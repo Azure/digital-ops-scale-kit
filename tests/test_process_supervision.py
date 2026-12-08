@@ -1006,4 +1006,4 @@ def test_terminating_site_ops_ends_every_azure_cli_tree_within_the_grace(thread,
     assert not _beats(heartbeat, within=1.5), "an Azure CLI process outlived Site Ops"
     if os.name != "nt":
         assert returncode == 128 + signal.SIGTERM, stderr
-        assert "Site Ops received SIGTERM and asked the operating system to end every Azure CLI call it was running." in stderr
+        assert stderr == ""

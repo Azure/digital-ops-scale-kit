@@ -23,7 +23,6 @@ import argparse
 import json
 import logging
 import os
-import select
 import signal
 import sys
 import threading
@@ -1536,46 +1535,47 @@ def _install_stop_handler(
 # A cancelled GitHub Actions step gets 2.5 seconds after SIGTERM, and
 # scripts/fleet_process.py waits 5 seconds, before they kill the process.
 _TERMINATION_WAIT_SECONDS = 1.5
-_TERMINATION_MESSAGE_SECONDS = 0.2
 
 
-def _write_error(message: bytes) -> None:
-    # No lock is taken here, since the thread a signal interrupted can hold the stream's.
+def _end_after_termination(signum: int) -> None:
+    """Stop every Azure CLI tree, then exit with 128 plus the signal number and no output."""
     try:
-        os.write(2, message)
-    except OSError:
-        pass
+        process_supervision.stop_every_tree(_TERMINATION_WAIT_SECONDS)
+    finally:
+        os._exit(128 + signum)
 
 
-def _write_termination_notice(message: bytes) -> None:
-    """Write `message` to stderr unless a full pipe would hold up the exit.
+class _TerminationWorker:
+    """Ends Site Ops for a termination that interrupted a start, on a thread started in advance.
 
-    Neither way takes a lock that the interrupted thread can hold, including
-    the one `threading.Thread.start` takes.
+    The handler then never starts a thread, which could fail and leave the
+    interrupted start's launcher running.
     """
-    if os.name != "nt":
+
+    def __init__(self) -> None:
+        self._signum: int | None = None
+        # A low-level lock, which a handler can release without taking any other lock.
+        self._wake = _thread.allocate_lock()
+        self._wake.acquire()
+        threading.Thread(target=self._run, name="siteops-termination", daemon=True).start()
+
+    def _run(self) -> None:
+        self._wake.acquire()
+        if self._signum is not None:
+            _end_after_termination(self._signum)
+
+    def end(self, signum: int) -> None:
+        self._signum = signum
+        self.close()
+
+    def close(self) -> None:
         try:
-            # A pipe reported writable takes a message this short whole, without blocking.
-            if select.select([], [2], [], _TERMINATION_MESSAGE_SECONDS)[1]:
-                _write_error(message)
-        except (OSError, ValueError):
+            self._wake.release()
+        except RuntimeError:
             pass
-        return
-    # Windows cannot wait for room in a pipe, so a thread writes and the exit waits for it briefly.
-    written = _thread.allocate_lock()
-    written.acquire()
 
-    def write() -> None:
-        try:
-            _write_error(message)
-        finally:
-            written.release()
 
-    try:
-        _thread.start_new_thread(write, ())
-    except RuntimeError:
-        return
-    written.acquire(timeout=_TERMINATION_MESSAGE_SECONDS)
+_TERMINATION_WORKER: _TerminationWorker | None = None
 
 
 def _install_termination_handler() -> Callable[[], None]:
@@ -1585,10 +1585,11 @@ def _install_termination_handler() -> Callable[[], None]:
     sent to Site Ops' process group does not reach it. The handler ends every
     tree, including those of calls on Site threads, then exits at once with
     status 128 plus the signal number, the status a shell reported when the
-    signal ended Site Ops, and writes no result. Writing the interrupted run
+    signal ended Site Ops, and writes nothing. Writing the interrupted run
     result would wait for calls in progress, which a supervisor's grace does
-    not allow. SIGINT keeps `_install_stop_handler`, and a signal that Site Ops
-    inherits as ignored stays ignored.
+    not allow. A thread started here ends Site Ops when the signal interrupts
+    the start of a call. SIGINT keeps `_install_stop_handler`, and a signal
+    that Site Ops inherits as ignored stays ignored.
 
     Like that handler it applies only on the main thread, so an embedded
     caller keeps its own disposition and can call
@@ -1597,6 +1598,12 @@ def _install_termination_handler() -> Callable[[], None]:
     """
     if threading.current_thread() is not threading.main_thread():
         return lambda: None
+    global _TERMINATION_WORKER
+    try:
+        worker: _TerminationWorker | None = _TerminationWorker()
+    except RuntimeError:  # pragma: no cover - no thread can start
+        worker = None
+    _TERMINATION_WORKER = worker
     previous = {}
     for name in ("SIGTERM", "SIGHUP"):
         signum = getattr(signal, name, None)
@@ -1609,42 +1616,25 @@ def _install_termination_handler() -> Callable[[], None]:
             pass
 
     def restore() -> None:
+        global _TERMINATION_WORKER
         for signum, disposition in previous.items():
             signal.signal(signum, disposition)
+        _TERMINATION_WORKER = None
+        if worker is not None:
+            worker.close()
 
     return restore
 
 
 def _terminate(signum: int, frame: FrameType | None) -> None:
-    def end() -> None:
-        ended = False
-        try:
-            ended = process_supervision.stop_every_tree(_TERMINATION_WAIT_SECONDS)
-        finally:
-            outcome = (
-                "asked the operating system to end every Azure CLI call it was running" if ended
-                else "could not confirm that every Azure CLI call it was running ended"
-            )
-            message = (
-                f"Site Ops received {signal.Signals(signum).name} and {outcome}. Work already "
-                "accepted by Azure is not cancelled. Inspect the Sites before retrying.\n"
-            ).encode("utf-8")
-            try:
-                _write_termination_notice(message)
-            finally:
-                os._exit(128 + signum)
-
-    if process_supervision.stop_after_start_on_this_thread():
-        # The signal interrupted this thread while it started a call. The start
-        # finishes, so its tree ends with the rest, and this thread then waits
-        # for the exit, so it cannot write a result first.
-        try:
-            threading.Thread(target=end, name="siteops-termination").start()
-            return
-        except RuntimeError:
-            # No thread can start, so the exit happens here, without that start.
-            pass
-    end()
+    worker = _TERMINATION_WORKER
+    if worker is not None and process_supervision.stop_after_start_on_this_thread():
+        # The signal interrupted this thread while it started a call. The worker
+        # ends Site Ops once that start finishes, so its tree ends with the rest,
+        # and this thread then waits for the exit, so it cannot write a result first.
+        worker.end(signum)
+        return
+    _end_after_termination(signum)
 
 
 def _require_interactive_deployment(args: argparse.Namespace) -> None:

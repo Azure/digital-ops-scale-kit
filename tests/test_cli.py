@@ -3793,6 +3793,13 @@ class TestTermination:
         monkeypatch.setattr(cli_module.os, "_exit", statuses.append)
         return statuses
 
+    @pytest.fixture
+    def handler(self):
+        # As `main` installs it before any call starts.
+        restore = cli_module._install_termination_handler()
+        yield
+        restore()
+
     def test_main_handles_termination_only_while_it_runs_and_keeps_sigint(self, monkeypatch):
         signals = [getattr(signal, name) for name in _TERMINATION_SIGNALS]
         previous = {signum: signal.getsignal(signum) for signum in [*signals, signal.SIGINT]}
@@ -3843,14 +3850,11 @@ class TestTermination:
 
         assert (here.kills, there.kills) == (1, 1)
         assert exits == [128 + signum]
-        assert capfd.readouterr().err == (
-            f"Site Ops received {name} and asked the operating system to end every Azure CLI call it was running. "
-            "Work already accepted by Azure is not cancelled. Inspect the Sites before retrying.\n"
-        )
+        assert capfd.readouterr() == ("", "")
         with pytest.raises(process_supervision.ProcessSupervisionError):
             process_supervision.process_tree()
 
-    def test_termination_says_when_it_could_not_confirm_every_end(self, trees, exits, capfd, monkeypatch):
+    def test_termination_exits_when_it_cannot_confirm_every_end(self, trees, exits, capfd, monkeypatch):
         monkeypatch.setattr(cli_module, "_TERMINATION_WAIT_SECONDS", 0.2)
         stuck = _Started()
         trees.admit(tree := SimpleNamespace(kill=lambda process: False))
@@ -3859,9 +3863,9 @@ class TestTermination:
         cli_module._terminate(signal.SIGTERM, None)
 
         assert exits == [128 + signal.SIGTERM]
-        assert "could not confirm that every Azure CLI call it was running ended" in capfd.readouterr().err
+        assert capfd.readouterr() == ("", "")
 
-    def test_termination_during_a_start_ends_that_tree_and_holds_the_thread(self, trees, exits):
+    def test_termination_during_a_start_ends_that_tree_and_holds_the_thread(self, trees, exits, handler):
         launcher = _Started()
         tree = _EndableTree()
         reached = []
@@ -3887,35 +3891,57 @@ class TestTermination:
             trees._released.set()
             starting.join(10)
 
-    def test_a_termination_that_cannot_start_its_thread_still_exits(self, trees, exits, monkeypatch):
-        trees.admit(_EndableTree())
+    def test_a_termination_during_a_start_ends_it_when_no_thread_can_start(
+        self, trees, exits, handler, monkeypatch,
+    ):
+        launcher = _Started()
+        tree = _EndableTree()
+        ended = []
+        monkeypatch.setattr(cli_module.os, "_exit", lambda status: ended.append((status, launcher.kills)))
+        # Long enough that an exit before the start finishes is not a matter of timing.
+        monkeypatch.setattr(cli_module, "_TERMINATION_WAIT_SECONDS", 10)
 
         class NoThreads(threading.Thread):
             def start(self):
                 raise RuntimeError("can't start new thread")
 
-        monkeypatch.setattr(cli_module, "threading", SimpleNamespace(**{**vars(threading), "Thread": NoThreads}))
-        monkeypatch.setattr(cli_module, "_TERMINATION_WAIT_SECONDS", 0.2)
-        cli_module._terminate(signal.SIGTERM, None)
-        # It cannot wait for its own start, so it exits without it rather than hold this thread.
-        assert exits == [128 + signal.SIGTERM]
+        def start():
+            trees.admit(tree)
+            # From here on, no thread can start.
+            monkeypatch.setattr(cli_module, "threading", SimpleNamespace(**{**vars(threading), "Thread": NoThreads}))
+            monkeypatch.setattr(cli_module, "_thread", SimpleNamespace(allocate_lock=_thread.allocate_lock))
+            cli_module._terminate(signal.SIGTERM, None)
+            trees.enter(tree, launcher)
+
+        starting = threading.Thread(target=start, daemon=True)
+        starting.start()
+        try:
+            waited = time.monotonic() + 20
+            while not ended and time.monotonic() < waited:
+                time.sleep(0.01)
+            # Site Ops exits only after the start it interrupted is ended.
+            assert ended == [(128 + signal.SIGTERM, 1)]
+        finally:
+            trees._released.set()
+            starting.join(20)
 
     def test_a_termination_during_a_start_writes_no_result(self):
         site_ops = r"""
-import os, signal, sys, time
+import signal, sys, time
 from siteops import cli, process_supervision
 
 cli._install_termination_handler()
+stop_every_tree = process_supervision.stop_every_tree
 
 
-def slow_notice(message):
-    # A slow stderr: the exit comes well after the call ends.
+def slow_stop(wait):
+    ended = stop_every_tree(wait)
+    # A slow end: the exit comes well after the call ends.
     time.sleep(0.5)
-    os.write(2, message)
+    return ended
 
 
-cli._write_error = slow_notice
-cli._TERMINATION_MESSAGE_SECONDS = 1.0
+process_supervision.stop_every_tree = slow_stop
 start = process_supervision.subprocess.Popen
 
 
@@ -3937,38 +3963,10 @@ print("result: written", flush=True)
         completed = subprocess.run(
             [sys.executable, "-c", site_ops], stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
         )
-        assert completed.stdout == b"", completed.stderr
+        assert (completed.stdout, completed.stderr) == (b"", b"")
         assert completed.returncode == 128 + signal.SIGTERM
-        assert b"Site Ops received SIGTERM" in completed.stderr
 
-    def test_termination_exits_while_a_full_stderr_blocks_its_message(self, trees, exits, monkeypatch):
-        released = threading.Event()
-        written = []
-
-        def blocked(message):
-            written.append(message)
-            released.wait(30)
-
-        monkeypatch.setattr(cli_module, "_write_error", blocked)
-        # A full pipe: POSIX finds no room within the wait, and a Windows write blocks.
-        monkeypatch.setattr(
-            cli_module.select, "select", lambda _read, _write, _error, wait: (time.sleep(wait), ([], [], []))[1],
-        )
-        ending = threading.Thread(target=cli_module._terminate, args=(signal.SIGTERM, None), daemon=True)
-        started = time.monotonic()
-        ending.start()
-        try:
-            ending.join(5)
-            assert exits == [128 + signal.SIGTERM]
-            assert time.monotonic() - started < 5
-            assert bool(written) is (os.name == "nt")
-        finally:
-            released.set()
-            ending.join(10)
-
-    def test_termination_writes_its_notice_while_the_interrupted_thread_starts_a_thread(
-        self, trees, exits, capfd,
-    ):
+    def test_termination_exits_while_the_interrupted_thread_starts_a_thread(self, trees, exits, handler):
         finished = threading.Event()
 
         def terminate():
@@ -3984,7 +3982,6 @@ print("result: written", flush=True)
         finished.wait(10)
         assert completed
         assert exits == [128 + signal.SIGTERM]
-        assert "Site Ops received SIGTERM" in capfd.readouterr().err
 
     @pytest.mark.parametrize("name", _TERMINATION_SIGNALS)
     def test_a_termination_signal_the_caller_ignores_stays_ignored(self, name):
