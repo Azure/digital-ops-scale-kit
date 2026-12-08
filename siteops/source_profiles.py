@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import shutil
-import tempfile
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -308,7 +308,8 @@ def _replace_source(name: str, source: str, policy_file: Path, root_file: Path) 
     current = root / name
     check_cache_ancestors(current)
     check_private_node(current, directory=True)
-    holding = Path(tempfile.mkdtemp(prefix=f".renew-{name}-", dir=root.parent))
+    holding = root.parent / f".renew-{name}-{uuid.uuid4().hex}"
+    make_private_directory(holding)
     try:
         check_private_node(holding, directory=True)
         fresh, previous = holding / "new", holding / "previous"

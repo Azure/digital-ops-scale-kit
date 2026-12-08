@@ -147,6 +147,7 @@ Exit codes follow the outcome:
 | `0` | The run succeeded or every operation was skipped |
 | `1` | Any operation failed, was left incomplete, was unconfirmed, or preparation was invalid |
 | `130` | The run was interrupted, whatever the observed operations achieved |
+| `143`, `129` | SIGTERM or SIGHUP ended the run, which writes no result. See [Interrupt a run](#interrupt-a-run) |
 
 A run where every operation was skipped is a legitimate success. The summary
 says so explicitly rather than implying that work was performed.
@@ -381,6 +382,25 @@ Work whose outcome was not observed is reported as
 
 An interrupted execution prints its final result and exits `130`, with
 `summary.interrupted` set to `true`.
+
+A request to terminate does not wait. When a CI runner, a supervisor or a
+closed terminal sends SIGTERM or SIGHUP, Site Ops asks the operating system to
+end every Azure CLI call it is running, including calls on other Sites, and
+exits at once with `128` plus the signal number, such as `143` for SIGTERM,
+without a result. On Windows, ending the Site Ops process ends its Azure CLI
+calls with it. Azure work already accepted is not cancelled, so inspect the
+Sites before retrying.
+A signal that Site Ops starts with ignored stays ignored, so a run under
+`nohup` continues when its terminal closes.
+
+Ending an Azure CLI call ends the processes Site Ops supervises for it. On
+Windows that is every process the call started. If Site Ops itself is ended at
+once between starting a call and placing it in its job, the call's first
+process can remain, suspended, without running. On Linux and macOS it is every
+process in the call's process group, so a process that moves itself to another
+group or session is outside it. On macOS, which is not a supported operator
+platform, Python cannot see that a process exited without releasing its ID, so
+a stop can in rare cases signal a new group that took that ID.
 
 ## Preparation failures
 

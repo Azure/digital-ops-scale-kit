@@ -50,6 +50,7 @@ from siteops.planning import PlanProjection
 from siteops.reporting import serialize_run_json
 from siteops.results import RunStatus, SiteStatus
 from tests.process_doubles import StubbornProcess
+from tests.process_doubles import supervised_process_doubles as supervised_process_doubles
 
 SUBSCRIPTION = "00000000-0000-0000-0000-000000000000"
 ROOT = Path(__file__).resolve().parents[1]
@@ -169,6 +170,7 @@ class _ProviderProcesses:
         self.calls = []
         self._answer = answer
         monkeypatch.setattr("siteops.executor.subprocess.run", self)
+        monkeypatch.setattr("siteops.process_supervision.run_text", self)
 
     def __call__(self, argv, **_options):
         words = list(argv[1:])

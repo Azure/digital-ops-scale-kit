@@ -40,6 +40,7 @@ from siteops.artifacts import (
     relative_artifact_path,
     require_node,
 )
+from siteops.cache_filesystem import create_private_file, make_private_directory
 from siteops.compilation import (
     ConfigurationDiscovery,
     DependencyCoverage,
@@ -1188,7 +1189,7 @@ def extract_package(path: Path, expected_sha256: str, destination: Path) -> Pack
 
     The caller owns provenance verification and atomic cache publication.
     Failure removes only files and directories created by this operation.
-    Windows access controls are inherited from the caller's staging parent.
+    New files and directories are private to the current user, as the cache requires.
     """
     created_files: list[Path] = []
     created_directories: list[Path] = []
@@ -1197,7 +1198,7 @@ def extract_package(path: Path, expected_sha256: str, destination: Path) -> Pack
     try:
         with _open_package(path, expected_sha256) as (archive, inspection, raw):
             require_node(destination.parent, directory=True)
-            destination.mkdir(mode=0o700)
+            make_private_directory(destination)
             created_directories.append(destination)
             root = destination.resolve()
             directories: set[Path] = {root}
@@ -1211,17 +1212,14 @@ def extract_package(path: Path, expected_sha256: str, destination: Path) -> Pack
                 for component in parts[:-1]:
                     parent /= component
                     if parent not in directories:
-                        parent.mkdir(mode=0o700)
+                        make_private_directory(parent)
                         created_directories.append(parent)
                         directories.add(parent)
                     require_node(parent, directory=True)
                     if parent.resolve(strict=True) != parent:
                         raise ArtifactError("Package extraction encountered a filesystem alias.")
                 target = parent / parts[-1]
-                descriptor = os.open(
-                    target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
-                    0o600,
-                )
+                descriptor = create_private_file(target, os.O_WRONLY)
                 created_files.append(target)
                 with os.fdopen(descriptor, "wb") as output:
                     _copy_member(archive, entry, output)

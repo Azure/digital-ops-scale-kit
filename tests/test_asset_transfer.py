@@ -21,12 +21,14 @@ from urllib.parse import urlsplit
 import pytest
 
 from siteops import _http_asset_worker as worker
+from siteops import _private_nodes
 from siteops import asset_transfer as transfer
 from siteops.artifacts import ArtifactError
 from siteops.cache_filesystem import check_private_node, make_private_directory
 from siteops.workspace_source import MAX_SOURCE_ARTIFACT_BYTES, ArtifactIdentity
 from tests.process_doubles import StubbornProcess
 from tests.shell_helpers import required_openssl
+from tests.windows_security import owner_and_access, private_to
 
 BODY = b"raise AssertionError('Downloaded content is data, not a local script.')\n"
 IDENTITY = ArtifactIdentity("content.zip", len(BODY), hashlib.sha256(BODY).hexdigest())
@@ -152,6 +154,8 @@ def test_worker_streams_exact_opaque_bytes(opener, tmp_path, fields):
     ]
     if os.name != "nt":
         assert target.stat().st_mode & 0o777 == 0o600
+    else:
+        assert owner_and_access(target) == private_to(_private_nodes.current_sid(), directory=False)
 
 
 @pytest.mark.parametrize("body", [BODY[:-1], BODY + b"x", b"x" * len(BODY)])
@@ -514,6 +518,10 @@ def test_native_transfer_is_private_opaque_and_independent_of_workspace_imports(
         assert asset.read_bytes() == BODY
         check_private_node(asset.parent, directory=True)
         check_private_node(asset, directory=False)
+        if os.name == "nt":
+            # The isolated worker and Site Ops each name the current user as the owner.
+            for path in (asset, asset.parent / "request.json"):
+                assert owner_and_access(path) == private_to(_private_nodes.current_sid(), directory=False)
         saved = asset
     assert not saved.parent.exists()
     assert list(private_parent.iterdir()) == [sentinel]

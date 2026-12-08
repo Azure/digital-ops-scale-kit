@@ -1,6 +1,10 @@
-"""Exercise the CI summary against JUnit failure, error and success records."""
+"""Exercise the CI summary and the skipped test check against JUnit records."""
 
+import importlib.util
+import subprocess
+import sys
 from pathlib import Path
+from xml.sax.saxutils import quoteattr
 
 import pytest
 
@@ -60,3 +64,171 @@ def test_summary_preserves_success_and_skip_counts(render_summary):
 
 def test_summary_reports_missing_results(render_summary):
     assert "No test results found." in render_summary(None)
+
+
+def _guard():
+    spec = importlib.util.spec_from_file_location("check_skipped_tests", ROOT / "scripts" / "check-skipped-tests.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _junit(path, *cases):
+    """Write JUnit with (classname, name, outcome) cases, where outcome is ran, skipped or xfail."""
+    body = []
+    for classname, name, outcome in cases:
+        child = {
+            "ran": "",
+            "skipped": '<skipped type="pytest.skip" message="any reason" />',
+            "xfail": '<skipped type="pytest.xfail" message="expected" />',
+        }[outcome]
+        body.append(f"<testcase classname={quoteattr(classname)} name={quoteattr(name)}>{child}</testcase>")
+    path.write_text("<testsuites><testsuite>" + "".join(body) + "</testsuite></testsuites>", encoding="utf-8")
+    return path
+
+
+def _check(tmp_path, linux, windows, allowed=None, monkeypatch=None, capsys=None):
+    guard = _guard()
+    if allowed is not None:
+        guard.ALLOWED = allowed
+    code = guard.main([
+        "--linux", str(_junit(tmp_path / "linux.xml", *linux)),
+        "--windows", str(_junit(tmp_path / "windows-a.xml", *windows[:1])), str(_junit(tmp_path / "windows-b.xml", *windows[1:])),
+    ])
+    return code, capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("windows", "passes"), [
+    pytest.param([("tests.test_a", "test_native[x]", "ran")], True, id="ran"),
+    pytest.param([("tests.test_a", "test_native[x]", "xfail")], True, id="expected-failure-ran"),
+    pytest.param([("tests.test_a", "test_native[x]", "skipped")], False, id="skipped-on-both"),
+    pytest.param([("tests.test_a", "test_other", "ran")], False, id="not-selected"),
+    pytest.param([("tests.test_a.TestNative", "test_native[x]", "ran")], False, id="other-class"),
+])
+def test_every_linux_skip_must_run_on_windows(tmp_path, capsys, monkeypatch, windows, passes):
+    linux = [("tests.test_a", "test_native[x]", "skipped"), ("tests.test_a", "test_common", "ran")]
+    code, out = _check(tmp_path, linux, [*windows, ("tests.test_b", "test_unrelated", "ran")], {}, capsys=capsys)
+    assert (code == 0) is passes
+    assert ("  - tests.test_a::test_native[x]" in out) is not passes
+
+
+def test_a_linux_expected_failure_is_not_a_skip(tmp_path, capsys):
+    code, _ = _check(tmp_path, [("tests.test_a", "test_known", "xfail")], [("tests.test_b", "test_b", "ran")], {},
+                     capsys=capsys)
+    assert code == 0
+
+
+def _pytest_junit(root, files):
+    """Run pytest on test files and return its JUnit results, as a CI job records them."""
+    (root / "tests").mkdir(parents=True)
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    for name, source in files.items():
+        (root / "tests" / name).write_text(source, encoding="utf-8")
+    results = root / "results.xml"
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "tests", "-q", "-c", "pytest.ini", "--rootdir", ".", "-p", "no:cacheprovider",
+         f"--junitxml={results}"],
+        cwd=root, capture_output=True, text=True, timeout=120,
+    )
+    return results
+
+
+SKIPPED_TEST = "import pytest\n\n@pytest.mark.skip(reason='Linux')\ndef test_native():\n    pass\n"
+
+
+@pytest.mark.parametrize(("windows", "passes"), [
+    pytest.param("def test_native():\n    pass\n", True, id="ran"),
+    pytest.param("import pytest\n\n@pytest.mark.xfail(reason='known')\ndef test_native():\n    assert False\n",
+                 True, id="expected-failure-ran"),
+    pytest.param("import pytest\n\n@pytest.mark.xfail(run=False, reason='never')\ndef test_native():\n    pass\n",
+                 False, id="expected-failure-never-ran"),
+])
+def test_only_a_windows_test_that_executed_covers_a_linux_skip(tmp_path, capsys, windows, passes):
+    guard = _guard()
+    guard.ALLOWED = {}
+    linux = _pytest_junit(tmp_path / "linux", {"test_native.py": SKIPPED_TEST})
+    windows = _pytest_junit(tmp_path / "windows", {"test_native.py": windows})
+    assert guard.main(["--linux", str(linux), "--windows", str(windows)]) == (0 if passes else 1)
+    assert ("  - tests.test_native::test_native" in capsys.readouterr().out) is not passes
+
+
+def test_a_module_skipped_at_collection_fails_even_when_windows_runs_its_tests(tmp_path, capsys):
+    guard = _guard()
+    guard.ALLOWED = {}
+    tests = "def test_one():\n    pass\n\ndef test_two():\n    pass\n"
+    skipped = "import pytest\npytest.skip('Linux', allow_module_level=True)\n\n" + tests
+    linux = _pytest_junit(tmp_path / "linux", {"test_module.py": skipped, "test_other.py": SKIPPED_TEST})
+    windows = _pytest_junit(tmp_path / "windows", {"test_module.py": tests, "test_other.py": "def test_native():\n    pass\n"})
+    assert guard.main(["--linux", str(linux), "--windows", str(windows)]) == 1
+    out = capsys.readouterr().out
+    assert "skipped each module below at collection" in out and "  - tests.test_module" in out
+    assert "tests.test_other" not in out
+    guard.ALLOWED = {"tests.test_module": "Reason."}
+    assert guard.main(["--linux", str(linux), "--windows", str(windows)]) == 0
+
+
+def test_an_allowed_test_passes_until_its_reason_no_longer_holds(tmp_path, capsys):
+    test = ("tests.test_a", "test_needs_root", "skipped")
+    allowed = {"tests.test_a::test_needs_root": "Needs root."}
+    code, out = _check(tmp_path, [test], [("tests.test_b", "test_b", "ran")], allowed, capsys=capsys)
+    assert code == 0 and "tests.test_a::test_needs_root: Needs root." in out
+    # Linux runs it now, or Windows does, so the entry must go.
+    for linux, windows in (
+        ([("tests.test_a", "test_needs_root", "ran")], [("tests.test_b", "test_b", "ran")]),
+        ([test], [("tests.test_a", "test_needs_root", "ran")]),
+    ):
+        code, out = _check(tmp_path, linux, windows, allowed, capsys=capsys)
+        assert code == 1 and "Remove each entry below from ALLOWED" in out
+        assert "  - tests.test_a::test_needs_root" in out
+
+
+def test_every_allowed_test_names_its_reason():
+    assert all(isinstance(reason, str) and reason.endswith(".") for reason in _guard().ALLOWED.values())
+
+
+@pytest.mark.parametrize("document", ["", "<testsuites />", "<testsuites"], ids=["empty", "no-tests", "malformed"])
+def test_missing_or_unreadable_results_fail_closed(tmp_path, capsys, document):
+    guard = _guard()
+    linux = tmp_path / "linux.xml"
+    linux.write_text(document, encoding="utf-8")
+    windows = _junit(tmp_path / "windows.xml", ("tests.test_a", "test_a", "ran"))
+    assert guard.main(["--linux", str(linux), "--windows", str(windows)]) == 1
+    assert capsys.readouterr().out.startswith("::error::")
+
+
+def test_a_test_name_never_starts_a_workflow_command(tmp_path, capsys):
+    for classname in ("", "tests.test_a"):
+        code, out = _check(tmp_path, [(classname, "::set-output name=x::y", "skipped")],
+                           [("tests.test_b", "test_b", "ran")], {}, capsys=capsys)
+        assert code == 1
+        commands = [line for line in out.splitlines() if line.startswith("::")]
+        assert commands and all(line.startswith("::error::") and "set-output" not in line for line in commands)
+
+
+def test_ci_compares_the_linux_skips_with_every_windows_test_step():
+    jobs = cached_safe_load((ROOT / ".github" / "workflows" / "ci.yaml").read_text(encoding="utf-8"))["jobs"]
+    windows = jobs["windows-bootstrap"]["steps"]
+    runs = [step for step in windows if "-m pytest" in step.get("run", "")]
+    assert len(runs) >= 3
+    for step in runs:
+        assert '--junitxml="$env:RUNNER_TEMP\\windows-test-results\\' in step["run"], step["name"]
+    upload = next(step for step in windows if step.get("name") == "Upload test results")
+    assert upload["with"]["path"] == "${{ runner.temp }}/windows-test-results/"
+    assert upload["with"]["name"] == "windows-test-results"
+    linux = next(step for step in jobs["test"]["steps"] if step.get("name") == "Upload test results")
+    assert linux["with"] | {} == {
+        "name": "linux-test-results", "path": "test-results.xml", "if-no-files-found": "error", "retention-days": 7,
+    }
+    assert "--junitxml=test-results.xml" in next(
+        step["run"] for step in jobs["test"]["steps"] if step.get("name") == "Run unit tests"
+    )
+    check = jobs["skipped-tests"]
+    assert check["needs"] == ["test", "windows-bootstrap"]
+    assert check["if"] == jobs["windows-bootstrap"]["if"]
+    assert check["permissions"] == {"contents": "read"}
+    script = check["steps"][-1]["run"]
+    assert "scripts/check-skipped-tests.py" in script
+    assert '--linux "$RUNNER_TEMP/linux-test-results/test-results.xml"' in script
+    assert '--windows "${windows[@]}"' in script
+    assert "skipped-tests" in jobs["overview"]["needs"]

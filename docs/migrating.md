@@ -218,6 +218,20 @@ exit codes do not change. If your automation fails on any diagnostic, check
 
 These need action only in uncommon cases.
 
+- `Run the installer as your own user, without sudo.`: the Linux bootstrap
+  now refuses to run as root through `sudo`, which would install Site Ops for
+  root with your settings. Run it as your own user. A root shell without `sudo`,
+  as in a container, still installs for root. On Windows an elevated
+  terminal still works, and the bootstrap says that it is elevated. See
+  [before you start](install-siteops.md#before-you-start).
+- `Cache paths need trusted ownership and access controls.`: on Windows,
+  Site Ops now makes you the owner of each cache, project and approved source
+  file it creates. In an elevated terminal, earlier releases left the
+  Administrators group as the owner, so the cache refused its own files and
+  `siteops source remove` refused the source. Delete a cache that such a run
+  left, `%LOCALAPPDATA%\siteops\cache` by default, and repeat the command. To
+  remove such a source, delete its directory under
+  `%LOCALAPPDATA%\siteops\sources`.
 - `Warning: new terminals run`: the PowerShell bootstrap now adds uv's
   command directory to your user PATH, and warns when another `siteops`
   would run first. Add `-NoModifyPath` to keep your saved PATH. See
@@ -974,7 +988,7 @@ Find text from the message in the first column, then follow the link.
 | `Microsoft's supported upgrade list for AIO release` | v1.0.0b8 | [Upgrade path check](#upgrade-path-check) |
 | `Secret Sync needs` | v1.0.0b8 | [Secret Sync prerequisites](#secret-sync-prerequisites) |
 | `AIO release 2512 is deprecated` or `AIO release 2602 is deprecated` | v1.0.0b8 | [AIO releases 2512 and 2602](#aio-releases-2512-and-2602) |
-| `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `The trusted-root snapshot must be JSON Lines`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `may have reached Azure` or `CPython 3.14.7 could not be downloaded.` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
+| `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `The trusted-root snapshot must be JSON Lines`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `may have reached Azure`, `CPython 3.14.7 could not be downloaded.`, `Run the installer as your own user, without sudo.` or `Cache paths need trusted ownership and access controls.` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `ModuleNotFoundError: No module named 'packaging'` or `Site Ops engine and template releases do not match.` | v1.0.0b7 | [Install the v1.0.0b7 engine](#install-the-v100b7-engine) |
 | `Azure CLI 2.70.0 or newer is required` or `A required local tool is unavailable` | v1.0.0b7 | [Azure CLI and local tools](#azure-cli-and-local-tools) |
 | `Noninteractive deployment requires --yes` | v1.0.0b7 | [Deployment confirmation](#deployment-confirmation) |

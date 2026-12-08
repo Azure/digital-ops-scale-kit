@@ -1,5 +1,6 @@
 """Native Windows admission for shared uv storage and prerequisite tools."""
 
+import base64
 import json
 import os
 import re
@@ -39,14 +40,14 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Requires native
 def _functions(*names):
     source = SCRIPT.read_text(encoding="utf-8")
     bodies = []
-    for name in dict.fromkeys(("Read-NodeAcl", *names)):
+    for name in dict.fromkeys(("Read-NodeAcl", "Invoke-Tool", "Get-SystemTool", *names)):
         found = re.search(rf"(?ms)^function {name}\([^\n]*\) \{{.*?^\}}", source)
         assert found, f"The production {name} helper is missing."
         bodies.append(found.group())
     return (
         "$ErrorActionPreference = 'Stop'\n"
-        "Import-Module (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Utility\\"
-        "Microsoft.PowerShell.Utility.psd1') -ErrorAction Stop\n"
+        "Import-Module \"$PSHOME\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1\"\n"
+        "Import-Module \"$PSHOME\\Modules\\Microsoft.PowerShell.Management\\Microsoft.PowerShell.Management.psd1\"\n"
         "function Fail([string]$message) { throw $message }\n" + "\n".join(bodies)
     )
 
@@ -55,7 +56,9 @@ def _runtime_functions(*names):
     source = SCRIPT.read_text(encoding="utf-8")
     helpers = tuple(
         name
-        for name in ("Get-ManagedPythonCandidates", "Require-PrivateRuntimeTree", "Get-RuntimeFailure")
+        for name in (
+            "Get-ManagedPythonCandidates", "Require-PrivateRuntimeTree", "Get-RuntimeFailure", "Read-PythonIdentity",
+        )
         if f"function {name}(" in source
     )
     return _functions(*names, *helpers)
@@ -212,6 +215,439 @@ def test_native_uv_invocation_isolates_policy_and_restores_caller_settings(
     assert value not in result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("fault", [None, "version", "enrollment"])
+def test_native_siteops_calls_run_without_the_callers_python_settings(tmp_path, fault):
+    source = SCRIPT.read_text(encoding="utf-8")
+    start = "    # The admitted command runs by its exact path, so this session's PATH stays unchanged.\n"
+    end = "    if ($assets -eq $download) {\n"
+    assert source.count(start) == 1 and source.count(end) == 1
+    block = start + source.split(start, 1)[1].split(end, 1)[0]
+    log = tmp_path / "siteops.log"
+    tool = tmp_path / "siteops.cmd"
+    # Records every Python, virtual environment and Conda setting that reaches the command.
+    tool.write_text(
+        "@echo off\n"
+        'set PYTHON>>"%TEST_LOG%" 2>nul\n'
+        'set VIRTUAL_ENV>>"%TEST_LOG%" 2>nul\n'
+        'set CONDA_PREFIX>>"%TEST_LOG%" 2>nul\n'
+        'echo call %*>>"%TEST_LOG%"\n'
+        'if "%~1"=="--version" (echo siteops %TEST_REPORTED%& exit /b 0)\n'
+        "exit /b %TEST_ENROLL_EXIT%\n",
+        encoding="ascii",
+    )
+    caller = {
+        "PYTHONPATH": str(tmp_path / "caller-path"),
+        "PYTHONHOME": str(tmp_path / "caller-home"),
+        "PYTHONSTARTUP": str(tmp_path / "caller-startup.py"),
+        "PythonSafePath": "1",
+        "VIRTUAL_ENV": str(tmp_path / "caller-venv"),
+        "CONDA_PREFIX": str(tmp_path / "caller-conda"),
+        "GH_TELEMETRY": "caller-choice",
+    }
+    wrapper = tmp_path / "siteops-calls.ps1"
+    wrapper.write_text(
+        _functions()
+        + r"""
+function Native([string]$Name) { throw 'The admitted command runs by its exact path.' }
+function Stage([string]$Message) { Write-Host $Message }
+function Save-CommandDirectory { throw 'The saved PATH must stay unchanged.' }
+function Write-PathSteps { }
+function Find-EarlierSiteOps { $null }
+$expectedCommand = $env:TEST_SITEOPS
+$commandDirectory = Split-Path -Parent $env:TEST_SITEOPS
+$version = '1.2.3'
+$NoModifyPath = $true
+$uv = 'unused'
+$EnrollSource = 'demo'
+$Repository = 'example/publisher'
+$callerPath = $env:PATH
+try {
+"""
+        + block
+        + r"""
+    Write-Host 'BLOCK_COMPLETED'
+} catch {
+    Write-Host "BLOCK_FAILED: $_"
+}
+foreach ($name in $env:TEST_NAMES.Split(',')) {
+    Write-Host "AFTER $name=$([Environment]::GetEnvironmentVariable($name))"
+}
+Write-Host "PATH_KEPT=$([string]::Equals($env:PATH, $callerPath, [StringComparison]::Ordinal))"
+""",
+        encoding="utf-8",
+    )
+    environment = {
+        key: item for key, item in os.environ.items()
+        if not key.upper().startswith(("PYTHON", "UV_")) and key.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}
+    }
+    environment.update(caller)
+    environment.update({
+        "TEST_SITEOPS": str(tool),
+        "TEST_LOG": str(log),
+        "TEST_REPORTED": "9.9.9" if fault == "version" else "1.2.3",
+        "TEST_ENROLL_EXIT": "3" if fault == "enrollment" else "0",
+        "TEST_NAMES": ",".join(caller),
+    })
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)],
+        env=environment, cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = log.read_text(encoding="ascii").splitlines()
+    enroll = "call source enroll demo --source github:example/publisher"
+    assert calls == (["call --version"] if fault == "version" else ["call --version", enroll])
+    expected = {
+        None: "BLOCK_COMPLETED",
+        "version": "BLOCK_FAILED: The exposed siteops command does not match the selected build.",
+        "enrollment": "BLOCK_FAILED: The approved source could not be enrolled.",
+    }[fault]
+    assert expected in result.stdout, result.stdout + result.stderr
+    # The caller's own session keeps every setting, including after a failure.
+    assert [line for line in result.stdout.splitlines() if line.startswith("AFTER ")] == [
+        f"AFTER {name}={value}" for name, value in caller.items()
+    ]
+    assert "PATH_KEPT=True" in result.stdout
+
+
+def _session_changes():
+    """Each process environment or console encoding change in the bootstrap, with its guard."""
+    inspector = r"""
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:TEST_SCRIPT, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'The bootstrap does not parse.' }
+$changes = $ast.FindAll({
+    param($node)
+    ($node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+        $node.Member.Extent.Text -ceq 'SetEnvironmentVariable') -or
+    ($node -is [Management.Automation.Language.AssignmentStatementAst] -and
+        ($node.Left.Extent.Text -match '^\$env:' -or $node.Left.Extent.Text -ceq '[Console]::OutputEncoding'))
+}, $true)
+@($changes | ForEach-Object {
+    $function = $null; $guarded = $false; $child = $_; $parent = $_.Parent
+    while ($parent) {
+        if ($parent -is [Management.Automation.Language.TryStatementAst] -and $parent.Finally -and
+            ($child -eq $parent.Body -or $child -eq $parent.Finally)) { $guarded = $true }
+        if (-not $function -and $parent -is [Management.Automation.Language.FunctionDefinitionAst]) {
+            $function = $parent.Name
+        }
+        $child = $parent; $parent = $parent.Parent
+    }
+    [pscustomobject]@{ text = $_.Extent.Text; function = $function; guarded = $guarded }
+}) | ConvertTo-Json -Compress
+"""
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", inspector],
+        env={**os.environ, "TEST_SCRIPT": str(SCRIPT)}, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(result.stdout)
+
+
+def test_native_session_changes_happen_only_inside_a_restoring_try():
+    changes = _session_changes()
+    # One runner owns every tool setting. The run's private temporary directory is the only other change.
+    assert {change["function"] for change in changes} == {"Invoke-Tool", "Install-SiteOps"}
+    temporary = [change["text"] for change in changes if change["function"] == "Install-SiteOps"]
+    assert temporary and all(text.startswith("$env:T") for text in temporary)
+    # A change before the try would stay if the pipeline stopped there.
+    assert [change["text"] for change in changes if not change["guarded"]] == []
+
+
+def test_native_stopped_tool_gives_back_every_setting(tmp_path):
+    marker = tmp_path / "started"
+    wrapper = tmp_path / "stop.ps1"
+    wrapper.write_text(
+        r"""
+$legacy = $null
+try { [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(437); $legacy = 437 } catch [IO.IOException] { }
+$run = [powershell]::Create()
+[void]$run.AddScript($env:TEST_FUNCTIONS + @'
+
+Invoke-Tool -ClearUv -KeepUv @('UV_TOOL_DIR') -Set @{ GH_TELEMETRY = 'false' } -Utf8 {
+    $seen = @($env:PYTHONPATH, $env:UV_INDEX, $env:UV_TOOL_DIR, $env:GH_TELEMETRY, [Console]::OutputEncoding.CodePage)
+    [IO.File]::WriteAllText($env:TEST_MARKER, ($seen -join '|'))
+    Start-Sleep -Seconds 60
+}
+'@)
+$pending = $run.BeginInvoke()
+$deadline = [DateTime]::UtcNow.AddSeconds(30)
+while (-not (Test-Path -LiteralPath $env:TEST_MARKER) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+Start-Sleep -Milliseconds 200
+$run.Stop()
+Write-Host "INSIDE=$([IO.File]::ReadAllText($env:TEST_MARKER))"
+foreach ($name in 'PYTHONPATH', 'UV_INDEX', 'UV_TOOL_DIR', 'GH_TELEMETRY') {
+    Write-Host "AFTER $name=$([Environment]::GetEnvironmentVariable($name))"
+}
+if ($legacy) { Write-Host "ENCODING=$([Console]::OutputEncoding.CodePage)" }
+""",
+        encoding="utf-8",
+    )
+    result = _run(
+        wrapper, tmp_path,
+        TEST_FUNCTIONS=_functions(), TEST_MARKER=marker,
+        PYTHONPATH=tmp_path / "caller", UV_INDEX="https://caller.example.invalid/simple",
+        UV_TOOL_DIR=tmp_path / "tools", GH_TELEMETRY="caller-choice",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    inside = re.search(r"INSIDE=(.*)", result.stdout).group(1).strip()
+    assert inside.startswith(f"||{tmp_path / 'tools'}|false|"), inside
+    assert [line for line in result.stdout.splitlines() if line.startswith("AFTER ")] == [
+        f"AFTER PYTHONPATH={tmp_path / 'caller'}",
+        "AFTER UV_INDEX=https://caller.example.invalid/simple",
+        f"AFTER UV_TOOL_DIR={tmp_path / 'tools'}",
+        "AFTER GH_TELEMETRY=caller-choice",
+    ]
+    if "ENCODING=" in result.stdout:
+        assert inside.endswith("|65001") and "ENCODING=437" in result.stdout
+
+
+# A directory name that a legacy console code page cannot represent.
+UNICODE_NAME = "Zo\u00eb-\u4e2d"
+
+
+def test_native_uv_directories_are_read_as_utf8_and_the_console_is_restored(tmp_path):
+    reported = f"C:\\Users\\{UNICODE_NAME}\\AppData\\Roaming\\uv\\tools"
+    emitter = tmp_path / "emit.py"
+    emitter.write_text(
+        'import os, sys\nsys.stdout.buffer.write(os.environ["TEST_REPORTED"].encode("utf-8") + b"\\r\\n")\n',
+        encoding="utf-8",
+    )
+    tool = tmp_path / "uv.cmd"
+    tool.write_text(f'@"{getattr(sys, "_base_executable", sys.executable)}" "{emitter}" %*\n', encoding="ascii")
+    wrapper = tmp_path / "decode.ps1"
+    wrapper.write_text(
+        _functions("Invoke-Uv")
+        + r"""
+[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(437)
+try {
+    $directory = Invoke-Uv $env:TEST_UV @('tool', 'dir')
+    Write-Host "DECODED=$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($directory)))"
+    Write-Host "ENCODING=$([Console]::OutputEncoding.CodePage)"
+} finally { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
+""",
+        encoding="utf-8",
+    )
+    result = _run(wrapper, tmp_path, TEST_UV=tool, TEST_REPORTED=reported)
+    assert result.returncode == 0, result.stdout + result.stderr
+    decoded = re.search(r"DECODED=(\S*)", result.stdout).group(1)
+    assert base64.b64decode(decoded).decode("utf-8") == reported
+    assert "ENCODING=437" in result.stdout
+
+
+def test_native_python_identity_keeps_a_non_ascii_path(tmp_path):
+    base = Path(getattr(sys, "_base_executable", sys.executable))
+    link = tmp_path / UNICODE_NAME
+    created = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(base.parent)],
+                             capture_output=True, text=True, timeout=30)
+    assert created.returncode == 0, created.stdout + created.stderr
+    python = link / base.name
+    wrapper = tmp_path / "identity.ps1"
+    wrapper.write_text(
+        _functions("Read-PythonIdentity")
+        + r"""
+[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(437)
+try {
+    $identity = Read-PythonIdentity $env:TEST_PYTHON
+    Write-Host "IDENTITY=$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$identity)))"
+} finally { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
+""",
+        encoding="utf-8",
+    )
+    try:
+        result = _run(wrapper, tmp_path, TEST_PYTHON=python)
+    finally:
+        os.rmdir(link)
+    assert result.returncode == 0, result.stdout + result.stderr
+    identity = base64.b64decode(re.search(r"IDENTITY=(\S*)", result.stdout).group(1)).decode("utf-8")
+    version = " ".join(map(str, sys.version_info[:3]))
+    assert identity == f"cpython {version} True {python}"
+
+
+@pytest.mark.parametrize("shell", ["powershell.exe", "pwsh"])
+@pytest.mark.parametrize("entry", ["dot-source", "invoke-expression"])
+def test_native_dot_sourcing_is_refused_before_any_change(tmp_path, shell, entry):
+    run = {
+        "dot-source": ". $env:TEST_SCRIPT -Release v1.0.0 -DryRun -Caller ci.yaml",
+        "invoke-expression": "Invoke-Expression ([IO.File]::ReadAllText($env:TEST_SCRIPT))",
+    }[entry]
+    probe = (
+        "$ErrorActionPreference = 'Continue'; $Release = 'mine'; $Repository = 'kept'; $DryRun = 'no'; "
+        f"try {{ {run} }} catch {{ Write-Host \"REFUSED: $_\" }}; "
+        # A refused run must not leave its parameters, or their validation, in the caller's scope.
+        "$Caller = 'any value'; "
+        "Write-Host \"PREFERENCE=$ErrorActionPreference\"; "
+        "Write-Host \"VALUES=$Release|$Repository|$DryRun|$Caller\"; "
+        "Write-Host \"DEFINED=$([bool](Get-Command Fail, Install-SiteOps -ErrorAction SilentlyContinue))\""
+    )
+    result = subprocess.run(
+        [_shell(shell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", probe],
+        env={**os.environ, "TEST_SCRIPT": str(SCRIPT)}, cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "REFUSED: Run siteops-bootstrap.ps1 in its own process" in result.stdout
+    assert "PREFERENCE=Continue" in result.stdout
+    assert "VALUES=mine|kept|no|any value" in result.stdout, result.stdout + result.stderr
+    assert "DEFINED=False" in result.stdout
+
+
+def _bound_entry(tmp_path):
+    """The bootstrap's own entry point, with an installation that reports its options and runs a tool."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    start = source.index("function Install-SiteOps {\n")
+    parameters = source.index("\n)\n", start) + len("\n)\n")
+    # The installation's last statement and the function close on consecutive lines.
+    end = source.index("\n}\n}\n", start) + len("\n}\n}\n")
+    entry = tmp_path / "siteops-bootstrap.ps1"
+    entry.write_text(
+        source[:parameters]
+        + "cmd.exe /d /c exit 7\n"
+        + "[IO.File]::WriteAllText($env:TEST_OUT, (ConvertTo-Json -Compress @{\n"
+        + "    Release = $Release; ContentRelease = $ContentRelease; Caller = $Caller\n"
+        + "    Yes = [bool]$Yes; DryRun = [bool]$DryRun\n"
+        + "}))\n}\n"
+        + source[end:],
+        encoding="utf-8",
+    )
+    return entry
+
+
+@pytest.mark.parametrize("shell", ["powershell.exe", "pwsh"])
+def test_native_options_bind_as_written_and_a_session_call_changes_nothing(tmp_path, shell):
+    entry, out = _bound_entry(tmp_path), tmp_path / "bound.json"
+    environment = {**os.environ, "TEST_ENTRY": str(entry), "TEST_OUT": str(out)}
+    probe = (
+        "$ErrorActionPreference = 'Continue'; cmd.exe /d /c exit 3; "
+        "$before = @(Get-Module | ForEach-Object Name) -join ','; "
+        "& $env:TEST_ENTRY -Release v1.0.0 -Yes:$false -DryRun:$true -Caller:ci.yaml; "
+        "$status = $LASTEXITCODE; $after = @(Get-Module | ForEach-Object Name) -join ','; "
+        "Write-Host \"STATUS=$status\"; "
+        "Write-Host \"MODULES_KEPT=$($before -ceq $after)\"; "
+        "Write-Host \"PREFERENCE=$ErrorActionPreference\""
+    )
+    result = subprocess.run(
+        [_shell(shell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", probe],
+        env=environment, cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    # -Yes:$false never means -Yes.
+    assert json.loads(out.read_text(encoding="utf-8")) == {
+        "Release": "v1.0.0", "ContentRelease": "", "Caller": "ci.yaml", "Yes": False, "DryRun": True,
+    }
+    for observed in ("STATUS=3", "MODULES_KEPT=True", "PREFERENCE=Continue"):
+        assert observed in result.stdout, result.stdout + result.stderr
+
+    def run_file(*arguments):
+        out.unlink(missing_ok=True)
+        return subprocess.run(
+            [_shell(shell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(entry), *arguments],
+            env=environment, cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+
+    completed = run_file("-Release", "v1.0.0", "-Yes:False")
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    bound = json.loads(out.read_text(encoding="utf-8"))
+    if shell == "pwsh":
+        assert (bound["Yes"], bound["ContentRelease"]) == (False, "")
+    else:
+        # Windows PowerShell -File drops the colon, so the value lands on a release option. The
+        # installation refuses both release options together before it changes anything.
+        assert bound["ContentRelease"] == "False"
+    refused = run_file("-Caller", "unknown")
+    assert refused.returncode == 1 and not out.exists(), refused.stdout + refused.stderr
+
+
+def test_native_colon_switch_values_never_install_without_consent(tmp_path):
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
+         "-Release", "v1.0.0", "-Yes:False"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 1
+    assert "Choose either -Release for an engine or -ContentRelease" in result.stdout + result.stderr
+
+
+def test_native_tool_run_gives_the_environment_back_when_the_console_goes_away(tmp_path):
+    # Without its console, Windows PowerShell cannot restore the output encoding, which must not
+    # keep the caller's Python settings away from the session.
+    out = tmp_path / "environment.txt"
+    wrapper = tmp_path / "console.ps1"
+    wrapper.write_text(
+        _functions()
+        + r"""
+Add-Type -Namespace Probe -Name Console -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool FreeConsole();'
+$env:PYTHONPATH = 'caller-path'
+try {
+    Invoke-Tool -Utf8 { [void][Probe.Console]::FreeConsole() }
+    $outcome = 'returned'
+} catch {
+    $outcome = 'failed'
+}
+[IO.File]::WriteAllText($env:TEST_OUT, "$outcome PYTHONPATH=$env:PYTHONPATH")
+""",
+        encoding="utf-8",
+    )
+    result = _run(wrapper, tmp_path, TEST_OUT=out)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert out.read_text(encoding="utf-8") == "returned PYTHONPATH=caller-path"
+
+
+def test_native_system_tools_come_from_the_windows_directory(tmp_path):
+    shadows = tmp_path / "shadows"
+    shadows.mkdir()
+    # Programs that ignore these arguments, placed where an earlier PATH entry would select them.
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    for name in ("curl.exe", "icacls.exe"):
+        shutil.copyfile(system / "hostname.exe", shadows / name)
+    wrapper = tmp_path / "system-tools.ps1"
+    wrapper.write_text(
+        _functions("Require-PrivateDataRoot", "Select-Curl")
+        + r"""
+$env:PATH = $env:TEST_SHADOWS + ';' + $env:PATH
+Write-Host "CURL=$(Select-Curl)"
+Require-PrivateDataRoot $env:TEST_DATA
+'DATA_ROOT_PROTECTED'
+""",
+        encoding="utf-8",
+    )
+    result = _run(wrapper, tmp_path, TEST_SHADOWS=shadows, TEST_DATA=tmp_path / "data")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"CURL={system / 'curl.exe'}".casefold() in result.stdout.casefold()
+    assert "DATA_ROOT_PROTECTED" in result.stdout
+
+
+@pytest.mark.parametrize("site", ["version", "verify", "discover"])
+def test_native_github_cli_alone_runs_without_telemetry(tmp_path, site):
+    log = tmp_path / "gh.log"
+    wrapper = tmp_path / "gh.ps1"
+    wrapper.write_text(
+        _functions("Require-PrivateExecutablePath", "Select-GitHubCli", "Verify-ReleaseAsset", "Find-SourceCommit")
+        + r"""
+function Native([string]$Name) { 'Test-Gh' }
+function Require-PrivateExecutablePath { }
+function Test-Gh {
+    [IO.File]::AppendAllText($env:TEST_LOG, "GH_TELEMETRY=$env:GH_TELEMETRY`n")
+    $global:LASTEXITCODE = 1
+    'gh version 2.95.0 (fixture)'
+}
+$gh = 'Test-Gh'
+$Repository = 'example/publisher'; $SourceRef = 'refs/heads/main'; $Caller = 'release.yaml'
+try {
+    switch ($env:TEST_SITE) {
+        'version' { $null = Select-GitHubCli }
+        'verify' { Verify-ReleaseAsset 'subject' ('c' * 40) $SourceRef $Caller 'signer.yaml' }
+        'discover' { $null = Find-SourceCommit 'subject' 'signer.yaml' }
+    }
+} catch { }
+Write-Host "AFTER GH_TELEMETRY=$env:GH_TELEMETRY"
+""",
+        encoding="utf-8",
+    )
+    result = _run(wrapper, tmp_path, TEST_LOG=log, TEST_SITE=site, GH_TELEMETRY="caller-choice")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == ["GH_TELEMETRY=false"]
+    assert "AFTER GH_TELEMETRY=caller-choice" in result.stdout
+
+
 def test_windows_install_uses_the_authenticated_helper_and_native_uv():
     source = SCRIPT.read_text(encoding="utf-8")
     assert "function Select-Uv(" in source
@@ -238,7 +674,7 @@ def test_windows_install_admits_storage_and_runtime_before_execution():
     runtime_selection = source.split("function Select-ManagedPython(", 1)[1].split("\n}\n", 1)[0]
     assert runtime_selection.index(
         "Require-PrivateRuntimeTree (Split-Path -Parent $python) $Directory $python"
-    ) < runtime_selection.index("& $python -I -S -B")
+    ) < runtime_selection.index("Read-PythonIdentity $python")
     assert "'python', 'list'" not in runtime_selection
     assert source.index(
         "Require-PrivateRuntimeTree $toolHome $toolDirectory"
@@ -740,6 +1176,7 @@ def test_native_uv_acquisition_uses_the_pinned_archive_without_other_downloads(t
 function Stage([string]$message) { }
 function Native([string]$name) { return $null }
 function ControlledCurl {
+    if ($args[0] -cne '-q') { throw 'A curl configuration file must not change the download.' }
     if ($args[-1] -cne 'https://github.com/astral-sh/uv/releases/download/0.12.20/uv-x86_64-pc-windows-msvc.zip') {
         throw 'Unexpected download target.'
     }
@@ -1679,7 +2116,8 @@ def test_native_staging_is_private_per_run_and_replaces_temporary_storage(tmp_pa
     prefix = "$staging = Join-Path $data 'install-staging'\n"
     # The staging setup ends where source discovery begins.
     setup = prefix + source.split(prefix, 1)[1].split("    if (-not $commitSupplied) {\n", 1)[0]
-    cleanup = "finally {\n" + source.split("\nfinally {\n", 1)[1]
+    # The cleanup ends where the installation function does.
+    cleanup = "finally {\n" + source.split("\nfinally {\n", 1)[1].split("\n}\n}\n", 1)[0] + "\n}\n"
     wrapper = tmp_path / "staging.ps1"
     wrapper.write_text(
         _functions("Require-PrivateDataRoot")

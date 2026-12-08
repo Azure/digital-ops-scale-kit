@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from siteops import process_supervision
 from siteops.compilation import (
     BicepCompilationOptions,
     BicepConfigurationIdentity,
@@ -1758,6 +1759,30 @@ def test_compiler_output_is_removed_after_a_timeout(tmp_path):
 
     assert isinstance(result, CompilationFailure)
     assert result.code is CompilationFailureCode.TIMEOUT
+    assert list(temp_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure", [
+    process_supervision.OutputLimitError("Azure CLI", "standard error", 64 * 1024 * 1024),
+    process_supervision.ProcessSupervisionError(
+        "Site Ops could not confirm that Azure CLI and every process it started stopped."
+    ),
+], ids=["output-limit", "unconfirmed-stop"])
+def test_a_compiler_call_that_could_not_finish_cleanly_is_a_typed_failure(tmp_path, failure):
+    source = _bicep_source(tmp_path)
+    temp_root = tmp_path / "engine-temp"
+    compiler = RecordingCompiler()
+
+    def fail():
+        raise failure
+
+    compiler.on_compile = fail
+
+    result = _session(tmp_path, compiler, temp_root).acquire(source)
+
+    assert isinstance(result, CompilationFailure)
+    assert result.code is CompilationFailureCode.FAILED
+    assert result.detail.endswith(f"could not be compiled: {failure}")
     assert list(temp_root.iterdir()) == []
 
 

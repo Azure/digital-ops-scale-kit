@@ -44,6 +44,16 @@ def _workflow() -> str:
     return WORKFLOW.read_text(encoding="utf-8")
 
 
+# The e2e job runs its steps only on the Ubuntu runner its workflow names, so a
+# test that runs one of those Bash steps runs on Linux. Git Bash on Windows
+# differs in process timing, signals and file handling.
+_E2E_RUNNER = cached_safe_load(_workflow())["jobs"]["e2e"]["runs-on"]
+ubuntu_e2e_step = pytest.mark.skipif(
+    sys.platform == "win32" and str(_E2E_RUNNER).startswith("ubuntu"),
+    reason=f"The e2e job runs this step only on {_E2E_RUNNER} runners.",
+)
+
+
 def _action() -> str:
     return ACTION.read_text(encoding="utf-8")
 
@@ -533,6 +543,8 @@ def test_windows_bootstrap_ci_requires_native_symlink_rejection_checks():
         (CI, "windows-bootstrap", "Install test dependencies"),
         (CI, "windows-bootstrap", "Prepare private test state"),
         (CI, "windows-bootstrap", "Windows bootstrap tests"),
+        (CI, "windows-bootstrap", "Windows engine tests"),
+        (CI, "windows-bootstrap", "Windows installation consumers"),
     ],
 )
 def test_windows_automated_launcher_steps_parse_in_native_powershell(
@@ -2356,6 +2368,7 @@ _SHORT_WAIT = {"DEPLOYMENT_WAIT_SECONDS": "3", "DEPLOYMENT_CHECK_SECONDS": "3"}
 _SHORT_CHECK = {"DEPLOYMENT_WAIT_SECONDS": "600", "DEPLOYMENT_CHECK_SECONDS": "3"}
 
 
+@ubuntu_e2e_step
 @pytest.mark.parametrize(("mode", "code", "budget"), [
     ("teardown-deploying", 1, _SHORT_WAIT),
     ("teardown-deployments-unreadable", 1, _SHORT_WAIT),
@@ -2386,6 +2399,7 @@ def test_persistent_teardown_lists_only_after_every_deployment_finishes(tmp_path
         assert sum(call.startswith("resource list") for call in calls) == 5
 
 
+@ubuntu_e2e_step
 @pytest.mark.parametrize("mode", ["teardown-success", "teardown-late", "teardown-deploying-then-done"])
 def test_each_teardown_listing_follows_a_deployment_check(tmp_path, mode):
     _teardown_snapshot(tmp_path)
@@ -2419,6 +2433,7 @@ def test_persistent_teardown_waits_out_the_visibility_window_after_a_stopped_ste
     assert any(call.startswith("resource delete") for call in calls) is stopped
 
 
+@ubuntu_e2e_step
 def test_the_deployment_wait_never_starts_a_poll_after_its_deadline(tmp_path):
     _teardown_snapshot(tmp_path)
     start = 1_000_000
@@ -2651,6 +2666,7 @@ def test_persistent_snapshot_keeps_identifiers_and_provider_errors_private(tmp_p
         )
 
 
+@ubuntu_e2e_step
 @pytest.mark.parametrize("mode", [
     "teardown-missing", "teardown-success", "teardown-failure", "teardown-unlisted",
     "teardown-clean-then-unlisted", "teardown-late",
@@ -3653,6 +3669,7 @@ esac
 """
 
 
+@ubuntu_e2e_step
 @pytest.mark.parametrize(("mode", "budget", "outcome"), [
     ("refused", "60", "::error::Ephemeral RG delete failed"),
     ("deleted", "5", "RG 'rg-e2e-42-1-site' is deleted."),
@@ -3684,6 +3701,7 @@ def test_ephemeral_teardown_confirms_the_group_is_gone(tmp_path, mode, budget, o
     }[mode]
 
 
+@ubuntu_e2e_step
 def test_ephemeral_teardown_never_starts_a_poll_after_its_deadline(tmp_path):
     install_doubles(tmp_path, {})
     write_executable(tmp_path / "bin" / "az", _EPHEMERAL_AZ_DOUBLE)
@@ -3796,6 +3814,7 @@ echo finished > "$RUNNER_TEMP/pytest-signal.txt"
 """
 
 
+@ubuntu_e2e_step
 @pytest.mark.parametrize("name", ["Run E2E integration tests", "Run upgrade-phase integration tests"])
 def test_pytest_stops_at_the_pre_teardown_deadline(tmp_path, name):
     (tmp_path / "bin").mkdir()
@@ -3843,6 +3862,7 @@ echo finished > "$RUNNER_TEMP/step-signal.txt"
 """
 
 
+@ubuntu_e2e_step
 @pytest.mark.parametrize(("step", "left", "code", "signal"), [
     (_INTERRUPTIBLE_STEP, LEAD, None, "interrupted"),
     ("false\necho unreachable\n", 60, 1, None),

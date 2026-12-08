@@ -25,6 +25,7 @@ from siteops.artifacts import ArtifactError, hash_file, load_artifact_json, open
 from siteops.cache_filesystem import (
     check_cache_ancestors,
     check_private_node,
+    create_private_file,
     make_private_directory,
 )
 from siteops.diagnostics import CLEANUP_INCOMPLETE, warn
@@ -95,9 +96,7 @@ def _stop_worker(process: subprocess.Popen[bytes]) -> None:
 def _run_worker(operation: Path, request: bytes, timeout: float) -> tuple[int, bytes]:
     deadline = time.monotonic() + timeout
     request_path = operation / "request.json"
-    descriptor = os.open(
-        request_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600,
-    )
+    descriptor = create_private_file(request_path, os.O_WRONLY)
     with os.fdopen(descriptor, "wb") as output:
         output.write(request)
     check_private_node(request_path, directory=False)

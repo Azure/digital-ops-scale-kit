@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
+from siteops import cli as cli_module
+from siteops import process_supervision
 from siteops.cli import (
     cmd_deploy,
     cmd_plan,
@@ -3750,6 +3753,157 @@ class TestCooperativeInterruption:
         assert isinstance(observed["event"], threading.Event)
         assert observed["exit_code"] == 130
         assert signal.getsignal(signal.SIGINT) is previous
+
+
+class _Started:
+    def __init__(self):
+        self.returncode, self.kills = None, 0
+
+    def poll(self):
+        return self.returncode
+
+
+class _EndableTree:
+    def kill(self, process):
+        process.kills += 1
+        process.returncode = -9
+        return True
+
+    @staticmethod
+    def launcher_exited(process):
+        return process.poll() is not None
+
+
+_TERMINATION_SIGNALS = [name for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
+
+
+class TestTermination:
+    """SIGTERM and SIGHUP end every Azure CLI tree, then Site Ops exits at once."""
+
+    @pytest.fixture
+    def trees(self, monkeypatch):
+        registry = process_supervision._Trees()
+        monkeypatch.setattr(process_supervision, "_TREES", registry)
+        return registry
+
+    @pytest.fixture
+    def exits(self, monkeypatch):
+        statuses = []
+        monkeypatch.setattr(cli_module.os, "_exit", statuses.append)
+        return statuses
+
+    def test_main_handles_termination_only_while_it_runs_and_keeps_sigint(self, monkeypatch):
+        signals = [getattr(signal, name) for name in _TERMINATION_SIGNALS]
+        previous = {signum: signal.getsignal(signum) for signum in [*signals, signal.SIGINT]}
+        observed = {}
+
+        def record():
+            observed.update({signum: signal.getsignal(signum) for signum in [*signals, signal.SIGINT]})
+
+        monkeypatch.setattr(cli_module, "_main", record)
+        main()
+
+        assert all(observed[signum] is cli_module._terminate for signum in signals)
+        assert observed[signal.SIGINT] is previous[signal.SIGINT]
+        assert {signum: signal.getsignal(signum) for signum in previous} == previous
+
+    def test_no_termination_handler_is_installed_off_the_main_thread(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        observed = {}
+
+        def install():
+            restore = cli_module._install_termination_handler()
+            observed["installed"] = signal.getsignal(signal.SIGTERM)
+            restore()
+
+        worker = threading.Thread(target=install)
+        worker.start()
+        worker.join()
+        assert observed["installed"] is previous
+
+    @pytest.mark.parametrize("name", _TERMINATION_SIGNALS)
+    def test_termination_ends_every_running_tree_then_exits_with_the_signal_status(
+        self, name, trees, exits, capfd,
+    ):
+        signum = getattr(signal, name)
+        here, there = _Started(), _Started()
+        trees.admit(here_tree := _EndableTree())
+        trees.enter(here_tree, here)
+
+        def start_on_a_site_thread():
+            trees.admit(there_tree := _EndableTree())
+            trees.enter(there_tree, there)
+
+        site = threading.Thread(target=start_on_a_site_thread)
+        site.start()
+        site.join()
+
+        cli_module._terminate(signum, None)
+
+        assert (here.kills, there.kills) == (1, 1)
+        assert exits == [128 + signum]
+        assert capfd.readouterr().err == (
+            f"Site Ops received {name} and asked the operating system to end every Azure CLI call it was running. "
+            "Work already accepted by Azure is not cancelled. Inspect the Sites before retrying.\n"
+        )
+        with pytest.raises(process_supervision.ProcessSupervisionError):
+            process_supervision.process_tree()
+
+    def test_termination_says_when_it_could_not_confirm_every_end(self, trees, exits, capfd, monkeypatch):
+        monkeypatch.setattr(cli_module, "_TERMINATION_WAIT_SECONDS", 0.2)
+        stuck = _Started()
+        trees.admit(tree := SimpleNamespace(kill=lambda process: False))
+        trees.enter(tree, stuck)
+
+        cli_module._terminate(signal.SIGTERM, None)
+
+        assert exits == [128 + signal.SIGTERM]
+        assert "could not confirm that every Azure CLI call it was running ended" in capfd.readouterr().err
+
+    def test_termination_during_a_start_on_this_thread_ends_that_tree_too(self, trees, exits):
+        launcher = _Started()
+        trees.admit(tree := _EndableTree())
+
+        cli_module._terminate(signal.SIGTERM, None)
+
+        # The handler returned, so the interrupted start can finish.
+        observed = (list(exits), launcher.kills)
+        # Found before the start finishes, while the handler's thread still waits for it.
+        ending = [thread for thread in threading.enumerate() if thread.name == "siteops-termination"]
+        trees.enter(tree, launcher)
+        for thread in ending:
+            thread.join(timeout=10)
+        assert observed == ([], 0)
+        assert len(ending) == 1 and not ending[0].is_alive()
+        assert (exits, launcher.kills) == ([128 + signal.SIGTERM], 1)
+
+    def test_termination_exits_while_a_full_stderr_blocks_its_message(self, trees, exits, monkeypatch):
+        released = threading.Event()
+        monkeypatch.setattr(cli_module, "_write_error", lambda _message: released.wait(30))
+        ending = threading.Thread(target=cli_module._terminate, args=(signal.SIGTERM, None), daemon=True)
+        started = time.monotonic()
+        ending.start()
+        try:
+            ending.join(5)
+            assert exits == [128 + signal.SIGTERM]
+            assert time.monotonic() - started < 5
+        finally:
+            released.set()
+            ending.join(10)
+
+    @pytest.mark.parametrize("name", _TERMINATION_SIGNALS)
+    def test_a_termination_signal_the_caller_ignores_stays_ignored(self, name):
+        signum = getattr(signal, name)
+        previous = signal.signal(signum, signal.SIG_IGN)
+        try:
+            restore = cli_module._install_termination_handler()
+            try:
+                assert signal.getsignal(signum) is signal.SIG_IGN
+            finally:
+                restore()
+            assert signal.getsignal(signum) is signal.SIG_IGN
+        finally:
+            signal.signal(signum, previous)
 
 
 class TestDocumentedInterruptBounds:

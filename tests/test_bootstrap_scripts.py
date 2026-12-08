@@ -218,6 +218,28 @@ def test_discovery_preview_reports_pinned_commit_without_writes(tmp_path, discov
     assert not writes
 
 
+ELEVATED_NOTICE = (
+    "Site Ops installation: This terminal is elevated. Site Ops installs for the current user and needs no "
+    "administrator rights."
+)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="The Windows lane runs native PowerShell 5.1.")
+@pytest.mark.parametrize("elevated", [False, True])
+def test_windows_preview_reports_an_elevated_terminal_and_continues(tmp_path, elevated):
+    source = (SCRIPTS / "siteops-bootstrap.ps1").read_text(encoding="utf-8")
+    anchor = "$curl = Select-Curl\n"
+    token = f"function Test-ElevatedToken {{ ${str(elevated).lower()} }}\n"
+    replies = [{"observations": [observation()], "exit": 0}] * 2
+    result, calls, writes = run_bootstrap(
+        tmp_path, "powershell", replies, dry_run=True, script_text=source.replace(anchor, token + anchor),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines().count(ELEVATED_NOTICE) == int(elevated)
+    assert "Preview only." in result.stdout
+    assert len(calls) == 2 and not writes
+
+
 def test_discovery_preview_refuses_missing_local_evidence_without_writes(tmp_path, discovery_shell):
     result, calls, writes = run_bootstrap(tmp_path, discovery_shell, [], dry_run=True, local=False)
     assert result.returncode != 0
@@ -489,6 +511,12 @@ def test_windows_local_discovery_uses_real_acl_and_reparse_admission(tmp_path, c
                 os.rmdir(path)
             else:
                 path.unlink()
+    if case == "piped":
+        # Script text without its file is how Invoke-Expression runs it in the caller's session.
+        assert result.returncode != 0
+        assert "not by dot-sourcing it or through Invoke-Expression" in result.stdout + result.stderr
+        assert not calls and not writes and not (tmp_path / "curl.log").exists()
+        return
     message = "The source discovery asset or proof is unavailable or oversized." if case.startswith("asset-") or (
         case in {"symlink", "foreign-owner", "dangling-asset", "dangling-proof", "subject-only", "proof-only"}
     ) else "The bootstrap script must use a trusted file location for source discovery."
@@ -569,15 +597,65 @@ def test_ubuntu_fixture_uses_a_pinned_acr_base_and_nonroot_python():
 def test_bash_bootstrap_gates_on_capability_without_elevation():
     bash = (SCRIPTS / "siteops-bootstrap.sh").read_text(encoding="utf-8")
     assert "getconf GNU_LIBC_VERSION" in bash
-    for removed in ("/etc/os-release", "VERSION_ID", "sudo", "apt-get", "--with-azure-cli"):
+    for removed in ("/etc/os-release", "VERSION_ID", "apt-get", "--with-azure-cli"):
         assert removed not in bash
+    # sudo appears only in the refusal of a run through it.
+    assert not re.search(r"(?m)^[^#]*\bsudo\s+\S", bash.replace('without sudo."', ""))
+
+
+def _bash_preamble(tmp_path: Path, euid: str) -> Path:
+    """The bootstrap with its effective user ID read from TEST_EUID, which Bash cannot fake."""
+    source = (SCRIPTS / "siteops-bootstrap.sh").read_text(encoding="utf-8")
+    assert source.count("if ((EUID == 0)) &&") == 1
+    script = tmp_path / "bootstrap.sh"
+    script.write_text(source.replace("if ((EUID == 0)) &&", f"if (({euid} == 0)) &&"), encoding="utf-8", newline="\n")
+    return script
+
+
+@pytest.mark.parametrize(("euid", "sudo_user", "refused"), [
+    ("0", "alice", True), ("0", "", False), ("1000", "alice", False),
+])
+def test_bash_bootstrap_refuses_a_run_through_sudo_before_anything_else(tmp_path, euid, sudo_user, refused):
+    script = _bash_preamble(tmp_path, euid)
+    environment = {key: value for key, value in os.environ.items() if key != "SUDO_USER"}
+    if sudo_user:
+        environment["SUDO_USER"] = sudo_user
+    result = subprocess.run(
+        [str(required_bash()), bash_path(script), "--unknown"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 1
+    refusal = "Site Ops installation failed: Run the installer as your own user, without sudo.\n"
+    assert (result.stderr == refusal) is refused, result.stderr
+    if not refused:
+        assert "Unknown installation option." in result.stderr
+
+
+@pytest.mark.parametrize("name", ["bash", "the-script-path"])
+def test_bash_bootstrap_refuses_to_be_sourced_before_changing_the_shell(tmp_path, name):
+    script = bash_path(SCRIPTS / "siteops-bootstrap.sh")
+    probe = f'umask 022; source "{script}" --release v1.0.0; echo "status=$? umask=$(umask) options=$-"'
+    # The caller chooses $0, which can even name the script itself.
+    zeroth = script if name == "the-script-path" else "bash"
+    result = subprocess.run(
+        [str(required_bash()), "-c", probe, zeroth], cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr == "Run siteops-bootstrap.sh with bash, not source.\n"
+    status = dict(item.split("=", 1) for item in result.stdout.split())
+    assert status["status"] == "1" and status["umask"] == "0022"
+    assert "e" not in status["options"] and "u" not in status["options"]
 
 
 def test_bootstraps_run_github_cli_without_telemetry():
     bash = (SCRIPTS / "siteops-bootstrap.sh").read_text(encoding="utf-8")
     assert bash.index("\nexport GH_TELEMETRY=false\n") < bash.index('gh_version="$(timeout')
     powershell = (SCRIPTS / "siteops-bootstrap.ps1").read_text(encoding="utf-8")
-    assert powershell.index("\n$env:GH_TELEMETRY = 'false'\n") < powershell.index("\n$gh = Select-GitHubCli\n")
+    # Only the gh calls get the setting, so the caller's session keeps its own.
+    calls = re.findall(r"(?m)^.*& \$(?:gh|path) .*$", powershell)
+    assert len(calls) == 3
+    assert powershell.count("Invoke-Tool -Set @{ GH_TELEMETRY = 'false' }") == 3
+    assert "$env:GH_TELEMETRY" not in powershell
 
 
 def test_bash_bootstrap_admits_private_data_root_before_retained_tool_use():
@@ -601,9 +679,11 @@ def test_windows_bootstrap_owns_new_data_root_before_private_acl_and_admission()
     create = powershell.split("function Require-PrivateDataRoot(", 1)[1].split(
         "function Require-PrivateExecutablePath(", 1,
     )[0].split("if (-not $exists)", 1)[1]
-    assert '& icacls.exe $Path /setowner "*$sid"' in create
-    assert create.index('& icacls.exe $Path /setowner "*$sid"') < create.index(
-        '& icacls.exe $Path /inheritance:r /grant:r "*${sid}:(OI)(CI)F"',
+    assert "$icacls = Get-SystemTool 'icacls.exe'" in create
+    assert "Join-Path ([Environment]::SystemDirectory) $Name" in powershell
+    assert '& $icacls $Path /setowner "*$sid"' in create
+    assert create.index('& $icacls $Path /setowner "*$sid"') < create.index(
+        '& $icacls $Path /inheritance:r /grant:r "*${sid}:(OI)(CI)F"',
     )
     assert "if (-not $owned) {" in create
     assert "Reject 'ROOT_DATA_OWNER'" in create
@@ -652,7 +732,7 @@ def test_windows_bootstrap_saves_the_command_directory_after_consent_and_verific
     call = "try { Save-CommandDirectory $uv $commandDirectory } catch { 'unchecked' }"
     inspection = "try { $earlier = Find-EarlierSiteOps $commandDirectory } catch {"
     assert lines.count(call) == 1
-    assert lines.index("$observed = & $siteops --version 2>$null") < lines.index(call)
+    assert lines.index("& $expectedCommand --version 2>$null") < lines.index(call)
     assert lines.index(call) < lines.index(inspection)
     # Only uv writes the saved PATH, and only the user's.
     for write in (
@@ -681,19 +761,18 @@ def test_windows_bootstrap_checks_managed_executables_before_running_them():
     )
     runtime = powershell.split("function Select-ManagedPython(", 1)[1].split("\n}\n", 1)[0]
     assert runtime.index("Require-PrivateRuntimeTree (Split-Path -Parent $python) $Directory $python") < (
-        runtime.index("& $python -I -S -B")
+        runtime.index("Read-PythonIdentity $python")
     )
     assert "python', 'list'" not in runtime
     assert powershell.index("Require-PrivateRuntimeTree $toolHome $toolDirectory") < powershell.index(
         "$installed = Check-Payload @($mode",
     )
-    assert powershell.index("Require-PrivateExecutablePath $expectedCommand $commandDirectory") < (
-        powershell.index("$siteops = Native 'siteops.exe'")
-    )
     assert "Join-Path $toolHome 'Scripts\\siteops.exe'" in powershell
     assert "$validatedTarget" not in powershell
+    # The admitted command runs by its exact path, never through a PATH lookup.
+    assert "Native 'siteops.exe'" not in powershell
     assert powershell.index("Require-PrivateExecutablePath $expectedCommand $commandDirectory") < (
-        powershell.index("& $siteops --version")
+        powershell.index("& $expectedCommand --version")
     )
 
 
@@ -748,7 +827,8 @@ def test_windows_lane_selects_every_native_windows_test():
         if step.get("name") == "Windows bootstrap tests"
     )
     paths = [f"tests/{name}" for name in re.findall(r"tests\\(test_\w+\.py)", run)]
-    assert paths == ["tests/test_bootstrap_scripts.py", "tests/test_uv_bootstrap_windows.py"]
+    lane = ["tests/test_bootstrap_scripts.py", "tests/test_uv_bootstrap_windows.py"]
+    assert paths[:2] == lane
     selected = _collected(*paths, "-k", re.search(r"-k '([^']+)'", run).group(1))
     # A test that names win32 needs the Windows lane, and so does the PowerShell side of discovery_shell.
     source = Path(__file__).read_text(encoding="utf-8")
@@ -768,8 +848,8 @@ def test_windows_lane_selects_every_native_windows_test():
             assert node.name == "discovery_shell", f"{node.name} needs a rule in this check."
     required = {
         item
-        for item in _collected(*paths)
-        if item.startswith(paths[1])
+        for item in _collected(*lane)
+        if item.startswith(lane[1])
         or item.split("::")[1].split("[")[0] in native
         or (item.split("::")[1].split("[")[0] in shells and "powershell" in item)
     }
@@ -802,7 +882,7 @@ def test_powershell_bootstrap_runs_in_tests_keep_the_user_path():
 def _windows_functions(*names: str) -> str:
     source = (SCRIPTS / "siteops-bootstrap.ps1").read_text(encoding="utf-8")
     bodies = []
-    for name in ("Read-NodeAcl", *names):
+    for name in dict.fromkeys(("Read-NodeAcl", "Get-SystemTool", *names)):
         body = re.search(rf"(?ms)^function {name}\([^\n]*\) \{{.*?^\}}", source)
         assert body, f"The Windows {name} helper is missing."
         bodies.append(body.group(0))
@@ -813,8 +893,8 @@ def _windows_private_root_wrapper(tmp_path: Path, setup: str = "") -> Path:
     wrapper = tmp_path / "check-data-root.ps1"
     wrapper.write_text(
         'function Fail([string]$message) { throw "Site Ops installation: $message" }\n'
-        + setup
         + _windows_functions("Require-PrivateDataRoot")
+        + setup
         + "$ErrorActionPreference = 'Stop'\n"
         "Require-PrivateDataRoot $env:TEST_DATA_ROOT\n"
         "'PRIVATE_ROOT_ACCEPTED'\n",
@@ -1257,12 +1337,14 @@ def test_windows_bootstrap_root_filesystem_errors_are_bounded(tmp_path, case, ca
         setup = f"function New-Item {{ throw '{marker}' }}\n"
     elif case == "owner-error":
         setup = (
-            f"function icacls.exe {{ Write-Error '{marker}'; "
+            "function Get-SystemTool { 'Test-Icacls' }\n"
+            f"function Test-Icacls {{ Write-Error '{marker}'; "
             "$global:LASTEXITCODE = 5 }\n"
         )
     else:
         setup = (
-            "function icacls.exe { if ($args -contains '/setowner') { "
+            "function Get-SystemTool { 'Test-Icacls' }\n"
+            "function Test-Icacls { if ($args -contains '/setowner') { "
             "$global:LASTEXITCODE = 0; return }; "
             f"Write-Error '{marker}'; $global:LASTEXITCODE = 5 }}\n"
         )
@@ -1314,7 +1396,7 @@ def test_windows_prerequisites_are_checked_not_installed_and_enrollment_is_deleg
         "& $path version",
     )
     assert "& $gh attestation verify" in powershell
-    assert '& $siteops source enroll $EnrollSource --source "github:$Repository"' in lines
+    assert 'Invoke-Tool { & $expectedCommand source enroll $EnrollSource --source "github:$Repository" }' in lines
     assert "Stage 'Azure CLI was not found. Install it before deploying: https://aka.ms/installazurecli'" in lines
 
 
@@ -1345,7 +1427,7 @@ $archive = 'unopened.zip'
 $Repository = 'Azure/digital-ops-scale-kit'
 $SourceRef = 'refs/heads/main'
 $Caller = 'release.yaml'
-$SourceCommit = '""" + SOURCE_SHA + "'\n" + block
+$SourceCommit = '""" + SOURCE_SHA + "'\n" + _windows_functions("Invoke-Tool") + block
         + "\nVerify-ReleaseAsset $archive $SourceCommit $SourceRef $Caller '_siteops-distribution.yaml'\n'CERTIFICATE_ACCEPTED'\n",
         encoding="utf-8",
     )

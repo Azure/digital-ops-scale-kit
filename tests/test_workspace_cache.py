@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from siteops import artifacts, cache_filesystem, package_builder
+from siteops import _private_nodes, artifacts, cache_filesystem, package_builder
 from siteops import workspace_cache as cache_module
 from siteops.artifact_verification import ArtifactVerification
 from siteops.artifacts import ArtifactError, hash_file
@@ -20,6 +20,7 @@ from siteops.cache_filesystem import (
     CacheError,
     cache_lock,
     check_private_node,
+    create_private_file,
     make_private_directory,
 )
 from siteops.cache_layout import CacheLayout, write_new
@@ -29,6 +30,8 @@ from siteops.orchestrator import Orchestrator
 from siteops.planning import CompilationBinding, PlanIntent, PlanStatus, SubmissionMode
 from siteops.results import RunStatus
 from siteops.workspace_cache import WorkspaceCache, default_cache_root
+from siteops.workspace_source import ArtifactIdentity
+from tests.windows_security import owner_and_access, private_to
 
 REVISION = "feed:release-7"
 
@@ -234,7 +237,9 @@ def test_posix_shared_empty_directory_is_refused_without_repair(tmp_path):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows access-control contract")
 def test_windows_shared_empty_directory_is_refused_without_repair(tmp_path):
-    root = _empty_operator_directory(tmp_path / "selected")
+    # The current user owns the directory, also under an elevated token, so only the grant can refuse it.
+    root = tmp_path / "selected"
+    make_private_directory(root)
     subprocess.run(
         [str(Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"),
          str(root), "/grant", "*S-1-1-0:R"],
@@ -258,14 +263,106 @@ def test_new_nested_cache_is_private_and_reopens(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="Windows access-control contract")
 def test_windows_cache_reuses_native_declarations_and_process_identity(tmp_path):
     cache_filesystem._windows.cache_clear()
-    cache_filesystem._current_windows_sid.cache_clear()
+    _private_nodes._native.cache_clear()
+    _private_nodes.current_sid.cache_clear()
     root = tmp_path / "private"
     make_private_directory(root)
     check_private_node(root, directory=True)
     check_private_node(root, directory=True)
     assert cache_filesystem._windows.cache_info().misses == 1
-    assert cache_filesystem._current_windows_sid.cache_info().misses == 1
-    assert cache_filesystem._current_windows_sid.cache_info().hits >= 2
+    assert _private_nodes._native.cache_info().misses == 1
+    assert _private_nodes.current_sid.cache_info().misses == 1
+    assert _private_nodes.current_sid.cache_info().hits >= 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows access-control contract")
+def test_windows_private_nodes_name_the_current_user_as_owner(tmp_path, monkeypatch):
+    advapi, _ = _private_nodes._native()
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    requested = []
+
+    def record(text, *arguments):
+        requested.append(text)
+        return convert(text, *arguments)
+
+    monkeypatch.setattr(advapi, "ConvertStringSecurityDescriptorToSecurityDescriptorW", record)
+    sid = _private_nodes.current_sid()
+    make_private_directory(tmp_path / "directory")
+    os.close(create_private_file(tmp_path / "file", os.O_WRONLY))
+    # Without an explicit owner, an elevated token makes the Administrators group the owner.
+    assert [text.partition("D:")[0] for text in requested] == [f"O:{sid}", f"O:{sid}"]
+    assert owner_and_access(tmp_path / "directory") == private_to(sid, directory=True)
+    assert owner_and_access(tmp_path / "file") == private_to(sid, directory=False)
+    with pytest.raises(FileExistsError):
+        create_private_file(tmp_path / "file", os.O_RDWR)
+
+
+@pytest.mark.parametrize("access", [os.O_RDONLY, os.O_WRONLY | os.O_APPEND, os.O_RDWR | os.O_TRUNC])
+def test_private_files_open_only_for_writing_or_reading_and_writing(tmp_path, access):
+    with pytest.raises(ValueError):
+        create_private_file(tmp_path / "file", access)
+    assert not os.path.lexists(tmp_path / "file")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows access-control contract")
+@pytest.mark.parametrize(("kind", "failure"), [("file", "wrap"), ("file", "release"), ("directory", "release")])
+def test_windows_failed_private_creation_leaves_nothing(tmp_path, monkeypatch, kind, failure):
+    import msvcrt
+
+    _, kernel = _private_nodes._native()
+    _private_nodes.current_sid()
+    if failure == "wrap":
+        monkeypatch.setattr(msvcrt, "open_osfhandle", Mock(side_effect=OSError("injected")))
+    else:
+        release = kernel.LocalFree
+
+        def interrupted(memory):
+            # The interrupt lands after creation, as the security descriptor is released.
+            release(memory)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(kernel, "LocalFree", interrupted)
+    path = tmp_path / kind
+    with pytest.raises(OSError if failure == "wrap" else KeyboardInterrupt):
+        if kind == "file":
+            create_private_file(path, os.O_WRONLY)
+        else:
+            make_private_directory(path)
+    assert not os.path.lexists(path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows access-control contract")
+def test_windows_private_file_creation_opens_a_final_link_itself(tmp_path, monkeypatch):
+    _, kernel = _private_nodes._native()
+    create = kernel.CreateFileW
+    requested = []
+
+    def record(name, access, share, attributes, disposition, flags, template):
+        requested.append((disposition, flags))
+        return create(name, access, share, attributes, disposition, flags, template)
+
+    monkeypatch.setattr(kernel, "CreateFileW", record)
+    os.close(create_private_file(tmp_path / "file", os.O_WRONLY))
+    # CREATE_NEW with FILE_FLAG_OPEN_REPARSE_POINT refuses a dangling final link instead of following it.
+    assert [(disposition, flags & 0x00200000) for disposition, flags in requested] == [(1, 0x00200000)]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows access-control contract")
+def test_windows_cache_creates_every_node_private_to_the_current_user(populated, tmp_path):
+    cache, _, digest, _, _ = populated
+    proof = tmp_path / "proof.jsonl"
+    proof.write_bytes(b'{"fixture":"opaque proof"}\n')
+    cache.retain_proof(proof, ArtifactIdentity(
+        proof.name, proof.stat().st_size, hashlib.sha256(proof.read_bytes()).hexdigest(),
+    ))
+    nodes = [cache.root, *cache.root.rglob("*")]
+    assert {"cache.json", f"{digest}.lock", "package.zip", "main.json", "proof.bin"} <= {
+        path.name for path in nodes
+    }
+    assert any(path.parent.parent == cache.root / "receipts" for path in nodes if path.is_file())
+    sid = _private_nodes.current_sid()
+    for path in nodes:
+        assert owner_and_access(path) == private_to(sid, directory=path.is_dir()), path
 
 
 @pytest.mark.parametrize("principal,allowed", [

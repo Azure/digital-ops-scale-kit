@@ -182,25 +182,30 @@ hold resolved parameter values.
 ## warning.arc-proxy-stop-forced
 
 A kubectl step's Arc proxy did not stop on request as the step ended, so Site
-Ops tried to end the `az connectedk8s proxy` process it started, then observed
-that this process exited. The message on stderr says what Site Ops observed:
-whether its request to stop reached the proxy, and whether Site Ops ended the
-process or the process exited after Site Ops could not end it. Site Ops
-observes only that process. A process the proxy started, such as the one that
-holds the connection, can still be running, holding a local port and a
-connection to the cluster. When no Site Ops command is running, look for one
-and stop it. The step's outcome is unchanged. A local run names the cluster on
-stderr. Redacted output names no cluster.
+Ops tried to end the `az connectedk8s proxy` process it started, with the
+processes it supervises for that one: every process that one started on
+Windows, or every process in its process group on other platforms. Site Ops
+then observed that this process exited. The message on stderr says what Site
+Ops observed: whether its request to stop reached the proxy, and whether Site
+Ops ended the proxy with those processes or the proxy exited after Site Ops
+could not end it. In that second
+case a process the proxy started, such as the one that holds the connection,
+can still be running, holding a local port and a connection to the cluster.
+When no Site Ops command is running, look for one and stop it. The step's
+outcome is unchanged. A local run names the cluster on stderr. Redacted
+output names no cluster.
 
 ## warning.arc-proxy-exit-unconfirmed
 
 Site Ops could not confirm that a kubectl step's Arc proxy exited. Either the
-`az connectedk8s proxy` process it started outlived the forced stop, or the
-request to stop it failed.
-That process may still be running, holding a local port and a connection to
+`az connectedk8s proxy` process it started, or a process that one started,
+outlived the forced stop, or the request to stop it failed.
+Such a process may still be running, holding a local port and a connection to
 the cluster. When no Site Ops command is running, find it and stop it, with any
 process it started. A local run names the cluster on stderr. The step's
-outcome is unchanged.
+outcome is unchanged. When the proxy is one whose local port was in use, Site
+Ops starts no other attempt with the same kubeconfig, so the proxy does not
+start and the step fails.
 
 ## warning.step-reported
 
@@ -490,6 +495,13 @@ The operation failed or its completion could not be established.
 Inspect the detailed error locally or in the Azure activity log. Confirm
 unknown work before another deployment. Unrecognized or conflicting causes
 use this category without an Azure code, including `QuotaExceeded`.
+
+An Azure CLI call that writes more than 64 MiB to standard output or standard
+error also reports this category. Site Ops stops the call with the processes it
+supervises, and the message names the stream. ARM limits keep a deployment
+record far below that size, so inspect the step's Azure CLI output locally to
+find what produced it. A submission whose result Site Ops did not read stays
+unknown, so confirm the deployment state in Azure before another deployment.
 
 Provider groups count logical Site Ops operations, not provider attempts,
 Sites or nested ARM operations. Failed and unknown groups stay distinct.

@@ -36,7 +36,7 @@ from typing import Any, Callable
 
 import yaml
 
-from siteops import __version__, terminal
+from siteops import __version__, process_supervision, terminal
 from siteops.arm_resources import ArmResourceError, new_arm_reader
 from siteops.artifacts import ArtifactError
 from siteops.browse import (
@@ -1531,6 +1531,88 @@ def _install_stop_handler(
     return restore
 
 
+# A cancelled GitHub Actions step gets 2.5 seconds after SIGTERM, and
+# scripts/fleet_process.py waits 5 seconds, before they kill the process.
+_TERMINATION_WAIT_SECONDS = 1.5
+_TERMINATION_MESSAGE_SECONDS = 0.2
+
+
+def _write_error(message: bytes) -> None:
+    # No lock is taken here, since the thread a signal interrupted can hold the stream's.
+    try:
+        os.write(2, message)
+    except OSError:
+        pass
+
+
+def _install_termination_handler() -> Callable[[], None]:
+    """End every Azure CLI process tree when Site Ops is asked to terminate.
+
+    Each Azure CLI call runs in its own process tree, so a SIGTERM or SIGHUP
+    sent to Site Ops' process group does not reach it. The handler ends every
+    tree, including those of calls on Site threads, then exits at once with
+    status 128 plus the signal number, the status a shell reported when the
+    signal ended Site Ops, and writes no result. Writing the interrupted run
+    result would wait for calls in progress, which a supervisor's grace does
+    not allow. SIGINT keeps `_install_stop_handler`, and a signal that Site Ops
+    inherits as ignored stays ignored.
+
+    Like that handler it applies only on the main thread, so an embedded
+    caller keeps its own disposition and can call
+    `process_supervision.stop_every_tree` itself. Returns the callable that
+    restores the previous dispositions.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+    previous = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        # A signal the caller ignores stays ignored, as `nohup` relies on for SIGHUP.
+        if signum is None or signal.getsignal(signum) is signal.SIG_IGN:
+            continue
+        try:
+            previous[signum] = signal.signal(signum, _terminate)
+        except (OSError, ValueError):  # pragma: no cover - host restriction
+            pass
+
+    def restore() -> None:
+        for signum, disposition in previous.items():
+            signal.signal(signum, disposition)
+
+    return restore
+
+
+def _terminate(signum: int, frame: FrameType | None) -> None:
+    def end() -> None:
+        ended = False
+        try:
+            ended = process_supervision.stop_every_tree(_TERMINATION_WAIT_SECONDS)
+        finally:
+            outcome = (
+                "asked the operating system to end every Azure CLI call it was running" if ended
+                else "could not confirm that every Azure CLI call it was running ended"
+            )
+            message = (
+                f"Site Ops received {signal.Signals(signum).name} and {outcome}. Work already "
+                "accepted by Azure is not cancelled. Inspect the Sites before retrying.\n"
+            ).encode("utf-8")
+            # A full stderr pipe would block the write, so it runs on its own
+            # thread and the exit does not wait for it beyond a moment.
+            try:
+                writer = threading.Thread(target=_write_error, args=(message,), daemon=True)
+                writer.start()
+                writer.join(_TERMINATION_MESSAGE_SECONDS)
+            finally:
+                os._exit(128 + signum)
+
+    if process_supervision.starting_on_this_thread():
+        # The signal interrupted this thread while it started a call. Let the
+        # start finish, so that its tree ends with the rest.
+        threading.Thread(target=end, name="siteops-termination").start()
+        return
+    end()
+
+
 def _require_interactive_deployment(args: argparse.Namespace) -> None:
     if getattr(args, "yes", False):
         return
@@ -2391,6 +2473,14 @@ def _global_option_hint(parser: argparse.ArgumentParser, args: argparse.Namespac
 
 def main() -> None:
     """Main entry point for the Site Ops CLI."""
+    restore_termination_handler = _install_termination_handler()
+    try:
+        _main()
+    finally:
+        restore_termination_handler()
+
+
+def _main() -> None:
     # Reconfigure stdout/stderr to UTF-8 so the status glyphs render on
     # Windows consoles defaulting to cp1252. `reconfigure` is a no-op
     # when the stream is already UTF-8.

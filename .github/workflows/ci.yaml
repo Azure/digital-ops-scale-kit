@@ -242,6 +242,15 @@ jobs:
           path: coverage.xml
           retention-days: 7
 
+      # Skipped Tests compares these results with the Windows job's.
+      - name: Upload test results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-test-results
+          path: test-results.xml
+          if-no-files-found: error
+          retention-days: 7
+
   linux-bootstrap:
     name: Linux Bootstrap (Ubuntu 26.04)
     if: github.event_name != 'workflow_dispatch' || inputs.run-mode == 'ci-only'
@@ -403,9 +412,40 @@ jobs:
         run: |
           # Tests named for Windows or PowerShell need the native runner.
           python -m pytest tests\test_bootstrap_scripts.py tests\test_uv_bootstrap_windows.py `
+              tests\test_bootstrap_engine_reference.py tests\test_installation_guide.py `
               -k 'windows or powershell' -q -n auto `
-              --basetemp="$env:SITEOPS_WINDOWS_TEST_TEMP"
+              --basetemp="$env:SITEOPS_WINDOWS_TEST_TEMP" `
+              --junitxml="$env:RUNNER_TEMP\windows-test-results\bootstrap.xml"
           if ($LASTEXITCODE -ne 0) { throw 'Native Windows bootstrap tests failed.' }
+
+      - name: Windows engine tests
+        shell: powershell
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          # Process supervision, batch launchers, paths and access control as Site Ops uses them on Windows.
+          # The runner's token is elevated, so the private storage tests also cover an elevated terminal.
+          python -m pytest tests\test_process_supervision.py tests\test_process_arguments.py `
+              tests\test_executor.py tests\test_arm_resources.py tests\test_compilation.py `
+              tests\test_runtime.py tests\test_filesystem_trust.py tests\test_browse.py `
+              tests\test_workspace_cache.py::test_windows_cache_rejects_shared_access_without_repair `
+              tests\test_workspace_cache.py::test_windows_cache_reuses_native_declarations_and_process_identity `
+              tests\test_workspace_cache.py::test_windows_shared_empty_directory_is_refused_without_repair `
+              tests\test_workspace_cache.py::test_windows_private_nodes_name_the_current_user_as_owner `
+              tests\test_workspace_cache.py::test_windows_cache_creates_every_node_private_to_the_current_user `
+              tests\test_workspace_cache.py::test_private_files_open_only_for_writing_or_reading_and_writing `
+              tests\test_workspace_cache.py::test_windows_failed_private_creation_leaves_nothing `
+              tests\test_workspace_cache.py::test_windows_private_file_creation_opens_a_final_link_itself `
+              tests\test_asset_transfer.py::test_worker_streams_exact_opaque_bytes `
+              tests\test_asset_transfer.py::test_native_transfer_is_private_opaque_and_independent_of_workspace_imports `
+              tests\test_source_profiles.py::test_windows_renewal_holding_directory_is_private_to_the_current_user `
+              tests\test_guided_inputs.py::test_exclusive_yaml_writer_does_not_overwrite_or_create_parents `
+              tests\test_published_e2e_workflow.py::test_windows_capability_probe_parses_in_native_powershell `
+              tests\test_published_e2e_workflow.py::test_windows_automated_launcher_steps_parse_in_native_powershell `
+              tests\workspace\test_executable_plans.py::test_compilation_guard_rejects_appended_shell_text `
+              -q -n auto --basetemp="$env:SITEOPS_WINDOWS_TEST_TEMP-engine" `
+              --junitxml="$env:RUNNER_TEMP\windows-test-results\engine.xml"
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows engine tests failed.' }
 
       - name: Windows installation consumers
         shell: powershell
@@ -413,9 +453,56 @@ jobs:
           # These tests are disk bound, so they run in one process.
           python -B -m pytest tests\test_uv_installation.py tests\test_distribution_workflows.py `
               tests\test_release_workflow.py `
-              -k 'test_uv_installation or native_qualification or matrix_runtime_admission or native_verified_installation_step or native_online_installation_step or native_installation_steps or generated_powershell_bootstrap or required_native_consumer_fixtures or windows_qualification' -q `
-              --basetemp="$env:SITEOPS_WINDOWS_TEST_TEMP-consumers"
+              -k 'test_uv_installation or native_qualification or matrix_runtime_admission or native_verified_installation_step or native_online_installation_step or native_installation_steps or generated_powershell_bootstrap or verified_powershell_bootstrap or required_native_consumer_fixtures or windows_qualification or windows_bootstrap or windows_preview' -q `
+              --basetemp="$env:SITEOPS_WINDOWS_TEST_TEMP-consumers" `
+              --junitxml="$env:RUNNER_TEMP\windows-test-results\consumers.xml"
           if ($LASTEXITCODE -ne 0) { throw 'Native Windows installation consumer tests failed.' }
+
+      # Skipped Tests compares these results with the Linux unit tests.
+      - name: Upload test results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-test-results
+          path: ${{ runner.temp }}/windows-test-results/
+          if-no-files-found: error
+          retention-days: 7
+
+  skipped-tests:
+    name: Skipped Tests
+    needs: [test, windows-bootstrap]
+    if: github.event_name != 'workflow_dispatch' || inputs.run-mode == 'ci-only'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download Linux test results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-test-results
+          path: ${{ runner.temp }}/linux-test-results
+
+      - name: Download Windows test results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-test-results
+          path: ${{ runner.temp }}/windows-test-results
+
+      # Each test that the Linux unit tests skip must run in a Windows test step, whatever its skip
+      # condition, or the checker must name it with the reason no CI job runs it.
+      - name: Check that Linux skips run on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          windows=("$RUNNER_TEMP"/windows-test-results/*.xml)
+          python3 -I -S -B scripts/check-skipped-tests.py \
+            --linux "$RUNNER_TEMP/linux-test-results/test-results.xml" --windows "${windows[@]}"
 
   pip-consumer:
     name: Pip Consumer
@@ -731,7 +818,7 @@ jobs:
 
   overview:
     name: Overview
-    needs: [lint, test, linux-bootstrap, windows-bootstrap, pip-consumer, restricted-network, validate, release-runner, installer-check, release-preview, attestation-check]
+    needs: [lint, test, linux-bootstrap, windows-bootstrap, skipped-tests, pip-consumer, restricted-network, validate, release-runner, installer-check, release-preview, attestation-check]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -746,6 +833,7 @@ jobs:
           TEST_RESULT: ${{ needs.test.result }}
           LINUX_RESULT: ${{ needs.linux-bootstrap.result }}
           WINDOWS_RESULT: ${{ needs.windows-bootstrap.result }}
+          SKIPPED_RESULT: ${{ needs.skipped-tests.result }}
           PIP_RESULT: ${{ needs.pip-consumer.result }}
           RESTRICTED_RESULT: ${{ needs.restricted-network.result }}
           VALIDATE_RESULT: ${{ needs.validate.result }}
@@ -785,6 +873,7 @@ jobs:
           title, extra, scope = mode
           platforms = (
               (("Linux bootstrap (Ubuntu 26.04)", "LINUX_RESULT"), ("Windows bootstrap", "WINDOWS_RESULT"),
+               ("Linux skips run on Windows", "SKIPPED_RESULT"),
                ("Pip consumer", "PIP_RESULT"), ("Restricted network", "RESTRICTED_RESULT"))
               if os.environ["CI_MODE"] == "ci-only" else ()
           )

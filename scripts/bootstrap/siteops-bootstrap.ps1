@@ -1,3 +1,10 @@
+# Dot-sourcing or Invoke-Expression would run the installer in the caller's scope and change that
+# session, so both are refused before anything binds or changes. Code from Invoke-Expression has no file.
+if ($MyInvocation.InvocationName -eq '.' -or -not {}.File) {
+    throw 'Run siteops-bootstrap.ps1 in its own process with powershell.exe -NoProfile -ExecutionPolicy Bypass -File, not by dot-sourcing it or through Invoke-Expression.'
+}
+# The options bind here, in this script's scope, through the call at the end of the file.
+function Install-SiteOps {
 param(
     [string]$Release,
     [string]$ContentRelease,
@@ -11,9 +18,7 @@ param(
     [switch]$DryRun,
     [switch]$NoModifyPath
 )
-
 $ErrorActionPreference = 'Stop'
-Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -ErrorAction Stop
 function Fail([string]$Message) { throw "Site Ops installation failed: $Message" }
 function Stage([string]$Message) { Write-Host "Site Ops installation: $Message" }
 # Windows PowerShell reads ACLs through FileSystemInfo; PowerShell 7 uses the .NET extension class.
@@ -37,23 +42,21 @@ function Verify-ReleaseAsset([string]$Subject, [string]$Commit, [string]$Ref, [s
     $builder = "https://github.com/$Repository/.github/workflows/$Workflow@$Ref"
     $lines = [Collections.Generic.List[string]]::new()
     $bytes = 0
-    $previousPreference = $ErrorActionPreference
-    try {
+    # Site Ops runs gh as an internal verifier, so gh records no telemetry or device identifier.
+    Invoke-Tool -Set @{ GH_TELEMETRY = 'false' } {
         $ErrorActionPreference = 'Continue'
         & $gh attestation verify $Subject --bundle "$Subject.attestation.jsonl" `
             --repo $Repository --cert-identity $signer --source-ref $Ref `
             --source-digest $Commit --signer-digest $Commit `
             --cert-oidc-issuer https://token.actions.githubusercontent.com `
             --predicate-type https://slsa.dev/provenance/v1 --hostname github.com `
-            --digest-alg sha256 --format json 2>$null | ForEach-Object {
-                $bytes += [Text.Encoding]::UTF8.GetByteCount($_) + 1
-                if ($bytes -gt 8388608) { Fail 'Verification evidence exceeds its byte limit.' }
-                $lines.Add($_)
-            }
-        $verifyExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
+            --digest-alg sha256 --format json 2>$null
+    } | ForEach-Object {
+        $bytes += [Text.Encoding]::UTF8.GetByteCount($_) + 1
+        if ($bytes -gt 8388608) { Fail 'Verification evidence exceeds its byte limit.' }
+        $lines.Add($_)
     }
+    $verifyExit = $LASTEXITCODE
     if ($verifyExit -ne 0 -or $lines.Count -eq 0) {
         Fail 'The selected asset provenance could not be verified.'
     }
@@ -96,21 +99,20 @@ function Find-SourceCommit([string]$Subject, [string]$SignerWorkflow) {
     $builder = "https://github.com/$Repository/.github/workflows/$Caller@$SourceRef"
     $lines = [Collections.Generic.List[string]]::new()
     $bytes = 0
-    $previousPreference = $ErrorActionPreference
-    try {
+    Invoke-Tool -Set @{ GH_TELEMETRY = 'false' } {
         $ErrorActionPreference = 'Continue'
         $global:LASTEXITCODE = 1
         & $gh attestation verify $Subject --bundle "$Subject.attestation.jsonl" `
             --repo $Repository --cert-identity $signer --source-ref $SourceRef `
             --cert-oidc-issuer https://token.actions.githubusercontent.com `
             --predicate-type https://slsa.dev/provenance/v1 --hostname github.com `
-            --digest-alg sha256 --format json 2>$null | ForEach-Object {
-                $bytes += [Text.Encoding]::UTF8.GetByteCount($_) + 1
-                if ($bytes -gt 8388608) { Fail 'The source commit could not be discovered from verified evidence.' }
-                $lines.Add($_)
-            }
-        $verifyExit = $LASTEXITCODE
-    } finally { $ErrorActionPreference = $previousPreference }
+            --digest-alg sha256 --format json 2>$null
+    } | ForEach-Object {
+        $bytes += [Text.Encoding]::UTF8.GetByteCount($_) + 1
+        if ($bytes -gt 8388608) { Fail 'The source commit could not be discovered from verified evidence.' }
+        $lines.Add($_)
+    }
+    $verifyExit = $LASTEXITCODE
     if ($verifyExit -ne 0) { Fail 'The source discovery provenance could not be verified.' }
     try {
         if (-not ($lines -join "`n").TrimStart().StartsWith('[', [StringComparison]::Ordinal)) {
@@ -340,6 +342,10 @@ function Native([string]$Name) {
     if ($null -eq $tool -or $tool.Source -notlike '*.exe') { return $null }
     return $tool.Source
 }
+# Windows' own copy of a system tool, never one that an earlier PATH entry provides.
+function Get-SystemTool([string]$Name) {
+    return Join-Path ([Environment]::SystemDirectory) $Name
+}
 function Require-PrivateDataRoot([string]$Path, [switch]$Managed, [switch]$NoCreate) {
     function Reject([string]$Code) {
         Fail "Configure a private Site Ops data root. $Code Use trusted, non-symlinked directories."
@@ -421,13 +427,14 @@ function Require-PrivateDataRoot([string]$Path, [switch]$Managed, [switch]$NoCre
         $phase = 'ROOT_DATA_OWNER'
         $owned = $false
         $protected = $false
+        $icacls = Get-SystemTool 'icacls.exe'
         try {
             $ErrorActionPreference = 'Continue'
-            & icacls.exe $Path /setowner "*$sid" *> $null
+            & $icacls $Path /setowner "*$sid" *> $null
             $owned = $LASTEXITCODE -eq 0
             if ($owned) {
                 $phase = 'ROOT_DATA_ACL'
-                & icacls.exe $Path /inheritance:r /grant:r "*${sid}:(OI)(CI)F" *> $null
+                & $icacls $Path /inheritance:r /grant:r "*${sid}:(OI)(CI)F" *> $null
                 $protected = $LASTEXITCODE -eq 0
             }
         } catch {
@@ -494,6 +501,41 @@ function Get-RuntimeFailure([string[]]$Report, [string]$Version) {
     }
     return "CPython $Version could not be provisioned through uv. $remedy"
 }
+# Runs a tool that this script starts without the caller's Python settings, which would change the
+# code a Python program runs, as the Bash bootstrap's env -u does. -ClearUv also removes uv settings
+# outside -KeepUv. -Set gives the tool its own settings, and -Utf8 reads its output as UTF-8, which
+# Windows PowerShell would otherwise decode with the console code page. Nothing changes before the
+# try, so a failure or a stopped pipeline always gives the caller's session every setting back.
+function Invoke-Tool([scriptblock]$Run, [switch]$ClearUv, [string[]]$KeepUv, [hashtable]$Set = @{}, [switch]$Utf8) {
+    $private:saved = @{}
+    $private:encoding = $null
+    $private:item = $null
+    $private:name = $null
+    try {
+        foreach ($item in @(Get-ChildItem Env:)) {
+            if ($item.Name -like 'PYTHON*' -or $item.Name -in @('VIRTUAL_ENV', 'CONDA_PREFIX') -or
+                ($ClearUv -and $item.Name -like 'UV_*' -and $item.Name -notin $KeepUv)) {
+                $saved[$item.Name] = $item.Value
+            }
+        }
+        foreach ($name in $Set.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+        foreach ($name in @($saved.Keys)) { [Environment]::SetEnvironmentVariable($name, $Set[$name]) }
+        if ($Utf8) {
+            try {
+                $encoding = [Console]::OutputEncoding
+                [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            } catch [IO.IOException] {
+                # Without a console, PowerShell keeps its own decoding.
+            }
+        }
+        & $Run
+    } finally {
+        foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+        if ($encoding) {
+            try { [Console]::OutputEncoding = $encoding } catch [IO.IOException] { }
+        }
+    }
+}
 # -Runtime names the CPython version that a python install provisions, so its failure names a cause.
 function Invoke-Uv([string]$Executable, [string[]]$Arguments, [string]$Runtime) {
     if ($env:UV_INSECURE_HOST -or $env:UV_PYTHON_DOWNLOADS_JSON_URL -or
@@ -508,50 +550,31 @@ function Invoke-Uv([string]$Executable, [string[]]$Arguments, [string]$Runtime) 
             Fail 'Select an approved HTTPS Python runtime mirror.'
         }
     }
-    $retained = @(
+    $settings = @{}
+    if ($script:UvCacheDir) { $settings['UV_CACHE_DIR'] = $script:UvCacheDir }
+    $lines = [Collections.Generic.List[string]]::new()
+    $report = [Collections.Generic.List[string]]::new()
+    $bytes = 0
+    $reported = 0
+    # uv writes UTF-8, and this script uses the directories it reports.
+    Invoke-Tool -ClearUv -KeepUv @(
         'UV_TOOL_DIR', 'UV_TOOL_BIN_DIR', 'UV_PYTHON_INSTALL_DIR', 'UV_PYTHON_INSTALL_MIRROR'
-    )
-    $saved = @{}
-    foreach ($item in Get-ChildItem Env:) {
-        if ($item.Name -like 'UV_*' -or $item.Name -like 'PYTHON*' -or
-            $item.Name -in @('VIRTUAL_ENV', 'CONDA_PREFIX')) {
-            $saved[$item.Name] = $item.Value
-        }
-    }
-    $previousPreference = $ErrorActionPreference
-    try {
-        foreach ($name in $saved.Keys) {
-            if ($name -notin $retained) { [Environment]::SetEnvironmentVariable($name, $null) }
-        }
-        if ($script:UvCacheDir) { $env:UV_CACHE_DIR = $script:UvCacheDir }
+    ) -Set $settings -Utf8 {
         $ErrorActionPreference = 'Continue'
         $global:LASTEXITCODE = 1
-        $lines = [Collections.Generic.List[string]]::new()
-        $report = [Collections.Generic.List[string]]::new()
-        $bytes = 0
-        $reported = 0
-        & $Executable @Arguments --no-config --system-certs --no-progress 2>&1 |
-            ForEach-Object {
-                if ($_ -is [Management.Automation.ErrorRecord]) {
-                    $text = [string]$_
-                    $reported += [Text.Encoding]::UTF8.GetByteCount($text) + 1
-                    if ($Runtime -and $reported -le 65536) { $report.Add($text) }
-                    return
-                }
-                $bytes += [Text.Encoding]::UTF8.GetByteCount($_) + 1
-                if ($bytes -gt 1048576) { Fail 'The uv observation exceeds its byte limit.' }
-                $lines.Add($_)
-            }
-        $code = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
-        foreach ($name in $saved.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $saved[$name])
+        & $Executable @Arguments --no-config --system-certs --no-progress 2>&1
+    } | ForEach-Object {
+        if ($_ -is [Management.Automation.ErrorRecord]) {
+            $text = [string]$_
+            $reported += [Text.Encoding]::UTF8.GetByteCount($text) + 1
+            if ($Runtime -and $reported -le 65536) { $report.Add($text) }
+            return
         }
-        if (-not $saved.ContainsKey('UV_CACHE_DIR')) {
-            [Environment]::SetEnvironmentVariable('UV_CACHE_DIR', $null)
-        }
+        $bytes += [Text.Encoding]::UTF8.GetByteCount($_) + 1
+        if ($bytes -gt 1048576) { Fail 'The uv observation exceeds its byte limit.' }
+        $lines.Add($_)
     }
+    $code = $LASTEXITCODE
     if ($code -ne 0) {
         if ($Runtime) { Fail (Get-RuntimeFailure $report $Runtime) }
         Fail 'The selected uv operation failed. Inspect the approved tool and runtime source.'
@@ -785,7 +808,7 @@ function Select-Uv([string]$Data, [string]$Downloads, [string]$Curl) {
         Assert-PinnedUv $uv $cache
     } else {
         $incoming = Join-Path $Downloads 'uv-windows.zip'
-        & $Curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
+        & $Curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
             --tlsv1.2 --max-redirs 3 --max-time 180 --max-filesize 18039150 `
             --output $incoming 'https://github.com/astral-sh/uv/releases/download/0.12.20/uv-x86_64-pc-windows-msvc.zip'
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $incoming -PathType Leaf)) {
@@ -833,6 +856,22 @@ function Get-ManagedPythonCandidates([string]$Directory) {
     } catch [IO.IOException] {
         Fail 'The uv-managed Python inventory cannot be inspected.'
     }
+}
+# Returns 'cpython MAJOR MINOR PATCH True PATH' for a 64-bit CPython, or $null when it does not run.
+# JSON carries a non-ASCII path in ASCII, whatever code page encodes and decodes the output.
+function Read-PythonIdentity([string]$Python) {
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $identity = & $Python -I -S -B -c 'import json,sys;print(json.dumps([sys.implementation.name,*sys.version_info[:3],sys.maxsize>4294967296,sys._base_executable]))' 2>$null
+        $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $previousPreference }
+    if ($code -ne 0) { return $null }
+    try { $values = @($identity | ConvertFrom-Json) } catch { return $null }
+    # Windows PowerShell returns a JSON array as one object.
+    if ($values.Count -eq 1 -and $values[0] -is [array]) { $values = $values[0] }
+    if ($values.Count -ne 6) { return $null }
+    return ($values | ForEach-Object { [string]$_ }) -join ' '
 }
 function Select-ManagedPython([string]$Uv, [string]$Directory, [string]$Tools) {
     # An existing Site Ops tool keeps its bound runtime. A new installation uses the pinned
@@ -892,14 +931,7 @@ function Select-ManagedPython([string]$Uv, [string]$Directory, [string]$Tools) {
     }
     Require-PrivateRuntimeTree (Split-Path -Parent $python) $Directory $python
     $parts = $selected.Version.Split('.')
-    $previousPreference = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $identity = & $python -I -S -B -c 'import sys;print(sys.implementation.name,sys.version_info[0],sys.version_info[1],sys.version_info[2],sys.maxsize>4294967296,sys._base_executable)' 2>$null
-        $code = $LASTEXITCODE
-    } finally { $ErrorActionPreference = $previousPreference }
-    if ($code -ne 0 -or $identity -cne
-        "cpython $($parts[0]) $($parts[1]) $($parts[2]) True $python") {
+    if ((Read-PythonIdentity $python) -cne "cpython $($parts[0]) $($parts[1]) $($parts[2]) True $python") {
         Fail 'The selected concrete uv-managed Python differs from the installed runtime.'
     }
     return $python
@@ -914,12 +946,23 @@ function Select-GitHubCli() {
         } catch [Security.SecurityException] {
             Fail 'The GitHub CLI executable must be owned by an administrator or the current user and protected from other users.'
         }
-        $version = & $path version 2>$null | Select-Object -First 1
+        $version = Invoke-Tool -Set @{ GH_TELEMETRY = 'false' } { & $path version 2>$null } | Select-Object -First 1
     }
     if ($version -cnotmatch '^gh version 2\.([0-9]+)\.[0-9]+' -or [int]$Matches[1] -lt 95) {
         Fail 'GitHub CLI 2.95 or newer is required. Install it from https://cli.github.com, then retry.'
     }
     return $path
+}
+function Select-Curl() {
+    $curl = Get-SystemTool 'curl.exe'
+    if (-not (Test-Path -LiteralPath $curl -PathType Leaf)) {
+        Fail 'Windows curl.exe is required for anonymous HTTPS downloads.'
+    }
+    return $curl
+}
+function Test-ElevatedToken() {
+    $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 # Returns the saved PATH text, '' when none is saved, or $null when the value is not a string.
 function Read-SavedPath([string]$Scope) {
@@ -1111,10 +1154,7 @@ if (-not [Environment]::Is64BitOperatingSystem -or
     [Environment]::OSVersion.Version.Major -lt 10) {
     Fail 'A supported Windows x64 machine is required.'
 }
-$curl = Native 'curl.exe'
-if (-not $curl) { Fail 'Windows curl.exe is required for anonymous HTTPS downloads.' }
-# Site Ops runs gh as an internal verifier, so gh records no telemetry or device identifier.
-$env:GH_TELEMETRY = 'false'
+$curl = Select-Curl
 $gh = Select-GitHubCli
 $commitSupplied = $PSBoundParameters.ContainsKey('SourceCommit')
 $discoveryAssets = $null
@@ -1138,6 +1178,9 @@ if ($SourceCommit) {
 Stage 'Uses the installed GitHub CLI, checksum-pinned uv 0.12.20, and uv-managed Python.'
 Stage 'A new installation uses CPython 3.14.7. An existing Site Ops installation keeps its runtime.'
 Stage 'Existing uv and Python installations are not upgraded. No account is signed in.'
+if (Test-ElevatedToken) {
+    Stage 'This terminal is elevated. Site Ops installs for the current user and needs no administrator rights.'
+}
 if (Get-Command 'uv.exe' -CommandType Application -ErrorAction SilentlyContinue) {
     Stage 'Check: the existing uv executable. Preserve it if another version is installed.'
 } else {
@@ -1209,7 +1252,7 @@ try {
             $limit = if ($asset.EndsWith('.attestation.jsonl')) { 2097152 } elseif (
                 $asset -eq 'siteops-engine.json') { 16384 } else { 536870912 }
             $path = Join-Path $discoveryAssets $asset
-            & $curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
+            & $curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
                 --tlsv1.2 --max-redirs 3 --max-time 180 --max-filesize $limit --output $path `
                 ("https://github.com/$Repository/releases/download/$([uri]::EscapeDataString($Release))/$asset")
             $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
@@ -1252,7 +1295,7 @@ try {
             $referenceAssets = $referenceDownload
             foreach ($asset in @('siteops-engine.json', 'siteops-engine.json.attestation.jsonl')) {
                 $limit = if ($asset.EndsWith('.attestation.jsonl')) { 2097152 } else { 16384 }
-                & $curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
+                & $curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
                     --tlsv1.2 --max-redirs 3 --max-time 180 --max-filesize $limit `
                     --output (Join-Path $referenceAssets $asset) `
                     ("https://github.com/$Repository/releases/download/$Release/$asset")
@@ -1300,7 +1343,7 @@ try {
         foreach ($asset in @('siteops-install.zip', 'siteops-install.zip.attestation.jsonl')) {
             $limit = if ($asset.EndsWith('.attestation.jsonl')) { 2097152 } else { 536870912 }
             Stage "Downloading $asset anonymously."
-            & $curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
+            & $curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
                 --tlsv1.2 --max-redirs 3 --max-time 180 --max-filesize $limit `
                 --output (Join-Path $download $asset) ($base + $asset)
             if ($LASTEXITCODE -ne 0 -or
@@ -1373,18 +1416,12 @@ try {
     $expectedTarget = Join-Path $toolHome 'Scripts\siteops.exe'
     Require-PrivateExecutablePath $expectedTarget $toolDirectory
     Require-PrivateExecutablePath $expectedCommand $commandDirectory
-    $env:PATH = $commandDirectory + ';' + $env:PATH
-    $siteops = Native 'siteops.exe'
-    if (-not $siteops -or -not [string]::Equals($siteops, $expectedCommand, [StringComparison]::OrdinalIgnoreCase)) {
-        Fail 'The exposed siteops command does not match the selected build.'
-    }
-    $previousPreference = $ErrorActionPreference
-    try {
+    # The admitted command runs by its exact path, so this session's PATH stays unchanged.
+    $observed = Invoke-Tool {
         $ErrorActionPreference = 'Continue'
-        $observed = & $siteops --version 2>$null
-        $versionExit = $LASTEXITCODE
-    } finally { $ErrorActionPreference = $previousPreference }
-    if ($versionExit -ne 0 -or $observed -cne "siteops $version") {
+        & $expectedCommand --version 2>$null
+    }
+    if ($LASTEXITCODE -ne 0 -or $observed -cne "siteops $version") {
         Fail 'The exposed siteops command does not match the selected build.'
     }
     Stage "Command directory: $commandDirectory."
@@ -1421,7 +1458,7 @@ try {
     }
     Stage 'For native removal, run uv tool uninstall siteops.'
     if ($EnrollSource) {
-        & $siteops source enroll $EnrollSource --source "github:$Repository"
+        Invoke-Tool { & $expectedCommand source enroll $EnrollSource --source "github:$Repository" }
         if ($LASTEXITCODE -ne 0) { Fail 'The approved source could not be enrolled.' }
     }
     if ($assets -eq $download) {
@@ -1465,4 +1502,45 @@ finally {
     if (Test-Path -LiteralPath $download) {
         Remove-Item -LiteralPath $download -Recurse -Force
     }
+}
+}
+
+# The caller's session changes only inside the try below, and its finally gives back the modules
+# and exit status that the session had, however the run ends.
+$private:modules = @('Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Management' | Where-Object {
+    -not (Get-Module -Name $_)
+})
+$private:status = $ExecutionContext.SessionState.PSVariable.Get('global:LASTEXITCODE')
+$private:status = if ($status) { @{ Value = $status.Value } }
+# A refused option ends the run, as it did when the script bound the options itself.
+$ErrorActionPreference = 'Stop'
+try {
+    # Imported by path for this script alone, so PowerShell neither searches the module path for
+    # these commands nor adds them to the caller's session.
+    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1" -Scope Local
+    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Management\Microsoft.PowerShell.Management.psd1" -Scope Local
+    # Splatting $args passes each option by name, except that it separates a value written as
+    # -Name:value from its name, which would turn -Yes:$false into -Yes. Such values go by name
+    # instead. Windows PowerShell -File drops the colon before this point, so there the value lands
+    # on a release option, which the checks refuse.
+    $private:named = @{}
+    $private:arguments = @()
+    for ($private:index = 0; $index -lt $args.Count; $index++) {
+        $private:parameter = if ($null -ne $args[$index]) { $args[$index].PSObject.Properties['<CommandParameterName>'] }
+        if ($parameter -and $index + 1 -lt $args.Count -and
+            ($args[$index].EndsWith(':') -or $args[$index + 1] -is [bool])) {
+            $named[$parameter.Value] = $args[$index + 1]
+            $index++
+        } else {
+            $arguments += , $args[$index]
+        }
+    }
+    Install-SiteOps @arguments @named
+} finally {
+    if ($status) {
+        $global:LASTEXITCODE = $status.Value
+    } elseif ($ExecutionContext.SessionState.PSVariable.Get('global:LASTEXITCODE')) {
+        $ExecutionContext.SessionState.PSVariable.Remove('global:LASTEXITCODE')
+    }
+    if ($modules.Count) { Remove-Module -Name $modules -ErrorAction Ignore }
 }

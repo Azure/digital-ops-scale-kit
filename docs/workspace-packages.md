@@ -405,8 +405,9 @@ archives split across volumes, and ZIP64. Directories are inferred from file pat
 The producer stores highly compressible files when compression would exceed
 the consumer's expansion limit.
 
-Files use POSIX permissions restricted to the owner. On Windows, staging inherits its
-parent's access controls, so the caller must provide a protected parent.
+Files use POSIX permissions restricted to the owner. On Windows, each new file
+and directory has the current user as owner and an explicit DACL for the current
+user, SYSTEM and Administrators.
 Failure removes only paths created by that materialization attempt.
 
 `PackageInspection` retains the metadata file's SHA-256 and size as well as
@@ -525,8 +526,9 @@ Source acquisition supplies an additional source check to `publish` and
 identity before publication or use. See [workspace sources](workspace-sources.md) for
 the download, policy and pinned reuse flow.
 
-New directories use private POSIX modes or an explicit Windows DACL for the
-current user, SYSTEM and Administrators. Existing ownership and access
+New files and directories use private POSIX modes, or on Windows the current
+user as owner and an explicit DACL for the current user, SYSTEM and
+Administrators, also in an elevated terminal. Existing ownership and access
 controls are checked rather than changed. Choose a local filesystem location
 whose ancestors prevent replacement by other users. An existing unmarked
 directory, a filesystem alias or a shared cache path is rejected.

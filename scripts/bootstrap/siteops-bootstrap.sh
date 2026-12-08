@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
+# Sourcing would change the caller's shell options and umask, and a failure would end that shell.
+# Only a sourced script can return outside a function, whatever name the caller gave $0.
+if (return 0 2>/dev/null); then
+  printf 'Run siteops-bootstrap.sh with bash, not source.\n' >&2
+  return 1
+fi
 set -euo pipefail
 umask 077
 
 fail() { printf 'Site Ops installation failed: %s\n' "$1" >&2; exit 1; }
 stage() { printf 'Site Ops installation: %s\n' "$1"; }
 command -v bash >/dev/null || fail "Bash is required."
+# Through sudo, the installation would belong to root and run with this user's settings.
+# A root shell without sudo, as in a container, installs for root as usual.
+if ((EUID == 0)) && [[ -n "${SUDO_USER:-}" ]]; then
+  fail "Run the installer as your own user, without sudo."
+fi
 
 extract_installer_helper() {
   "$python" -I -S -B - "$archive" "$staging" "${engine_version:-}" <<'PY'
@@ -168,7 +179,7 @@ select_uv() {
       fail "The retained native uv copy differs from the selected release. Inspect it before repair."
   else
     stage "Downloading pinned native uv 0.12.20."
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
       --tlsv1.2 --max-redirs 3 --max-time 180 --max-filesize 19827214 -o "$staging/uv.tar.gz" \
       https://github.com/astral-sh/uv/releases/download/0.12.20/uv-x86_64-unknown-linux-gnu.tar.gz ||
       fail "The native uv archive could not be downloaded."
@@ -631,7 +642,7 @@ if ! $commit_supplied; then
     limit=536870912
     if [[ "$asset" == siteops-engine.json ]]; then limit=16384; fi
     if [[ "$asset" == *.attestation.jsonl ]]; then limit=2097152; fi
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
       --tlsv1.2 --max-redirs 3 --max-time 180 --max-filesize "$limit" \
       -o "$discovery_assets/$asset" "https://github.com/$repository/releases/download/$encoded_release/$asset" ||
       fail "The source discovery asset or proof is unavailable or oversized."
@@ -670,7 +681,7 @@ if [[ -n "$content_release" ]]; then
     for asset in siteops-engine.json siteops-engine.json.attestation.jsonl; do
       limit=16384
       if [[ "$asset" == *.attestation.jsonl ]]; then limit=2097152; fi
-      curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
         --tlsv1.2 --max-redirs 3 --max-time 180 --max-filesize "$limit" \
         -o "$reference_assets/$asset" "https://github.com/$repository/releases/download/$release/$asset" ||
         fail "The content release's signed engine reference is unavailable. Use that release's explicit engine installation instructions."
@@ -716,7 +727,7 @@ elif [[ -z "$discovery_assets" || -n "$content_release" ]]; then
     limit=536870912
     if [[ "$asset" == *.attestation.jsonl ]]; then limit=2097152; fi
     stage "Downloading $asset anonymously."
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
       --tlsv1.2 --max-redirs 3 --max-time 180 --max-filesize "$limit" \
       -o "$staging/$asset" "$url$asset" || fail "A required release asset could not be downloaded."
     [[ -s "$staging/$asset" && $(wc -c < "$staging/$asset") -le $limit ]] ||
