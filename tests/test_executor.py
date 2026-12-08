@@ -1606,6 +1606,7 @@ class TestArcProxyPortInUseRetry:
         def __init__(self, *, refuse=None, stops=True):
             self.refuse, self.stops = refuse, stops
             self.stop_calls = self.close_calls = 0
+            self.events = []
 
         @staticmethod
         def popen_options():
@@ -1625,20 +1626,26 @@ class TestArcProxyPortInUseRetry:
 
         def stop(self, _process):
             self.stop_calls += 1
+            self.events.append("stop")
             if not self.stops:
                 raise process_supervision.ProcessSupervisionError("The tree did not stop.")
 
         def close(self):
             self.close_calls += 1
+            self.events.append("close")
 
-    def test_an_interrupt_while_a_port_in_use_attempt_stops_ends_it_once(self):
+    @pytest.mark.parametrize(("stops", "codes"), [
+        (True, []),
+        (False, [ARC_PROXY_EXIT_UNCONFIRMED]),
+    ], ids=["stopped", "unconfirmed"])
+    def test_an_interrupt_while_a_port_in_use_attempt_stops_ends_it_once(self, stops, codes):
         executor = self._executor()
         popen = self._make_popen_factory([{"poll": 1, "stderr": "ERROR: Port 47020 is already in use."}])
-        tree = self._RecordedTree()
-        stops = []
+        tree = self._RecordedTree(stops=stops)
+        asked = []
 
         def interrupted_stop(process, cluster_name, stopped_tree):
-            stops.append(stopped_tree)
+            asked.append(stopped_tree)
             raise KeyboardInterrupt
 
         with patch("siteops.executor.subprocess.Popen", popen), \
@@ -1651,9 +1658,10 @@ class TestArcProxyPortInUseRetry:
                 with executor._arc_proxy("cluster", "rg", "sub"):
                     pytest.fail("An interrupted attempt yielded a session.")
 
-        # The final cleanup does not stop the attempt again through its closed tree.
-        assert stops == [tree] and tree.close_calls == 1
-        assert recorder.documents() == []
+        # The attempt's tree ends before it is closed, since closing a POSIX tree
+        # does not end it, and the final cleanup does not stop it again.
+        assert asked == [tree] and tree.events == ["stop", "close"]
+        assert [document["code"] for document in recorder.documents()] == codes
         assert len(_allocated_arc_port_slots) == 0
 
     @pytest.mark.parametrize(("refuse", "stops", "codes"), [

@@ -997,10 +997,10 @@ def _stop_arc_proxy(
     return ended
 
 
-def _end_unstarted_arc_proxy(
+def _force_stop_arc_proxy(
     process: subprocess.Popen, cluster_name: str, tree: process_supervision.ProcessTree,
 ) -> None:
-    """End a proxy launcher that may never have run, through its tree alone, and close its pipes.
+    """End a proxy through its tree alone, without asking it to stop.
 
     A stop that Site Ops cannot confirm is reported. An interrupt still propagates.
     """
@@ -1010,6 +1010,14 @@ def _end_unstarted_arc_proxy(
         logger.debug("Arc proxy termination failed." if is_redaction_enabled()
                      else f"Failed to end the Arc proxy: {error}")
         _warn_arc_proxy_exit_unconfirmed(cluster_name)
+
+
+def _end_unstarted_arc_proxy(
+    process: subprocess.Popen, cluster_name: str, tree: process_supervision.ProcessTree,
+) -> None:
+    """End a proxy launcher that may never have run, through its tree alone, and close its pipes."""
+    try:
+        _force_stop_arc_proxy(process, cluster_name, tree)
     finally:
         for stream in (process.stdout, process.stderr):
             if stream is not None:
@@ -1707,12 +1715,20 @@ class AzCliExecutor:
                     )
                     # The launcher has exited. Anything it started ends with its
                     # tree, through the same cleanup and warnings as the last attempt.
+                    stopped = False
                     try:
                         ended = _stop_arc_proxy(proxy_process, cluster_name, proxy_tree)
+                        stopped = True
                     finally:
-                        # Even after an interrupt, so the final cleanup does not stop it again.
-                        proxy_tree.close()
-                        proxy_process = proxy_tree = None
+                        try:
+                            if not stopped:
+                                # An interrupt cut the stop short. Closing a POSIX tree
+                                # does not end it, so it ends here first.
+                                _force_stop_arc_proxy(proxy_process, cluster_name, proxy_tree)
+                        finally:
+                            # Even after an interrupt, so the final cleanup does not stop it again.
+                            proxy_tree.close()
+                            proxy_process = proxy_tree = None
                     allocated_port = None
                     drainer = None
                     if not ended:
