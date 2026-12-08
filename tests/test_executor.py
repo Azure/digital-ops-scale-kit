@@ -1600,6 +1600,100 @@ class TestArcProxyPortInUseRetry:
         assert [tree.closed for tree in trees] == [True]
         assert len(_allocated_arc_port_slots) == 0
 
+    class _RecordedTree:
+        """A supervised tree whose stop succeeds, or fails when `stops` is False."""
+
+        def __init__(self, *, refuse=None, stops=True):
+            self.refuse, self.stops = refuse, stops
+            self.stop_calls = self.close_calls = 0
+
+        @staticmethod
+        def popen_options():
+            return {}
+
+        def assign_and_resume(self, _process, _deadline=None):
+            if self.refuse is not None:
+                raise self.refuse
+
+        @staticmethod
+        def launcher_exited(process):
+            return process.poll() is not None
+
+        @staticmethod
+        def wait_for_launcher(process, timeout):
+            process.wait(timeout=timeout)
+
+        def stop(self, _process):
+            self.stop_calls += 1
+            if not self.stops:
+                raise process_supervision.ProcessSupervisionError("The tree did not stop.")
+
+        def close(self):
+            self.close_calls += 1
+
+    def test_an_interrupt_while_a_port_in_use_attempt_stops_ends_it_once(self):
+        executor = self._executor()
+        popen = self._make_popen_factory([{"poll": 1, "stderr": "ERROR: Port 47020 is already in use."}])
+        tree = self._RecordedTree()
+        stops = []
+
+        def interrupted_stop(process, cluster_name, stopped_tree):
+            stops.append(stopped_tree)
+            raise KeyboardInterrupt
+
+        with patch("siteops.executor.subprocess.Popen", popen), \
+             patch("siteops.executor.time.sleep"), \
+             patch.object(process_supervision, "process_tree", lambda: tree), \
+             patch("siteops.executor._stop_arc_proxy", side_effect=interrupted_stop), \
+             patch("siteops.executor._probe_arc_proxy_ready", return_value=False), \
+             recording_warnings() as recorder:
+            with pytest.raises(KeyboardInterrupt):
+                with executor._arc_proxy("cluster", "rg", "sub"):
+                    pytest.fail("An interrupted attempt yielded a session.")
+
+        # The final cleanup does not stop the attempt again through its closed tree.
+        assert stops == [tree] and tree.close_calls == 1
+        assert recorder.documents() == []
+        assert len(_allocated_arc_port_slots) == 0
+
+    @pytest.mark.parametrize(("refuse", "stops", "codes"), [
+        (KeyboardInterrupt(), True, []),
+        (process_supervision.ProcessSupervisionError("No job."), True, []),
+        (process_supervision.ProcessSupervisionError("No job."), False, [ARC_PROXY_EXIT_UNCONFIRMED]),
+    ], ids=["interrupted", "refused", "refused-and-unconfirmed"])
+    def test_a_proxy_launcher_that_never_ran_ends_through_its_tree_alone(self, refuse, stops, codes):
+        executor = self._executor()
+        launcher = MagicMock()
+        launcher.poll.return_value = None
+        launcher.stdout, launcher.stderr = io.StringIO(""), io.StringIO("")
+        popen = MagicMock(return_value=launcher)
+        tree = self._RecordedTree(refuse=refuse, stops=stops)
+        graceful = MagicMock(side_effect=AssertionError("A launcher that never ran was asked to stop."))
+
+        def open_session():
+            with executor._arc_proxy("cluster", "rg", "sub") as session:
+                return session
+
+        with patch("siteops.executor.subprocess.Popen", popen), \
+             patch("siteops.executor.time.sleep"), \
+             patch.object(process_supervision, "process_tree", lambda: tree), \
+             patch("siteops.executor._stop_arc_proxy", graceful), \
+             patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
+             recording_warnings() as recorder:
+            if isinstance(refuse, KeyboardInterrupt):
+                with pytest.raises(KeyboardInterrupt):
+                    open_session()
+            else:
+                session = open_session()
+                assert session.kubeconfig is None and "Failed to start Arc proxy" in session.error
+
+        graceful.assert_not_called()
+        launcher.send_signal.assert_not_called()
+        assert (tree.stop_calls, tree.close_calls) == (1, 1)
+        assert launcher.stdout.closed and launcher.stderr.closed
+        assert [document["code"] for document in recorder.documents()] == codes
+        assert len(_allocated_arc_port_slots) == 0
+
     def test_probe_timeout_with_proxy_still_running_yields_none(self):
         """Probe returns False but proxy is still alive (bound but unresponsive).
         Engine must terminate the proxy and yield None without retrying."""

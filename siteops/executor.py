@@ -997,6 +997,28 @@ def _stop_arc_proxy(
     return ended
 
 
+def _end_unstarted_arc_proxy(
+    process: subprocess.Popen, cluster_name: str, tree: process_supervision.ProcessTree,
+) -> None:
+    """End a proxy launcher that may never have run, through its tree alone, and close its pipes.
+
+    A stop that Site Ops cannot confirm is reported. An interrupt still propagates.
+    """
+    try:
+        tree.stop(process)
+    except Exception as error:
+        logger.debug("Arc proxy termination failed." if is_redaction_enabled()
+                     else f"Failed to end the Arc proxy: {error}")
+        _warn_arc_proxy_exit_unconfirmed(cluster_name)
+    finally:
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
 class UnconfirmedCompletion(str, Enum):
     """Why a provider's final outcome could not be established."""
 
@@ -1607,13 +1629,16 @@ class AzCliExecutor:
                     env=azure_cli_environment(),
                     **proxy_tree.popen_options(),
                 )
+                resumed = False
                 try:
                     proxy_tree.assign_and_resume(proxy_process)
-                except process_supervision.ProcessSupervisionError:
-                    # The launcher never ran, so ending it is its whole stop.
-                    proxy_tree.stop(proxy_process)
-                    proxy_process = None
-                    raise
+                    resumed = True
+                finally:
+                    if not resumed:
+                        # The launcher may never have run, so ending its tree is its
+                        # whole stop, without the request a running proxy gets.
+                        launcher, proxy_process = proxy_process, None
+                        _end_unstarted_arc_proxy(launcher, cluster_name, proxy_tree)
 
                 # Drain from the moment the process exists, so it can never
                 # block on a full pipe.
@@ -1685,10 +1710,10 @@ class AzCliExecutor:
                     try:
                         ended = _stop_arc_proxy(proxy_process, cluster_name, proxy_tree)
                     finally:
+                        # Even after an interrupt, so the final cleanup does not stop it again.
                         proxy_tree.close()
+                        proxy_process = proxy_tree = None
                     allocated_port = None
-                    proxy_process = None
-                    proxy_tree = None
                     drainer = None
                     if not ended:
                         # A process from that attempt may still use the kubeconfig.
