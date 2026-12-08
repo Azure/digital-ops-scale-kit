@@ -492,6 +492,8 @@ def test_a_failed_stop_returns_within_its_bound_while_a_child_holds_the_pipes(mo
     monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: launcher)
     monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
     monkeypatch.setattr(process_supervision, "STOP_SECONDS", 0.2)
+    # The deadline passes after the loop's waits, never before the start on a busy host.
+    monkeypatch.setattr(process_supervision, "time", _RecordingClock())
     outcome = {}
 
     def call():

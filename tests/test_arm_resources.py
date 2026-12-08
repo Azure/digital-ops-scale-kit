@@ -274,6 +274,27 @@ class FakeProcess:
             getattr(stream, "end", lambda: None)()
 
 
+class StepClock:
+    """A clock that moves only when the read loop sleeps, and only once `settled()` holds.
+
+    A deadline then passes after a fixed number of waits, never because a
+    busy host delayed the process start or a reader thread.
+    """
+
+    def __init__(self, settled=lambda: True):
+        self.now = 0.0
+        self.settled = settled
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        waited = time.monotonic() + 10
+        while not self.settled() and time.monotonic() < waited:
+            time.sleep(0.001)
+        self.now += seconds
+
+
 @pytest.fixture
 def controlled_process(monkeypatch, tmp_path):
     calls = []
@@ -573,6 +594,7 @@ def test_cli_bounds_stderr_even_on_success(controlled_process, monkeypatch):
 
 def test_cli_deadline_stops_process_without_returning_live_child(controlled_process, monkeypatch):
     run, _, _, _ = controlled_process
+    monkeypatch.setattr(process_supervision, "time", StepClock())
     monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0.05)
     process = run(FakeProcess(running=True))
     with pytest.raises(ArmResourceError) as error:
@@ -705,6 +727,8 @@ def test_an_error_written_before_the_deadline_names_its_cause(controlled_process
     run, _, _, _ = controlled_process
     monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0.25)
     process = run(FakeProcess(stderr=stderr + f" {RESOURCE_ID}".encode(), running=True))
+    # The error is read before the clock can reach the deadline.
+    monkeypatch.setattr(process_supervision, "time", StepClock(lambda: process.stderr.closed))
     with pytest.raises(ArmResourceError) as error:
         arm_resources_azure_cli.AzureCliArmReader().read(reference())
     assert error.value.code == code
@@ -745,6 +769,7 @@ def test_failed_tree_cleanup_overrides_success_or_timeout(controlled_process, mo
 
     group = UnstoppableGroup()
     monkeypatch.setattr(process_supervision, "process_tree", lambda: group)
+    monkeypatch.setattr(process_supervision, "time", StepClock())
     monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0.05 if running else 0.25)
     with pytest.raises(ArmResourceError) as error:
         arm_resources_azure_cli.AzureCliArmReader().read(reference())
@@ -779,6 +804,10 @@ def test_exited_launcher_with_drained_pipes_stops_remaining_job_child(
 
     group = ChildGroup()
     monkeypatch.setattr(process_supervision, "process_tree", lambda: group)
+    # Both pipes are drained before the clock can reach the deadline.
+    monkeypatch.setattr(
+        process_supervision, "time", StepClock(lambda: process.stdout.closed and process.stderr.closed),
+    )
     monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0.25)
     result = arm_resources_azure_cli.AzureCliArmReader().read(reference())
     assert result.name == "cluster-1"
@@ -825,6 +854,7 @@ def test_exited_launcher_with_pipe_held_by_child_still_times_out(controlled_proc
 
     group = ChildGroup()
     monkeypatch.setattr(process_supervision, "process_tree", lambda: group)
+    monkeypatch.setattr(process_supervision, "time", StepClock())
     monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0.02)
     with pytest.raises(ArmResourceError) as error:
         arm_resources_azure_cli.AzureCliArmReader().read(reference())
