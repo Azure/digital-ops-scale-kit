@@ -7,6 +7,7 @@ Tests cover:
 - Exit codes
 """
 
+import _thread
 import json
 import os
 import re
@@ -3860,26 +3861,99 @@ class TestTermination:
         assert exits == [128 + signal.SIGTERM]
         assert "could not confirm that every Azure CLI call it was running ended" in capfd.readouterr().err
 
-    def test_termination_during_a_start_on_this_thread_ends_that_tree_too(self, trees, exits):
+    def test_termination_during_a_start_ends_that_tree_and_holds_the_thread(self, trees, exits):
         launcher = _Started()
-        trees.admit(tree := _EndableTree())
+        tree = _EndableTree()
+        reached = []
 
+        def start():
+            trees.admit(tree)
+            # The signal arrives while this thread starts the call.
+            cli_module._terminate(signal.SIGTERM, None)
+            reached.append(("handler returned", list(exits), trees.stopping))
+            trees.enter(tree, launcher)
+            reached.append("back in the caller")
+
+        starting = threading.Thread(target=start, daemon=True)
+        starting.start()
+        try:
+            waited = time.monotonic() + 10
+            while not exits and time.monotonic() < waited:
+                time.sleep(0.01)
+            assert (exits, launcher.kills) == ([128 + signal.SIGTERM], 1)
+            # The start finished, but its thread never returned to code that could write a result.
+            assert reached == [("handler returned", [], True)]
+        finally:
+            trees._released.set()
+            starting.join(10)
+
+    def test_a_termination_that_cannot_start_its_thread_still_exits(self, trees, exits, monkeypatch):
+        trees.admit(_EndableTree())
+
+        class NoThreads(threading.Thread):
+            def start(self):
+                raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(cli_module, "threading", SimpleNamespace(**{**vars(threading), "Thread": NoThreads}))
+        monkeypatch.setattr(cli_module, "_TERMINATION_WAIT_SECONDS", 0.2)
         cli_module._terminate(signal.SIGTERM, None)
+        # It cannot wait for its own start, so it exits without it rather than hold this thread.
+        assert exits == [128 + signal.SIGTERM]
 
-        # The handler returned, so the interrupted start can finish.
-        observed = (list(exits), launcher.kills)
-        # Found before the start finishes, while the handler's thread still waits for it.
-        ending = [thread for thread in threading.enumerate() if thread.name == "siteops-termination"]
-        trees.enter(tree, launcher)
-        for thread in ending:
-            thread.join(timeout=10)
-        assert observed == ([], 0)
-        assert len(ending) == 1 and not ending[0].is_alive()
-        assert (exits, launcher.kills) == ([128 + signal.SIGTERM], 1)
+    def test_a_termination_during_a_start_writes_no_result(self):
+        site_ops = r"""
+import os, signal, sys, time
+from siteops import cli, process_supervision
+
+cli._install_termination_handler()
+
+
+def slow_notice(message):
+    # A slow stderr: the exit comes well after the call ends.
+    time.sleep(0.5)
+    os.write(2, message)
+
+
+cli._write_error = slow_notice
+cli._TERMINATION_MESSAGE_SECONDS = 1.0
+start = process_supervision.subprocess.Popen
+
+
+def interrupted_start(*args, **kwargs):
+    signal.raise_signal(signal.SIGTERM)
+    return start(*args, **kwargs)
+
+
+process_supervision.subprocess.Popen = interrupted_start
+try:
+    process_supervision.run(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        timeout=30, env=None, stdout_limit=1024, stderr_limit=1024, tool="Azure CLI",
+    )
+except Exception as error:
+    print("result:", type(error).__name__, flush=True)
+print("result: written", flush=True)
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", site_ops], stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+        )
+        assert completed.stdout == b"", completed.stderr
+        assert completed.returncode == 128 + signal.SIGTERM
+        assert b"Site Ops received SIGTERM" in completed.stderr
 
     def test_termination_exits_while_a_full_stderr_blocks_its_message(self, trees, exits, monkeypatch):
         released = threading.Event()
-        monkeypatch.setattr(cli_module, "_write_error", lambda _message: released.wait(30))
+        written = []
+
+        def blocked(message):
+            written.append(message)
+            released.wait(30)
+
+        monkeypatch.setattr(cli_module, "_write_error", blocked)
+        # A full pipe: POSIX finds no room within the wait, and a Windows write blocks.
+        monkeypatch.setattr(
+            cli_module.select, "select", lambda _read, _write, _error, wait: (time.sleep(wait), ([], [], []))[1],
+        )
         ending = threading.Thread(target=cli_module._terminate, args=(signal.SIGTERM, None), daemon=True)
         started = time.monotonic()
         ending.start()
@@ -3887,9 +3961,30 @@ class TestTermination:
             ending.join(5)
             assert exits == [128 + signal.SIGTERM]
             assert time.monotonic() - started < 5
+            assert bool(written) is (os.name == "nt")
         finally:
             released.set()
             ending.join(10)
+
+    def test_termination_writes_its_notice_while_the_interrupted_thread_starts_a_thread(
+        self, trees, exits, capfd,
+    ):
+        finished = threading.Event()
+
+        def terminate():
+            try:
+                cli_module._terminate(signal.SIGTERM, None)
+            finally:
+                finished.set()
+
+        # The signal interrupted a thread inside `threading.Thread.start`, which holds this lock.
+        with threading._active_limbo_lock:
+            _thread.start_new_thread(terminate, ())
+            completed = finished.wait(5)
+        finished.wait(10)
+        assert completed
+        assert exits == [128 + signal.SIGTERM]
+        assert "Site Ops received SIGTERM" in capfd.readouterr().err
 
     @pytest.mark.parametrize("name", _TERMINATION_SIGNALS)
     def test_a_termination_signal_the_caller_ignores_stays_ignored(self, name):

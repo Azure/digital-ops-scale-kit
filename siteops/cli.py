@@ -18,10 +18,12 @@ Commands:
 Global options precede the command. `-v/--verbose` enables debug logging.
 """
 
+import _thread
 import argparse
 import json
 import logging
 import os
+import select
 import signal
 import sys
 import threading
@@ -1545,6 +1547,37 @@ def _write_error(message: bytes) -> None:
         pass
 
 
+def _write_termination_notice(message: bytes) -> None:
+    """Write `message` to stderr unless a full pipe would hold up the exit.
+
+    Neither way takes a lock that the interrupted thread can hold, including
+    the one `threading.Thread.start` takes.
+    """
+    if os.name != "nt":
+        try:
+            # A pipe reported writable takes a message this short whole, without blocking.
+            if select.select([], [2], [], _TERMINATION_MESSAGE_SECONDS)[1]:
+                _write_error(message)
+        except (OSError, ValueError):
+            pass
+        return
+    # Windows cannot wait for room in a pipe, so a thread writes and the exit waits for it briefly.
+    written = _thread.allocate_lock()
+    written.acquire()
+
+    def write() -> None:
+        try:
+            _write_error(message)
+        finally:
+            written.release()
+
+    try:
+        _thread.start_new_thread(write, ())
+    except RuntimeError:
+        return
+    written.acquire(timeout=_TERMINATION_MESSAGE_SECONDS)
+
+
 def _install_termination_handler() -> Callable[[], None]:
     """End every Azure CLI process tree when Site Ops is asked to terminate.
 
@@ -1596,20 +1629,21 @@ def _terminate(signum: int, frame: FrameType | None) -> None:
                 f"Site Ops received {signal.Signals(signum).name} and {outcome}. Work already "
                 "accepted by Azure is not cancelled. Inspect the Sites before retrying.\n"
             ).encode("utf-8")
-            # A full stderr pipe would block the write, so it runs on its own
-            # thread and the exit does not wait for it beyond a moment.
             try:
-                writer = threading.Thread(target=_write_error, args=(message,), daemon=True)
-                writer.start()
-                writer.join(_TERMINATION_MESSAGE_SECONDS)
+                _write_termination_notice(message)
             finally:
                 os._exit(128 + signum)
 
-    if process_supervision.starting_on_this_thread():
-        # The signal interrupted this thread while it started a call. Let the
-        # start finish, so that its tree ends with the rest.
-        threading.Thread(target=end, name="siteops-termination").start()
-        return
+    if process_supervision.stop_after_start_on_this_thread():
+        # The signal interrupted this thread while it started a call. The start
+        # finishes, so its tree ends with the rest, and this thread then waits
+        # for the exit, so it cannot write a result first.
+        try:
+            threading.Thread(target=end, name="siteops-termination").start()
+            return
+        except RuntimeError:
+            # No thread can start, so the exit happens here, without that start.
+            pass
     end()
 
 

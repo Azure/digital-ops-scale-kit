@@ -860,6 +860,53 @@ def test_a_termination_waits_for_a_start_under_way_within_its_bound(trees):
     starting.join()
 
 
+def test_a_termination_ends_running_trees_before_it_waits_for_a_start(trees):
+    running, late = _Started(), _Started()
+    killed = threading.Event()
+
+    class SignalledTree(_EndableTree):
+        def kill(self, process):
+            killed.set()
+            return super().kill(process)
+
+    trees.admit(running_tree := SignalledTree())
+    trees.enter(running_tree, running)
+    entered = threading.Event()
+    starting = _start_on_a_site_thread(trees, _EndableTree(), late, entered=entered)
+    outcome = {}
+    stopping = threading.Thread(target=lambda: outcome.update(ended=process_supervision.stop_every_tree(30.0)))
+    stopping.start()
+    try:
+        # The running tree ends while the other start is still under way.
+        assert killed.wait(5)
+        assert (running.kills, late.kills) == (1, 0)
+    finally:
+        entered.set()
+        starting.join(10)
+        stopping.join(10)
+    assert outcome["ended"] is True
+    assert (running.kills, late.kills) == (1, 1)
+
+
+def test_without_waitid_a_termination_does_not_reap_a_launcher(monkeypatch):
+    monkeypatch.delattr(process_supervision.os, "waitid", raising=False)
+    polls = []
+
+    class Launcher:
+        returncode = None
+
+        def poll(self):
+            polls.append(self)
+            return None
+
+    entry = process_supervision._Entry(process_supervision.PosixProcessGroup(), 0, Launcher())
+    assert process_supervision._exited(entry) is False
+    entry.process.returncode = -9
+    assert process_supervision._exited(entry) is True
+    # The call that runs the launcher reaps it, and may be inside `wait` while the handler runs.
+    assert polls == []
+
+
 @pytest.mark.parametrize("stuck", ["start", "refused"])
 def test_a_termination_that_cannot_confirm_returns_at_its_bound(stuck, trees):
     entered = threading.Event()

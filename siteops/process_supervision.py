@@ -481,6 +481,10 @@ class _Trees:
         self._changed = threading.Condition()
         self._entries: dict[int, _Entry] = {}
         self.stopping = False
+        # The thread a termination interrupted while it started a call, and
+        # what releases it. Nothing sets it while Site Ops runs: the exit ends it.
+        self._held: int | None = None
+        self._released = threading.Event()
 
     def admit(self, tree: ProcessTree) -> None:
         with self._changed:
@@ -494,33 +498,61 @@ class _Trees:
             if entry is not None:
                 entry.process = process
                 self._changed.notify_all()
+        self._hold_a_stopped_start()
 
     def leave(self, tree: ProcessTree) -> None:
         with self._changed:
             if self._entries.pop(id(tree), None) is not None:
                 self._changed.notify_all()
+        self._hold_a_stopped_start()
 
-    def starting_on_this_thread(self) -> bool:
+    def stop_after_start_on_this_thread(self) -> bool:
+        """If this thread is starting a call, stop admitting trees and return True.
+
+        That start then finishes, so a termination ends its tree with the
+        rest, and this thread waits in `enter` or `leave` for the exit rather
+        than return to a caller that could report a result first.
+        """
         thread = threading.get_ident()
         with self._changed:
-            return any(entry.thread == thread and entry.process is None for entry in self._entries.values())
+            if not any(entry.thread == thread and entry.process is None for entry in self._entries.values()):
+                return False
+            self.stopping = True
+            self._held = thread
+            return True
+
+    def _hold_a_stopped_start(self) -> None:
+        if self._held == threading.get_ident():
+            self._released.wait()
 
     def stop_every_tree(self, wait: float) -> bool:
         deadline = time.monotonic() + wait
+        ended = True
+        killed: dict[int, _Entry] = {}
+
+        def kill_running() -> None:
+            nonlocal ended
+            for key, entry in self._entries.items():
+                if entry.process is not None and key not in killed:
+                    killed[key] = entry
+                    try:
+                        ended = entry.tree.kill(entry.process) and ended
+                    except Exception:
+                        ended = False
+
         with self._changed:
             self.stopping = True
+            # Under the lock, so no tree closes while it is being ended. Running
+            # trees end first, so a start still under way does not delay them.
+            kill_running()
             self._changed.wait_for(
                 lambda: all(entry.process is not None for entry in self._entries.values()),
-                timeout=wait,
+                timeout=max(0.0, deadline - time.monotonic()),
             )
-            ended = not any(entry.process is None for entry in self._entries.values())
-            running = [entry for entry in self._entries.values() if entry.process is not None]
-            # Under the lock, so no tree closes while it is being ended.
-            for entry in running:
-                try:
-                    ended = entry.tree.kill(entry.process) and ended
-                except Exception:
-                    ended = False
+            if any(entry.process is None for entry in self._entries.values()):
+                ended = False
+            kill_running()
+        running = list(killed.values())
         # A delivered kill cannot be ignored, so this only gives the launchers
         # time to exit before Site Ops does. It does not reap a launcher, so the
         # call that runs it still owns its exit.
@@ -533,6 +565,10 @@ class _Trees:
 
 
 def _exited(entry: _Entry) -> bool:
+    if isinstance(entry.tree, PosixProcessGroup) and not hasattr(os, "waitid"):
+        # Seeing the exit there reaps the launcher, which belongs to the call
+        # that runs it and which a termination may have interrupted inside `wait`.
+        return entry.process.returncode is not None
     try:
         return entry.tree.launcher_exited(entry.process)
     except Exception:
@@ -559,18 +595,22 @@ def process_tree() -> ProcessTree:
 def stop_every_tree(wait: float) -> bool:
     """End every supervised tree, and refuse to start another one.
 
-    For a termination signal: a tree whose process is still starting on
-    another thread gets up to `wait` seconds to start, then every running
-    tree is ended without waiting for its caller, and its launcher gets the
-    rest of `wait` to exit. Returns whether every start finished and the
-    operating system accepted every end.
+    For a termination signal: every running tree is ended at once, without
+    waiting for its caller. A tree whose process is still starting on another
+    thread gets up to `wait` seconds to start and is then ended too, and the
+    launchers get the rest of `wait` to exit. Returns whether every start
+    finished and the operating system accepted every end.
     """
     return _TREES.stop_every_tree(wait)
 
 
-def starting_on_this_thread() -> bool:
-    """Whether this thread is between admitting a tree and starting its process."""
-    return _TREES.starting_on_this_thread()
+def stop_after_start_on_this_thread() -> bool:
+    """For a termination: whether this thread is between admitting a tree and starting its process.
+
+    If it is, no tree starts from now on, and once that start finishes or
+    fails this thread waits for the process to exit instead of returning.
+    """
+    return _TREES.stop_after_start_on_this_thread()
 
 
 @dataclass(frozen=True)
