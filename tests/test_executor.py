@@ -1601,10 +1601,15 @@ class TestArcProxyPortInUseRetry:
         assert len(_allocated_arc_port_slots) == 0
 
     class _RecordedTree:
-        """A supervised tree whose stop succeeds, or fails when `stops` is False."""
+        """A supervised tree whose stop succeeds, or fails when `stops` is False.
 
-        def __init__(self, *, refuse=None, stops=True):
+        `interrupt_wait` is raised from every wait for the launcher, and
+        `interrupt_stop` from the first stop only.
+        """
+
+        def __init__(self, *, refuse=None, stops=True, interrupt_wait=None, interrupt_stop=None):
             self.refuse, self.stops = refuse, stops
+            self.interrupt_wait, self.interrupt_stop = interrupt_wait, interrupt_stop
             self.stop_calls = self.close_calls = 0
             self.events = []
 
@@ -1620,13 +1625,18 @@ class TestArcProxyPortInUseRetry:
         def launcher_exited(process):
             return process.poll() is not None
 
-        @staticmethod
-        def wait_for_launcher(process, timeout):
+        def wait_for_launcher(self, process, timeout):
+            self.events.append("wait")
+            if self.interrupt_wait is not None:
+                raise self.interrupt_wait
             process.wait(timeout=timeout)
 
         def stop(self, _process):
             self.stop_calls += 1
             self.events.append("stop")
+            if self.interrupt_stop is not None:
+                interrupt, self.interrupt_stop = self.interrupt_stop, None
+                raise interrupt
             if not self.stops:
                 raise process_supervision.ProcessSupervisionError("The tree did not stop.")
 
@@ -1638,29 +1648,51 @@ class TestArcProxyPortInUseRetry:
         (True, []),
         (False, [ARC_PROXY_EXIT_UNCONFIRMED]),
     ], ids=["stopped", "unconfirmed"])
-    def test_an_interrupt_while_a_port_in_use_attempt_stops_ends_it_once(self, stops, codes):
+    def test_an_interrupt_while_a_port_in_use_attempt_stops_ends_it_before_its_close(self, stops, codes):
         executor = self._executor()
         popen = self._make_popen_factory([{"poll": 1, "stderr": "ERROR: Port 47020 is already in use."}])
-        tree = self._RecordedTree(stops=stops)
-        asked = []
-
-        def interrupted_stop(process, cluster_name, stopped_tree):
-            asked.append(stopped_tree)
-            raise KeyboardInterrupt
+        # The stop of the attempt's tree is interrupted.
+        tree = self._RecordedTree(stops=stops, interrupt_stop=KeyboardInterrupt())
 
         with patch("siteops.executor.subprocess.Popen", popen), \
              patch("siteops.executor.time.sleep"), \
              patch.object(process_supervision, "process_tree", lambda: tree), \
-             patch("siteops.executor._stop_arc_proxy", side_effect=interrupted_stop), \
              patch("siteops.executor._probe_arc_proxy_ready", return_value=False), \
              recording_warnings() as recorder:
             with pytest.raises(KeyboardInterrupt):
                 with executor._arc_proxy("cluster", "rg", "sub"):
                     pytest.fail("An interrupted attempt yielded a session.")
 
-        # The attempt's tree ends before it is closed, since closing a POSIX tree
-        # does not end it, and the final cleanup does not stop it again.
-        assert asked == [tree] and tree.events == ["stop", "close"]
+        # The tree is stopped again before it is closed, since closing a POSIX tree
+        # does not end it, and the final cleanup does not stop it a third time.
+        assert tree.events == ["stop", "stop", "close"]
+        assert [document["code"] for document in recorder.documents()] == codes
+        assert len(_allocated_arc_port_slots) == 0
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+    @pytest.mark.parametrize(("stops", "codes"), [
+        (True, []),
+        (False, [ARC_PROXY_EXIT_UNCONFIRMED]),
+    ], ids=["stopped", "unconfirmed"])
+    def test_an_interrupt_while_the_final_cleanup_asks_the_proxy_to_stop_ends_it_before_its_close(
+        self, interrupt, stops, codes,
+    ):
+        executor = self._executor()
+        popen = self._make_popen_factory([{"poll": None}])
+        tree = self._RecordedTree(stops=stops, interrupt_wait=interrupt())
+
+        with patch("siteops.executor.subprocess.Popen", popen), \
+             patch("siteops.executor.time.sleep"), \
+             patch.object(process_supervision, "process_tree", lambda: tree), \
+             patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
+             recording_warnings() as recorder:
+            with pytest.raises(interrupt):
+                with executor._arc_proxy("cluster", "rg", "sub") as session:
+                    assert session.kubeconfig
+
+        # The running proxy was asked to stop, and the interrupt in that wait
+        # still ends its tree before the tree is closed and its port released.
+        assert tree.events == ["wait", "stop", "close"]
         assert [document["code"] for document in recorder.documents()] == codes
         assert len(_allocated_arc_port_slots) == 0
 

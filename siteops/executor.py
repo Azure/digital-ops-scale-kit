@@ -951,10 +951,21 @@ def _stop_arc_proxy(
     cluster connection. A launcher that did not exit when asked is reported
     with what Site Ops observed, and a tree whose end Site Ops cannot confirm
     is reported as unconfirmed. Ordinary failures of these steps are handled
-    here, so the caller's cleanup and the step's outcome survive them. An
-    interrupt still propagates. Returns whether Site Ops confirmed that the
-    tree ended.
+    here, so the caller's cleanup and the step's outcome survive them.
+    Anything that still escapes, such as an interrupt, first ends the tree
+    through its stop alone, since closing a POSIX tree does not end it, and
+    then propagates. Returns whether Site Ops confirmed that the tree ended.
     """
+    try:
+        return _ask_then_stop_arc_proxy(process, cluster_name, tree)
+    except BaseException:
+        _force_stop_arc_proxy(process, cluster_name, tree)
+        raise
+
+
+def _ask_then_stop_arc_proxy(
+    process: subprocess.Popen, cluster_name: str, tree: process_supervision.ProcessTree,
+) -> bool:
     logger.debug("Terminating Arc proxy...")
     asked = True
     exited = _launcher_exited(process, tree)
@@ -1715,20 +1726,12 @@ class AzCliExecutor:
                     )
                     # The launcher has exited. Anything it started ends with its
                     # tree, through the same cleanup and warnings as the last attempt.
-                    stopped = False
                     try:
                         ended = _stop_arc_proxy(proxy_process, cluster_name, proxy_tree)
-                        stopped = True
                     finally:
-                        try:
-                            if not stopped:
-                                # An interrupt cut the stop short. Closing a POSIX tree
-                                # does not end it, so it ends here first.
-                                _force_stop_arc_proxy(proxy_process, cluster_name, proxy_tree)
-                        finally:
-                            # Even after an interrupt, so the final cleanup does not stop it again.
-                            proxy_tree.close()
-                            proxy_process = proxy_tree = None
+                        # Even after an interrupt, so the final cleanup does not stop it again.
+                        proxy_tree.close()
+                        proxy_process = proxy_tree = None
                     allocated_port = None
                     drainer = None
                     if not ended:
