@@ -2479,6 +2479,16 @@ class TestPortRetrySurvivesABoundedTail:
     retryable collision into a hard failure once the proxy was chatty enough.
     """
 
+    @staticmethod
+    def _creation(options):
+        """The executor's process creation options, for a stand-in started in its place.
+
+        It then starts suspended in its new group as the executor starts it. A
+        stand-in that ran at once could exit before the executor placed it in
+        its job, which refuses an exited process.
+        """
+        return {name: options[name] for name in ("creationflags", "start_new_session") if name in options}
+
     def _proxy_writing(self, trailing_lines: int, popen=None, **options) -> subprocess.Popen:
         """Start a proxy that reports a port collision then keeps talking.
 
@@ -2573,8 +2583,8 @@ class TestPortRetrySurvivesABoundedTail:
         attempts: list[subprocess.Popen] = []
         real_popen = subprocess.Popen
 
-        def spawn(*_args, **_kwargs):
-            process = self._proxy_writing(trailing, popen=real_popen)
+        def spawn(*_args, **kwargs):
+            process = self._proxy_writing(trailing, popen=real_popen, **self._creation(kwargs))
             attempts.append(process)
             return process
 
@@ -2614,7 +2624,7 @@ class TestPortRetrySurvivesABoundedTail:
         attempts: list[subprocess.Popen] = []
         real_popen = subprocess.Popen
 
-        def spawn(*_args, **_kwargs):
+        def spawn(*_args, **kwargs):
             process = real_popen(
                 [
                     sys.executable,
@@ -2627,6 +2637,7 @@ class TestPortRetrySurvivesABoundedTail:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **self._creation(kwargs),
             )
             attempts.append(process)
             return process
@@ -2672,10 +2683,7 @@ class TestPortRetrySurvivesABoundedTail:
 
         def spawn(cmd, *_args, **kwargs):
             ports.append(int(cmd[cmd.index("--port") + 1]))
-            # Started suspended in its new group as the executor starts it. A stand-in that ran at
-            # once could exit before the executor placed it in its job, which refuses an exited process.
-            creation = {name: kwargs[name] for name in ("creationflags", "start_new_session") if name in kwargs}
-            process = self._proxy_writing(0, popen=real_popen, **creation)
+            process = self._proxy_writing(0, popen=real_popen, **self._creation(kwargs))
             attempts.append(process)
             return process
 
@@ -2719,7 +2727,7 @@ class TestPortRetrySurvivesABoundedTail:
         real_popen = subprocess.Popen
         attempts: list[subprocess.Popen] = []
 
-        def spawn(*_args, **_kwargs):
+        def spawn(*_args, **kwargs):
             process = real_popen(
                 [sys.executable, "-c", "import sys; sys.stderr.write('nope\\n'); sys.exit(1)"],
                 stdout=subprocess.PIPE,
@@ -2727,6 +2735,7 @@ class TestPortRetrySurvivesABoundedTail:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **self._creation(kwargs),
             )
             attempts.append(process)
             return process
