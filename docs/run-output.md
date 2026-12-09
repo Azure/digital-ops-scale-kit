@@ -398,9 +398,13 @@ Windows that is every process the call started. If Site Ops itself is ended at
 once between starting a call and placing it in its job, the call's first
 process can remain, suspended, without running. On Linux and macOS it is every
 process in the call's process group, so a process that moves itself to another
-group or session is outside it. On macOS, which is not a supported operator
-platform, Python cannot see that a process exited without releasing its ID, so
-a stop can in rare cases signal a new group that took that ID.
+group or session is outside it. Each call runs in its own process group, so a
+signal sent only to Site Ops' process group does not reach it. If Site Ops is
+ended without cleanup, such as by SIGKILL, a call on Linux or macOS runs until
+it finishes, and an Arc proxy keeps running until it is stopped. On macOS,
+which is not a supported operator platform, Python cannot see that a process
+exited without releasing its ID, so a stop can in rare cases signal a new group
+that took that ID.
 
 ## Preparation failures
 
