@@ -635,6 +635,8 @@ class _HeldInterrupts:
     def __init__(self) -> None:
         self.requested = False
         self._previous: Any = None
+        # Bound once, since each `self._record` is a new object and restore() compares identity.
+        self._handler = self._record
 
     @classmethod
     def hold(cls) -> _HeldInterrupts | None:
@@ -649,7 +651,7 @@ class _HeldInterrupts:
             return None
         held = cls()
         try:
-            held._previous = signal.signal(signal.SIGINT, held._record)
+            held._previous = signal.signal(signal.SIGINT, held._handler)
         except (OSError, ValueError):  # pragma: no cover - host restriction
             return None
         return held
@@ -658,7 +660,9 @@ class _HeldInterrupts:
         self.requested = True
 
     def restore(self) -> None:
-        signal.signal(signal.SIGINT, self._previous)
+        """Restore the previous handler, unless another one was installed during the call."""
+        if signal.getsignal(signal.SIGINT) is self._handler:
+            signal.signal(signal.SIGINT, self._previous)
 
     def release(self) -> None:
         """Restore the previous handler, then raise an interrupt recorded meanwhile."""
@@ -690,10 +694,14 @@ def run(
     names the program in messages.
 
     On the main thread, while Python's own SIGINT handler is installed, Ctrl+C
-    is held from before the tree exists until it is stopped and closed: the
-    call starts nothing more, stops the tree, restores the handler and raises
-    `KeyboardInterrupt`, in place of any other outcome. Any other SIGINT
-    handler, such as Site Ops' stop handler during execution, stays in effect.
+    is held from before the tree exists until it is stopped and closed. A
+    request recorded before the start starts nothing. One recorded during the
+    start ends the process before it joins its tree, so a Windows launcher
+    never runs, and one recorded later ends the tree by the next poll. The
+    call then restores the handler, unless another one was installed
+    meanwhile, and raises `KeyboardInterrupt` in place of any other outcome.
+    Any other SIGINT handler, such as Site Ops' stop handler during
+    execution, stays in effect.
     """
     deadline = time.monotonic() + timeout
     prepared = prepare_process_args(argv)
@@ -798,6 +806,8 @@ def _supervise(
             process = start()
         except OSError as error:
             raise ProcessStartError(str(error)) from error
+        # Before it joins its tree, so a suspended Windows launcher is ended without running.
+        interrupt_if_requested()
         try:
             tree.assign_and_resume(process, deadline)
         except DeadlinePassed:

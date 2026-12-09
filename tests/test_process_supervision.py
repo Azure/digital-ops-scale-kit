@@ -345,12 +345,16 @@ while time.monotonic() < deadline and not os.path.exists(beat + ".stop"):
 def test_ctrl_c_during_a_call_stops_its_whole_tree_before_it_raises(heartbeat, tmp_path, python_sigint):
     launcher = tmp_path / "launcher.beat"
     pressed = []
+    # Set once the call has returned, so no Ctrl+C reaches Python's own handler outside it.
+    returned, gate = threading.Event(), threading.Lock()
 
     def press_ctrl_c():
         # Only while the launcher and its child both run.
         if _beats(heartbeat, within=30) and _beats(launcher, within=30):
-            pressed.append(time.monotonic())
-            signal.raise_signal(signal.SIGINT)
+            with gate:
+                if not returned.is_set():
+                    pressed.append(time.monotonic())
+                    signal.raise_signal(signal.SIGINT)
 
     presser = threading.Thread(target=press_ctrl_c, daemon=True)
     presser.start()
@@ -362,8 +366,10 @@ def test_ctrl_c_during_a_call_stops_its_whole_tree_before_it_raises(heartbeat, t
             )
     finally:
         raised = time.monotonic()
-        presser.join(60)
+        with gate:
+            returned.set()
         launcher.with_name(launcher.name + ".stop").write_text("")
+        presser.join(60)
     # The call acts on the request at once, not at its 60 second timeout.
     assert pressed and raised - pressed[0] < 15
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
@@ -420,6 +426,102 @@ def _run_finished(monkeypatch, tree):
     monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: _Finished())
     monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
     return process_supervision.run(["az"], timeout=5, env=None, stdout_limit=64, stderr_limit=64)
+
+
+class _UnreadPipe:
+    """A pipe that records whether a reader ever read it."""
+
+    def __init__(self, reads):
+        self.reads = reads
+
+    def read(self, _size=-1):
+        self.reads.append(self)
+        return b""
+
+    def close(self):
+        pass
+
+
+class _JoiningTree(_SignalledTree):
+    """A tree that records whether the launcher joined it."""
+
+    def assign_and_resume(self, _process, _deadline=None):
+        self.events.append("assigned")
+
+
+def test_ctrl_c_during_the_start_ends_the_process_before_it_joins_its_tree(monkeypatch, python_sigint):
+    tree = _JoiningTree(None)
+    reads = []
+
+    def start(*_args, **_kwargs):
+        # Ctrl+C while the operating system creates the process.
+        launcher = _Finished()
+        launcher.stdout, launcher.stderr = _UnreadPipe(reads), _UnreadPipe(reads)
+        signal.raise_signal(signal.SIGINT)
+        return launcher
+
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", start)
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
+    with pytest.raises(KeyboardInterrupt):
+        process_supervision.run(["az"], timeout=5, env=None, stdout_limit=64, stderr_limit=64)
+    # A suspended Windows launcher outside its job never runs, and no reader started.
+    assert tree.events[0] == "stopped" and set(tree.events[1:]) == {"close"}
+    assert reads == []
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+class _FailingTree(_SignalledTree):
+    """A tree whose launcher missed its deadline or whose stop failed, with Ctrl+C during the stop."""
+
+    def __init__(self, failure):
+        super().__init__("stop")
+        self.failure = failure
+
+    def assign_and_resume(self, _process, _deadline=None):
+        if self.failure == "deadline":
+            raise process_supervision.DeadlinePassed()
+
+    def stop(self, process):
+        super().stop(process)
+        if self.failure == "stop":
+            raise process_supervision.ProcessSupervisionError("The tree did not stop.")
+
+
+@pytest.mark.parametrize("failure", ["deadline", "stop"])
+def test_ctrl_c_during_the_stop_replaces_another_error(monkeypatch, python_sigint, failure):
+    tree = _FailingTree(failure)
+    # Without the interrupt, the call raises TimeoutExpired or ProcessSupervisionError.
+    with pytest.raises(KeyboardInterrupt):
+        _run_finished(monkeypatch, tree)
+    assert tree.events[0] == "stopped"
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+@pytest.mark.parametrize("recorded", [False, True], ids=["no-request", "recorded-request"])
+def test_a_sigint_handler_installed_during_the_call_stays(monkeypatch, python_sigint, recorded):
+    received = []
+
+    def installed(signum, _frame):
+        received.append(signum)
+
+    class Replacing(_SignalledTree):
+        def stop(self, process):
+            if recorded:
+                signal.raise_signal(signal.SIGINT)
+            # Another part of the program installs its own handler during the call.
+            signal.signal(signal.SIGINT, installed)
+            super().stop(process)
+
+    try:
+        if recorded:
+            with pytest.raises(KeyboardInterrupt):
+                _run_finished(monkeypatch, Replacing(None))
+        else:
+            assert _run_finished(monkeypatch, Replacing(None)) == process_supervision.Completed(0, b"", b"")
+        assert signal.getsignal(signal.SIGINT) is installed
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    assert received == []
 
 
 def test_ctrl_c_during_the_stop_does_not_cut_it_short(monkeypatch, python_sigint):
