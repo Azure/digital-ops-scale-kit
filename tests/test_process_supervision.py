@@ -1,6 +1,7 @@
 """Every Azure CLI call stops its whole process tree at its deadline, limit or interrupt."""
 
 import ctypes
+import io
 import os
 import signal
 import site
@@ -319,6 +320,174 @@ def test_an_interrupt_survives_a_tree_stop_that_fails(monkeypatch):
     assert tree.stopped
     launcher.stdout.close()
     launcher.stderr.close()
+
+
+@pytest.fixture
+def python_sigint():
+    """Python's own SIGINT handler, as Site Ops has it while it prepares a run."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, previous)
+
+
+# Starts CHILD with the heartbeat argv[2], then beats into argv[3] itself.
+BEATING_LAUNCHER = r"""
+import os, subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]], stdin=subprocess.DEVNULL)
+beat, deadline = sys.argv[3], time.monotonic() + 60
+while time.monotonic() < deadline and not os.path.exists(beat + ".stop"):
+    with open(beat, "a") as stream:
+        stream.write(".")
+    time.sleep(0.05)
+"""
+
+
+def test_ctrl_c_during_a_call_stops_its_whole_tree_before_it_raises(heartbeat, tmp_path, python_sigint):
+    launcher = tmp_path / "launcher.beat"
+    pressed = []
+
+    def press_ctrl_c():
+        # Only while the launcher and its child both run.
+        if _beats(heartbeat, within=30) and _beats(launcher, within=30):
+            pressed.append(time.monotonic())
+            signal.raise_signal(signal.SIGINT)
+
+    presser = threading.Thread(target=press_ctrl_c, daemon=True)
+    presser.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            process_supervision.run(
+                [PYTHON, "-c", BEATING_LAUNCHER, CHILD, str(heartbeat), str(launcher)],
+                timeout=60, env=None, stdout_limit=1024, stderr_limit=1024, tool="Azure CLI",
+            )
+    finally:
+        raised = time.monotonic()
+        presser.join(60)
+        launcher.with_name(launcher.name + ".stop").write_text("")
+    # The call acts on the request at once, not at its 60 second timeout.
+    assert pressed and raised - pressed[0] < 15
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    assert not _beats(heartbeat, within=1.5), "the child outlived the interrupted call"
+    assert not _beats(launcher, within=1.5), "the launcher outlived the interrupted call"
+
+
+class _Finished:
+    """A launcher that exited at once with empty output."""
+
+    pid = 2**22 + 13
+
+    def __init__(self):
+        self.stdout, self.stderr = io.BytesIO(), io.BytesIO()
+        self.returncode = 0
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+class _SignalledTree:
+    """A tree that receives SIGINT as it stops or as it first closes, and records what it did."""
+
+    def __init__(self, during):
+        self.during, self.events, self.handlers = during, [], []
+
+    @staticmethod
+    def popen_options():
+        return {}
+
+    def assign_and_resume(self, _process, _deadline=None):
+        pass
+
+    @staticmethod
+    def launcher_exited(process):
+        return process.poll() is not None
+
+    def stop(self, _process):
+        if self.during == "stop":
+            self.handlers.append(signal.getsignal(signal.SIGINT))
+            signal.raise_signal(signal.SIGINT)
+        self.events.append("stopped")
+
+    def close(self):
+        if self.during == "close" and "close" not in self.events:
+            signal.raise_signal(signal.SIGINT)
+        self.events.append("close")
+
+
+def _run_finished(monkeypatch, tree):
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: _Finished())
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
+    return process_supervision.run(["az"], timeout=5, env=None, stdout_limit=64, stderr_limit=64)
+
+
+def test_ctrl_c_during_the_stop_does_not_cut_it_short(monkeypatch, python_sigint):
+    tree = _SignalledTree("stop")
+    with pytest.raises(KeyboardInterrupt):
+        _run_finished(monkeypatch, tree)
+    # The stop finished and the tree closed before the interrupt was raised.
+    assert tree.events[0] == "stopped" and set(tree.events[1:]) == {"close"}
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_ctrl_c_after_the_process_finished_still_raises(monkeypatch, python_sigint):
+    tree = _SignalledTree("close")
+    with pytest.raises(KeyboardInterrupt):
+        _run_finished(monkeypatch, tree)
+    assert tree.events[0] == "stopped" and set(tree.events[1:]) == {"close"}
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_ctrl_c_before_the_start_starts_nothing(monkeypatch, python_sigint):
+    tree = _SignalledTree(None)
+    started = []
+
+    def admit():
+        signal.raise_signal(signal.SIGINT)
+        return tree
+
+    monkeypatch.setattr(process_supervision, "process_tree", admit)
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: started.append(args))
+    with pytest.raises(KeyboardInterrupt):
+        process_supervision.run(["az"], timeout=5, env=None, stdout_limit=64, stderr_limit=64)
+    assert started == [] and tree.events == ["close"]
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+@pytest.mark.parametrize("handler", ["own", "ignored"])
+def test_another_sigint_handler_stays_in_effect(monkeypatch, handler):
+    received = []
+    installed = (lambda signum, _frame: received.append(signum)) if handler == "own" else signal.SIG_IGN
+    previous = signal.signal(signal.SIGINT, installed)
+    try:
+        tree = _SignalledTree("stop")
+        try:
+            completed = _run_finished(monkeypatch, tree)
+        except KeyboardInterrupt:
+            pytest.fail("The call raised an interrupt that another handler had.")
+        assert completed == process_supervision.Completed(0, b"", b"")
+        assert tree.handlers == [installed] and signal.getsignal(signal.SIGINT) is installed
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert received == ([signal.SIGINT] if handler == "own" else [])
+
+
+def test_a_call_on_another_thread_leaves_sigint_alone(monkeypatch, python_sigint):
+    tree = _SignalledTree(None)
+    outcome = {}
+
+    def call():
+        try:
+            outcome["completed"] = _run_finished(monkeypatch, tree)
+        except BaseException as error:
+            outcome["error"] = error
+
+    site = threading.Thread(target=call)
+    site.start()
+    site.join(30)
+    assert outcome == {"completed": process_supervision.Completed(0, b"", b"")}
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
 
 
 class _RecordingClock:

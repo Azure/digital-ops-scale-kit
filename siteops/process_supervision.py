@@ -30,6 +30,7 @@ from collections.abc import Callable, Mapping, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
 from functools import lru_cache
+from types import FrameType
 from typing import Any
 
 from siteops.process_args import prepare_process_args
@@ -622,6 +623,50 @@ class Completed:
     stderr: bytes
 
 
+class _HeldInterrupts:
+    """Ctrl+C on the main thread, recorded while a call owns its tree.
+
+    Python's own SIGINT handler raises `KeyboardInterrupt` after any bytecode,
+    including one inside a tree's stop before it signals the tree, and a POSIX
+    tree that is then closed keeps running. The handler here only records the
+    request, and the call acts on it where its stop cannot be cut short.
+    """
+
+    def __init__(self) -> None:
+        self.requested = False
+        self._previous: Any = None
+
+    @classmethod
+    def hold(cls) -> _HeldInterrupts | None:
+        """Record SIGINT instead of raising it, where Python's own handler would raise it.
+
+        Returns None and changes nothing off the main thread, or when another
+        handler is installed, such as Site Ops' stop handler or an embedder's.
+        """
+        if threading.current_thread() is not threading.main_thread():
+            return None
+        if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+            return None
+        held = cls()
+        try:
+            held._previous = signal.signal(signal.SIGINT, held._record)
+        except (OSError, ValueError):  # pragma: no cover - host restriction
+            return None
+        return held
+
+    def _record(self, signum: int, frame: FrameType | None) -> None:
+        self.requested = True
+
+    def restore(self) -> None:
+        signal.signal(signal.SIGINT, self._previous)
+
+    def release(self) -> None:
+        """Restore the previous handler, then raise an interrupt recorded meanwhile."""
+        self.restore()
+        if self.requested:
+            raise KeyboardInterrupt
+
+
 def run(
     argv: Sequence[str],
     *,
@@ -643,10 +688,48 @@ def run(
     stopping, and it replaces any other outcome except an interrupt, which
     propagates once the tree has been stopped or its stop has failed. `tool`
     names the program in messages.
+
+    On the main thread, while Python's own SIGINT handler is installed, Ctrl+C
+    is held from before the tree exists until it is stopped and closed: the
+    call starts nothing more, stops the tree, restores the handler and raises
+    `KeyboardInterrupt`, in place of any other outcome. Any other SIGINT
+    handler, such as Site Ops' stop handler during execution, stays in effect.
     """
     deadline = time.monotonic() + timeout
     prepared = prepare_process_args(argv)
     stdout, stderr = BoundedCapture.create(stdout_limit), BoundedCapture.create(stderr_limit)
+    interrupts = _HeldInterrupts.hold()
+    try:
+        completed = _run_in_tree(
+            prepared, argv, deadline=deadline, timeout=timeout, stdout=stdout, stderr=stderr,
+            env=env, tool=tool, interrupts=interrupts,
+        )
+    except KeyboardInterrupt:
+        if interrupts is not None:
+            interrupts.restore()
+        raise
+    except BaseException:
+        if interrupts is not None:
+            # An interrupt held during the call replaces its other outcome.
+            interrupts.release()
+        raise
+    if interrupts is not None:
+        interrupts.release()
+    return completed
+
+
+def _run_in_tree(
+    prepared: Sequence[str],
+    argv: Sequence[str],
+    *,
+    deadline: float,
+    timeout: float,
+    stdout: BoundedCapture,
+    stderr: BoundedCapture,
+    env: Mapping[str, str] | None,
+    tool: str,
+    interrupts: _HeldInterrupts | None,
+) -> Completed:
     try:
         tree = process_tree()
     except ProcessSupervisionError:
@@ -672,7 +755,7 @@ def run(
 
         return _supervise(
             start, tree, deadline=deadline, timeout=timeout, command=argv[0],
-            stdout=stdout, stderr=stderr, tool=tool,
+            stdout=stdout, stderr=stderr, tool=tool, interrupts=interrupts,
         )
     finally:
         tree.close()
@@ -688,11 +771,17 @@ def _supervise(
     stdout: BoundedCapture,
     stderr: BoundedCapture,
     tool: str,
+    interrupts: _HeldInterrupts | None = None,
 ) -> Completed:
     process: subprocess.Popen[bytes] | None = None
     # Each reader with the stream it owns.
     readers: list[tuple[threading.Thread, Any]] = []
     interrupted = timed_out = False
+
+    def interrupt_if_requested() -> None:
+        # Raised here, so the stop below runs with further Ctrl+C only recorded.
+        if interrupts is not None and interrupts.requested:
+            raise KeyboardInterrupt
 
     def check() -> None:
         for capture, stream in ((stdout, "standard output"), (stderr, "standard error")):
@@ -702,6 +791,7 @@ def _supervise(
             raise ProcessSupervisionError(f"Site Ops could not read the output of {tool}.")
 
     try:
+        interrupt_if_requested()
         # The process belongs to this call from the moment it exists, so every
         # exit below stops it, including one before it runs.
         try:
@@ -723,6 +813,7 @@ def _supervise(
                 readers.append((reader, stream))
                 reader.start()
         while not timed_out:
+            interrupt_if_requested()
             check()
             now = time.monotonic()
             if now >= deadline:
