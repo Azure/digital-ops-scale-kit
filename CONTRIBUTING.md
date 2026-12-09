@@ -172,6 +172,10 @@ Before opening a pull request:
 3. Update documentation and samples that exercise the changed contract.
 4. Describe any live validation separately from local or hosted test results.
 
+The pull request description starts from
+[the template](.github/pull_request_template.md): a summary, the changes,
+compatibility, testing and optional review notes.
+
 ## Versioning
 
 The repository has independent version streams:
