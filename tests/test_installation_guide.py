@@ -21,7 +21,7 @@ from tests.yaml_documents import cached_safe_load
 GUIDE = Path(__file__).resolve().parent.parent / "docs" / "install-siteops.md"
 INSTALL_HEADING = "### 1. Install Site Ops and approve the official source\n"
 CURL_FLAGS = [
-    "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https",
+    "-q", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https",
     "--tlsv1.2",
 ]
 
@@ -134,7 +134,7 @@ def test_readme_bash_download_failure_never_executes_partial_script(tmp_path, do
     section = readme.split(INSTALL_HEADING, 1)[1].split("\n### 2.", 1)[0]
     (tmp_path / "bin").mkdir()
     write_executable(tmp_path / "bin" / "curl", """#!/usr/bin/env bash
-[[ "$*" == "--fail --silent --show-error --location --proto =https --proto-redir =https --tlsv1.2 --output siteops-bootstrap.sh https://github.com/Azure/digital-ops-scale-kit/releases/download/v1.2.3/siteops-bootstrap.sh" ]] || exit 99
+[[ "$*" == "-q --fail --silent --show-error --location --proto =https --proto-redir =https --tlsv1.2 --output siteops-bootstrap.sh https://github.com/Azure/digital-ops-scale-kit/releases/download/v1.2.3/siteops-bootstrap.sh" ]] || exit 99
 printf 'echo BOOTSTRAP_RAN\\n' > siteops-bootstrap.sh
 exit "$TEST_DOWNLOAD_EXIT"
 """)
@@ -176,6 +176,8 @@ if($errors.Count){throw 'The README command does not parse.'}
 $commands=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true) |
     ForEach-Object { [pscustomobject]@{
         name=$_.GetCommandName()
+        program=$_.CommandElements[0].Extent.Text
+        operator=[string]$_.InvocationOperator
         text=$_.Extent.Text
         arguments=@($_.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text })
     } })
@@ -183,7 +185,8 @@ $script=[Management.Automation.Language.Parser]::ParseFile($env:TEST_BOOTSTRAP,[
 if($errors.Count){throw 'The bootstrap does not parse.'}
 @{
     commands=$commands
-    options=@($script.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+    options=@($script.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -eq 'Install-SiteOps'}, $false).Body.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
     guard=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.IfStatementAst]},$true))[0].Clauses[0].Item1.Extent.Text
 } | ConvertTo-Json -Depth 8 -Compress
 """
@@ -195,9 +198,12 @@ if($errors.Count){throw 'The bootstrap does not parse.'}
     )
     assert result.returncode == 0, result.stdout + result.stderr
     parsed = json.loads(result.stdout)
-    assert [item["name"] for item in parsed["commands"]] == ["curl.exe", "powershell.exe"]
+    assert [item["name"] for item in parsed["commands"]] == [None, "powershell.exe"]
+    # curl.exe comes from the Windows system directory, never from an earlier PATH entry.
+    assert parsed["commands"][0]["program"] == '"$([Environment]::SystemDirectory)\\curl.exe"'
+    assert parsed["commands"][0]["operator"] == "Ampersand"
     assert parsed["commands"][0]["arguments"] == [
-        "--fail", "--silent", "--show-error", "--location", "--proto", "'=https'", "--proto-redir", "'=https'",
+        "-q", "--fail", "--silent", "--show-error", "--location", "--proto", "'=https'", "--proto-redir", "'=https'",
         "--tlsv1.2", "--output", "siteops-bootstrap.ps1",
         '"https://github.com/Azure/digital-ops-scale-kit/releases/download/<release>/siteops-bootstrap.ps1"',
     ]
@@ -241,7 +247,7 @@ def test_hosted_bootstrap_guidance_matches_host_behavior():
         encoding="utf-8",
     )
     for phrase in (
-        "Azure Cloud Shell", "Ubuntu 26.04", "administrator rights or install OS packages",
+        "Azure Cloud Shell", "Ubuntu 26.04", "administrator rights and install no OS packages",
         "user private group", "Python managed by uv", "UV_PYTHON_INSTALL_MIRROR", "Codespace", "k3d",
         "connected to Azure Arc",
     ):
@@ -359,12 +365,40 @@ def test_short_guide_downloads_enforce_the_same_https_policy_as_release_notes():
         "https://github.com/Azure/digital-ops-scale-kit/releases/download/<release>/siteops-bootstrap.sh",
     ]
     windows = _block(section, "powershell")
-    assert "curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https'" in windows
-    assert "--tlsv1.2 --output siteops-bootstrap.ps1" in windows
+    assert '& "$([Environment]::SystemDirectory)\\curl.exe" -q --fail --silent --show-error --location' in windows
+    assert "--proto '=https' --proto-redir '=https' --tlsv1.2 --output siteops-bootstrap.ps1" in windows
     content = _section("### Install the engine selected by a content release")
     assert "If you authenticated the script independently, keep the source commit" in " ".join(content.split())
     assert "locally staged reference" not in content
     assert "With an explicit commit, repeat installation" in " ".join(content.split())
+
+
+def test_every_windows_example_runs_the_bootstrap_in_its_own_process():
+    # A bootstrap run in the reader's session could change that session, so each example starts a new process.
+    surfaces = [GUIDE, GUIDE.parent.parent / "README.md",
+                GUIDE.parent.parent / "plugins" / "siteops" / "skills" / "install-siteops" / "SKILL.md"]
+    invocations = []
+    for surface in surfaces:
+        for block in re.findall(r"```powershell\n(.*?)\n```", surface.read_text(encoding="utf-8"), re.DOTALL):
+            invocations += [line for line in block.splitlines() if ".\\siteops-bootstrap.ps1" in line]
+    assert len(invocations) >= 4
+    for line in invocations:
+        assert "powershell.exe -NoProfile -ExecutionPolicy Bypass -File " in line, line
+    # A personal curl configuration file must not change any documented download, so -q comes first.
+    downloads = [
+        (surface.name, first)
+        for surface in surfaces
+        for block in re.findall(r"```[^\n]*\n(.*?)\n```", surface.read_text(encoding="utf-8"), re.DOTALL)
+        for first in re.findall(r'\bcurl(?:\.exe)?"?\s+(\S+)', block)
+    ]
+    assert len(downloads) >= 6
+    assert all(first == "-q" for _, first in downloads), downloads
+    for surface in surfaces:
+        # An earlier PATH entry must not replace a Windows system tool.
+        for block in re.findall(r"```powershell\n(.*?)\n```", surface.read_text(encoding="utf-8"), re.DOTALL):
+            for line in block.splitlines():
+                for tool in re.findall(r"(\S*)\b(?:curl\.exe|icacls(?:\.exe)?)\b", line):
+                    assert tool.endswith(("SystemDirectory)\\", "$system\\")), line
 
 
 def test_aio_migration_distinguishes_the_b6_pin_from_the_optional_2608_release():
@@ -512,14 +546,22 @@ def _run_windows_verified_guide(tmp_path, observation, install_exit=0):
     ).replace("<full-source-commit>", "c" * 40)
     evidence = tmp_path / "observation.json"
     evidence.write_text(json.dumps([observation]), encoding="utf-8")
+    system = tmp_path / "system32"
+    system.mkdir()
+    (system / "icacls.exe.ps1").write_text("$global:LASTEXITCODE = 0\n", encoding="utf-8")
+    (system / "curl.exe.ps1").write_text(
+        "$target = $args[[array]::IndexOf($args, '--output') + 1]\n"
+        "Set-Content -LiteralPath $target -Value 'test bytes'\n"
+        "$global:LASTEXITCODE = 0\n",
+        encoding="utf-8",
+    )
+    selection = "$system = [Environment]::SystemDirectory\n"
+    assert body.count(selection) == 1
+    body = body.replace(selection, "$system = $env:TEST_SYSTEM\n")
     script = tmp_path / "verified-example.ps1"
     script.write_text(
-        """function icacls { $global:LASTEXITCODE = 0 }
-function curl.exe {
-    $target = $args[[array]::IndexOf($args, '--output') + 1]
-    Set-Content -LiteralPath $target -Value 'test bytes'
-    $global:LASTEXITCODE = 0
-}
+        """function icacls { throw 'Unexpected PATH lookup.' }
+function curl.exe { throw 'Unexpected PATH lookup.' }
 function gh.exe {
     Get-Content -LiteralPath $env:TEST_EVIDENCE -Raw
     $global:LASTEXITCODE = 0
@@ -531,7 +573,7 @@ function powershell.exe { 'SCRIPT_RAN'; $global:LASTEXITCODE = [int]$env:TEST_IN
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
         env={
             **os.environ, "TEMP": str(tmp_path), "TEST_EVIDENCE": str(evidence),
-            "TEST_INSTALL_EXIT": str(install_exit),
+            "TEST_INSTALL_EXIT": str(install_exit), "TEST_SYSTEM": str(system),
         },
         cwd=tmp_path, capture_output=True, text=True, timeout=30,
     )

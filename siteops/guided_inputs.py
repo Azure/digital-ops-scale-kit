@@ -1391,7 +1391,7 @@ def write_yaml_exclusive(path: Path, data: dict[str, Any]) -> None:
     if len(raw) > _MAX_YAML_BYTES:
         raise GuidedInputError("YAML output exceeds the 128 KiB limit.")
     try:
-        write_new(path, raw)
+        write_new(path, raw, inherit_windows_access=True)
     except FileExistsError:
         error = GuidedInputError("The output file already exists. Choose a new file name.")
         error.private_message = f"{path} already exists. Choose a new file name."

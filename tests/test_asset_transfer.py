@@ -15,18 +15,21 @@ import urllib.error
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import urlsplit
 
 import pytest
 
 from siteops import _http_asset_worker as worker
+from siteops import _private_nodes
 from siteops import asset_transfer as transfer
 from siteops.artifacts import ArtifactError
 from siteops.cache_filesystem import check_private_node, make_private_directory
 from siteops.workspace_source import MAX_SOURCE_ARTIFACT_BYTES, ArtifactIdentity
 from tests.process_doubles import StubbornProcess
 from tests.shell_helpers import required_openssl
+from tests.windows_security import owner_and_access, private_to
 
 BODY = b"raise AssertionError('Downloaded content is data, not a local script.')\n"
 IDENTITY = ArtifactIdentity("content.zip", len(BODY), hashlib.sha256(BODY).hexdigest())
@@ -152,6 +155,8 @@ def test_worker_streams_exact_opaque_bytes(opener, tmp_path, fields):
     ]
     if os.name != "nt":
         assert target.stat().st_mode & 0o777 == 0o600
+    else:
+        assert owner_and_access(target) == private_to(_private_nodes.current_sid(), directory=False)
 
 
 @pytest.mark.parametrize("body", [BODY[:-1], BODY + b"x", b"x" * len(BODY)])
@@ -514,6 +519,10 @@ def test_native_transfer_is_private_opaque_and_independent_of_workspace_imports(
         assert asset.read_bytes() == BODY
         check_private_node(asset.parent, directory=True)
         check_private_node(asset, directory=False)
+        if os.name == "nt":
+            # The isolated worker and Site Ops each name the current user as the owner.
+            for path in (asset, asset.parent / "request.json"):
+                assert owner_and_access(path) == private_to(_private_nodes.current_sid(), directory=False)
         saved = asset
     assert not saved.parent.exists()
     assert list(private_parent.iterdir()) == [sentinel]
@@ -703,6 +712,91 @@ def test_worker_that_ignores_termination_is_killed_before_staging_is_removed(
     assert caught.value.code == ("source.worker" if retained else "source.timeout")
     assert [path.name[:9] for path in private_parent.iterdir()] == (["transfer-"] if retained else [])
     assert ("worker exit could not be confirmed" in caplog.text) is retained
+
+
+class _ClosedPipe(io.BytesIO):
+    """An empty worker pipe that records its close, and fails it when `fails` is set."""
+
+    def __init__(self, fails=False):
+        super().__init__()
+        self.fails, self.closes = fails, 0
+
+    def close(self):
+        self.closes += 1
+        super().close()
+        if self.fails:
+            raise OSError("The pipe could not be closed.")
+
+
+@pytest.mark.parametrize(("refused", "failing", "honors"), [
+    ("stdout", None, {"stop"}), ("stderr", None, {"stop"}), ("stderr", "stdout", {"stop"}), ("stdout", None, set()),
+], ids=["first-reader", "second-reader", "second-reader-and-a-failed-close", "worker-survives-its-stop"])
+def test_a_worker_reader_that_cannot_start_is_a_worker_failure(
+    private_parent, monkeypatch, refused, failing, honors,
+):
+    pipes = {"stdout": _ClosedPipe(failing == "stdout"), "stderr": _ClosedPipe()}
+    worker_process = StubbornProcess(honors, **pipes)
+    monkeypatch.setattr(transfer.subprocess, "Popen", lambda *args, **kwargs: worker_process)
+
+    class Refused(threading.Thread):
+        def start(self):
+            # A loaded host refuses this reader's thread.
+            if self._args[0] is pipes[refused]:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(transfer, "threading", SimpleNamespace(**{**vars(threading), "Thread": Refused}))
+    with pytest.raises(transfer.AssetTransferError) as caught:
+        with download(private_parent):
+            pytest.fail("A transfer without its reader was yielded.")
+    assert caught.value.code == "source.worker"
+    assert worker_process.requests == (["stop"] if honors else ["stop", "kill"])
+    # Even when the worker's exit cannot be confirmed, and its operation is then kept.
+    assert pipes["stdout"].closes and pipes["stderr"].closes
+    assert len(list(private_parent.iterdir())) == (0 if honors else 1)
+
+
+@pytest.mark.parametrize("path", ["refused-reader", "timeout"])
+def test_a_worker_that_survives_its_stop_cannot_hold_the_transfer(private_parent, monkeypatch, path):
+    # A real worker that keeps both pipes open and never exits, as one that survived its stop does.
+    worker_process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+    )
+
+    def survives(_process):
+        raise transfer._WorkerStillRunning()
+
+    class Refused(threading.Thread):
+        def start(self):
+            if path == "refused-reader" and self._args[0] is worker_process.stderr:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(transfer.subprocess, "Popen", lambda *args, **kwargs: worker_process)
+    monkeypatch.setattr(transfer, "_stop_worker", survives)
+    monkeypatch.setattr(transfer, "threading", SimpleNamespace(**{**vars(threading), "Thread": Refused}))
+    outcome = {}
+
+    def transfer_asset():
+        try:
+            with download(private_parent, timeout=0.5):
+                pytest.fail("An unfinished transfer was yielded.")
+        except BaseException as error:
+            outcome["error"] = error
+
+    caller = threading.Thread(target=transfer_asset, daemon=True)
+    caller.start()
+    try:
+        # A started reader still reads a pipe the worker holds, so closing that pipe here would wait for the worker.
+        caller.join(10)
+        assert not caller.is_alive(), "the transfer waited for a worker that survived its stop"
+        assert isinstance(outcome["error"], transfer.AssetTransferError)
+        assert outcome["error"].code == "source.worker"
+    finally:
+        worker_process.kill()
+        worker_process.wait()
+        caller.join(10)
 
 
 def test_caller_failure_keeps_its_meaning_and_cleans_staging(https_source, private_parent):

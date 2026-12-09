@@ -1717,12 +1717,36 @@ gh() { echo 'Unexpected authentication operation.' >&2; return 98; }
             "--repository", REPO, "--source-ref", "refs/heads/main", "--caller", "release.yaml",
         ]
     download_args = downloads.read_text().splitlines()
+    # A curl configuration file must not change the download.
+    assert download_args[0] == "-q"
     assert download_args[-1] == downloads_url("v1.0.0b8").removesuffix(ARCHIVE) + "siteops-bootstrap.sh"
     for option, value in (("--proto", "=https"), ("--proto-redir", "=https"),
                           ("--max-redirs", "3"), ("--max-time", "120")):
         assert download_args[download_args.index(option) + 1] == value
     assert "--tlsv1.2" in download_args and "--max-filesize" in download_args
     assert not list(tmp_path.glob("tmp.*/siteops-bootstrap.sh"))
+
+
+def _system_tool_doubles(tmp_path, command, *, curl, icacls='& "$env:SystemRoot\\System32\\icacls.exe" @args'):
+    """Answer the command's `curl.exe` and `icacls.exe` from doubles in a stand-in system directory.
+
+    The command must take both from the Windows system directory. A function
+    with the same name, which a lookup through the session would find first,
+    fails the run if it is used.
+    """
+    system = tmp_path / "system32"
+    system.mkdir()
+    (system / "curl.exe.ps1").write_text(curl, encoding="utf-8")
+    (system / "icacls.exe.ps1").write_text(icacls, encoding="utf-8")
+    selection = "$system = [Environment]::SystemDirectory\n"
+    assert command.count(selection) == 1
+    assert '& "$system\\curl.exe" -q ' in command and '& "$system\\icacls.exe" $download ' in command
+    lookups = (
+        "function curl.exe { throw 'Unexpected PATH lookup.' }\n"
+        "function icacls { throw 'Unexpected PATH lookup.' }\n"
+        "function icacls.exe { throw 'Unexpected PATH lookup.' }\n"
+    )
+    return system, lookups + command.replace(selection, "$system = $env:TEST_SYSTEM\n")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Native Windows PowerShell command handling.")
@@ -1734,18 +1758,20 @@ def test_generated_powershell_bootstrap_downloads_and_checks_before_execution(
 ):
     command = _bootstrap_block(_render_install_notes(candidate, runner), "powershell")
     arguments, downloads = tmp_path / "bootstrap-args.json", tmp_path / "download-args.json"
+    system, command = _system_tool_doubles(tmp_path, command, curl=r"""
+ConvertTo-Json -InputObject @($args | ForEach-Object { [string]$_ }) |
+    Set-Content -LiteralPath $env:DOWNLOAD_ARGS
+$destination = $args[[Array]::IndexOf($args, '--output') + 1]
+$bytes = [IO.File]::ReadAllBytes($env:SCRIPT_BYTES)
+if ($env:CASE -eq 'truncated') { $bytes = $bytes[0..($bytes.Length - 2)] }
+if ($env:CASE -eq 'changed') { $bytes[0] = 88 }
+[IO.File]::WriteAllBytes($destination, $bytes)
+$global:LASTEXITCODE = if ($env:CASE -eq 'download-failed') { 22 } else { 0 }
+""", icacls=r"""
+if ($env:CASE -eq 'acl-failed') { $global:LASTEXITCODE = 5 } else { & "$env:SystemRoot\System32\icacls.exe" @args }
+""")
     wrapper = tmp_path / "entry.ps1"
     wrapper.write_text(r"""
-function curl.exe {
-    ConvertTo-Json -InputObject @($args | ForEach-Object { [string]$_ }) |
-        Set-Content -LiteralPath $env:DOWNLOAD_ARGS
-    $destination = $args[[Array]::IndexOf($args, '--output') + 1]
-    $bytes = [IO.File]::ReadAllBytes($env:SCRIPT_BYTES)
-    if ($env:CASE -eq 'truncated') { $bytes = $bytes[0..($bytes.Length - 2)] }
-    if ($env:CASE -eq 'changed') { $bytes[0] = 88 }
-    [IO.File]::WriteAllBytes($destination, $bytes)
-    $global:LASTEXITCODE = if ($env:CASE -eq 'download-failed') { 22 } else { 0 }
-}
 function powershell.exe {
     ConvertTo-Json -InputObject @($args | ForEach-Object { [string]$_ }) |
         Set-Content -LiteralPath $env:BOOTSTRAP_ARGS
@@ -1754,19 +1780,17 @@ function powershell.exe {
 function uv { throw 'Unexpected manager invocation.' }
 function pipx { throw 'Unexpected legacy manager invocation.' }
 function gh { throw 'Unexpected authentication operation.' }
-if ($env:CASE -eq 'acl-failed') {
-    function icacls { $global:LASTEXITCODE = 5 }
-}
 """ + command, encoding="utf-8")
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)],
         cwd=tmp_path, env={
-            **os.environ, "CASE": case, "TEMP": str(tmp_path),
+            **os.environ, "CASE": case, "TEMP": str(tmp_path), "TEST_SYSTEM": str(system),
             "SCRIPT_BYTES": str(candidate["root"] / "release-bundle" / "siteops-bootstrap.ps1"),
             "BOOTSTRAP_ARGS": str(arguments), "DOWNLOAD_ARGS": str(downloads),
         }, capture_output=True, text=True, timeout=120,
     )
     assert (result.returncode == 0) is (case == "success"), result.stdout + result.stderr
+    assert "Unexpected" not in result.stdout + result.stderr
     assert arguments.exists() is (case in {"success", "installer-failed"})
     if arguments.exists():
         invoked = json.loads(arguments.read_text(encoding="utf-8-sig"))
@@ -1778,6 +1802,7 @@ if ($env:CASE -eq 'acl-failed') {
     assert downloads.exists() is (case != "acl-failed")
     if downloads.exists():
         download_args = json.loads(downloads.read_text(encoding="utf-8-sig"))
+        assert download_args[0] == "-q"
         assert download_args[-1] == downloads_url("v1.0.0b8").removesuffix(ARCHIVE) + "siteops-bootstrap.ps1"
         for option, value in (("--proto", "=https"), ("--proto-redir", "=https"),
                               ("--max-redirs", "3"), ("--max-time", "120")):
@@ -1885,6 +1910,7 @@ def _requested_assets(case, filename):
 
 def _assert_bounded_downloads(calls):
     for call in calls:
+        assert call[0] == "-q"
         for option, value in (("--proto", "=https"), ("--proto-redir", "=https"),
                               ("--max-redirs", "3"), ("--max-time", "120")):
             assert call[call.index(option) + 1] == value
@@ -2028,20 +2054,20 @@ def test_verified_bash_bootstrap_runs_the_script_only_after_a_matching_proof(
         assert not list(tmp_path.glob("tmp.*"))
 
 
+POWERSHELL_VERIFY_CURL = r"""
+$call = @($args | ForEach-Object { [string]$_ })
+Add-Content -LiteralPath $env:DOWNLOAD_ARGS -Encoding UTF8 -Value (ConvertTo-Json -Compress -InputObject $call)
+$output = $call[[Array]::IndexOf($call, '--output') + 1]
+if ($call[-1] -ceq $env:DOWNLOADS + 'siteops-bootstrap.ps1') {
+    $source = $env:SCRIPT_BYTES; $failure = 'script-download-failed'
+} elseif ($call[-1] -ceq $env:DOWNLOADS + 'siteops-bootstrap.ps1.attestation.jsonl') {
+    $source = $env:PROOF_BYTES; $failure = 'proof-download-failed'
+} else { throw 'Unexpected download.' }
+if ($env:CASE -eq $failure) { $global:LASTEXITCODE = 22; return }
+[IO.File]::WriteAllBytes($output, [IO.File]::ReadAllBytes($source))
+$global:LASTEXITCODE = 0
+"""
 POWERSHELL_VERIFY_DOUBLES = r"""
-function curl.exe {
-    $call = @($args | ForEach-Object { [string]$_ })
-    Add-Content -LiteralPath $env:DOWNLOAD_ARGS -Encoding UTF8 -Value (ConvertTo-Json -Compress -InputObject $call)
-    $output = $call[[Array]::IndexOf($call, '--output') + 1]
-    if ($call[-1] -ceq $env:DOWNLOADS + 'siteops-bootstrap.ps1') {
-        $source = $env:SCRIPT_BYTES; $failure = 'script-download-failed'
-    } elseif ($call[-1] -ceq $env:DOWNLOADS + 'siteops-bootstrap.ps1.attestation.jsonl') {
-        $source = $env:PROOF_BYTES; $failure = 'proof-download-failed'
-    } else { throw 'Unexpected download.' }
-    if ($env:CASE -eq $failure) { $global:LASTEXITCODE = 22; return }
-    [IO.File]::WriteAllBytes($output, [IO.File]::ReadAllBytes($source))
-    $global:LASTEXITCODE = 0
-}
 function Test-SameBytes([string]$Left, [string]$Right) {
     [Convert]::ToBase64String([IO.File]::ReadAllBytes($Left)) -ceq
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($Right))
@@ -2108,12 +2134,13 @@ def test_verified_powershell_bootstrap_runs_the_script_only_after_a_matching_pro
     verified, installed, downloads = (
         tmp_path / "gh-args.json", tmp_path / "installer-args.json", tmp_path / "download-args.jsonl",
     )
+    system, command = _system_tool_doubles(tmp_path, command, curl=POWERSHELL_VERIFY_CURL)
     wrapper = tmp_path / "entry.ps1"
     wrapper.write_text(POWERSHELL_VERIFY_DOUBLES + command, encoding="utf-8")
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)],
         cwd=tmp_path, env={
-            **os.environ, "CASE": case, "TEMP": str(tmp_path),
+            **os.environ, "CASE": case, "TEMP": str(tmp_path), "TEST_SYSTEM": str(system),
             "DOWNLOADS": downloads_url("v1.0.0b8").removesuffix(ARCHIVE),
             "SCRIPT_BYTES": str(script_bytes), "PROOF_BYTES": str(proof_bytes),
             "OBSERVATIONS": str(observations), "GH_ARGS": str(verified),

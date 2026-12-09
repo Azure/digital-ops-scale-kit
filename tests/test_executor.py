@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,10 +26,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from siteops import __version__
+from siteops import __version__, process_supervision
 from siteops.diagnostics import (
     ARC_PROXY_EXIT_UNCONFIRMED,
     ARC_PROXY_STOP_FORCED,
+    OTHER_FAILURE,
     REGISTRY,
     public_document,
     recording_warnings,
@@ -64,11 +66,13 @@ from siteops.executor import (
     _probe_arc_proxy_ready,
     _ProxyOutputDrainer,
     _release_arc_port_slot,
+    _stop_arc_proxy,
     probe_azure_cli_extension,
 )
 from siteops.runtime import TEMP_DIR_ENV, RuntimePathError, RuntimePaths
 from siteops.user_agent import azure_cli_run
-from tests.process_doubles import StubbornProcess
+from tests.process_doubles import PosixLauncher, PosixSystem, StubbornProcess
+from tests.process_doubles import supervised_process_doubles as supervised_process_doubles
 
 
 @pytest.fixture(autouse=True)
@@ -281,7 +285,7 @@ class TestAzCliExecutorRunAz:
             stderr="",
         )
 
-        with patch("subprocess.run", return_value=mock_result) as mock_run:
+        with patch("siteops.process_supervision.run_text", return_value=mock_result) as mock_run:
             call = executor._run_az(["version"])
             success, stdout, _stderr = call.success, call.stdout, call.stderr
 
@@ -300,7 +304,7 @@ class TestAzCliExecutorRunAz:
             stderr="'bad-command' is not a valid command",
         )
 
-        with patch("subprocess.run", return_value=mock_result):
+        with patch("siteops.process_supervision.run_text", return_value=mock_result):
             call = executor._run_az(["bad-command"])
             success, _stdout, stderr = call.success, call.stdout, call.stderr
 
@@ -323,7 +327,7 @@ class TestAzCliExecutorRunAz:
         # Set cached path directly to bypass shutil.which
         executor._az_path = "/usr/bin/az"
 
-        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="az", timeout=10)):
+        with patch("siteops.process_supervision.run_text", side_effect=subprocess.TimeoutExpired(cmd="az", timeout=10)):
             call = executor._run_az(["long-command"], timeout=10)
             success, _stdout, stderr = call.success, call.stdout, call.stderr
 
@@ -335,7 +339,7 @@ class TestAzCliExecutorRunAz:
         executor = AzCliExecutor(workspace=tmp_workspace)
         executor._az_path = "/usr/bin/az"
 
-        with patch("subprocess.run", side_effect=OSError("Permission denied")):
+        with patch("siteops.process_supervision.run_text", side_effect=OSError("Permission denied")):
             call = executor._run_az(["version"])
             success, _stdout, stderr = call.success, call.stdout, call.stderr
 
@@ -346,7 +350,7 @@ class TestAzCliExecutorRunAz:
         executor = AzCliExecutor(workspace=tmp_workspace, dry_run=True)
         monkeypatch.setattr(executor, "_az_path", "/usr/bin/az")
 
-        with patch("subprocess.run") as mock_run:
+        with patch("siteops.process_supervision.run_text") as mock_run:
             call = executor._run_az(["deployment", "create"])
             success, stdout, _stderr = call.success, call.stdout, call.stderr
 
@@ -606,30 +610,23 @@ class TestDeployResourceGroup:
     def test_run_az_decodes_utf8_output(self, tmp_workspace, monkeypatch):
         """`az` output is decoded as UTF-8 rather than the locale encoding.
 
-        On a host whose locale encoding cannot represent a byte `az` emits,
-        decoding raises inside subprocess's reader thread and `subprocess.run`
-        returns `stdout=None` instead of an error. The deployment poller reads
-        that as an unobservable deployment and reports a wrong diagnosis once
-        the observation grace expires.
+        A byte that is not UTF-8 becomes U+FFFD rather than an error, so the
+        deployment poller never reads a deployment as unobservable because of
+        its encoding. Windows line endings read as newlines.
         """
         executor = AzCliExecutor(workspace=tmp_workspace)
-        monkeypatch.setattr(executor, "_az_path", "/usr/bin/az")
-
-        captured: dict[str, object] = {}
-
-        def _fake_run(cmd, **kwargs):
-            captured.update(kwargs)
-            return MagicMock(returncode=0, stdout='{"tag": "OK"}', stderr="")
-
-        with patch("siteops.executor.subprocess.run", side_effect=_fake_run):
-            call = executor._run_az(["group", "show"])
-            ok, _stdout, _stderr = call.success, call.stdout, call.stderr
-
-        assert ok is True
-        assert captured.get("encoding") == "utf-8", (
-            "az output must be decoded as UTF-8, not the locale encoding."
+        # The interpreter stands in for `az`, so the real supervised call decodes real bytes.
+        monkeypatch.setattr(executor, "_az_path", sys.executable)
+        script = (
+            "import sys; sys.stdout.buffer.write(b'{\"tag\": \"caf\\xc3\\xa9 \\xff\"}\\r\\n'); "
+            "sys.stderr.buffer.write(b'warning \\xfe\\r\\n')"
         )
-        assert captured.get("errors") == "replace"
+
+        call = executor._run_az(["-c", script], timeout=30)
+
+        assert call.success is True
+        assert call.stdout == '{"tag": "caf\u00e9 \ufffd"}\n'
+        assert call.stderr == "warning \ufffd\n"
 
     def test_run_az_never_returns_none_stdout(self, tmp_workspace, monkeypatch):
         """A None stream is normalized, since callers index into it directly."""
@@ -637,7 +634,7 @@ class TestDeployResourceGroup:
         monkeypatch.setattr(executor, "_az_path", "/usr/bin/az")
 
         with patch(
-            "siteops.executor.subprocess.run",
+            "siteops.process_supervision.run_text",
             return_value=MagicMock(returncode=0, stdout=None, stderr=None),
         ):
             call = executor._run_az(["group", "show"])
@@ -736,7 +733,7 @@ class TestDeployResourceGroup:
             stderr="Resource group 'rg-test' not found",
         )
 
-        with patch("subprocess.run", return_value=mock_result):
+        with patch("siteops.process_supervision.run_text", return_value=mock_result):
             result = executor.deploy_resource_group(
                 subscription="sub-123",
                 resource_group="rg-test",
@@ -832,10 +829,45 @@ class TestDeployResourceGroup:
 
         assert result.success is True
 
+    @pytest.mark.parametrize("failure", [
+        process_supervision.OutputLimitError("Azure CLI", "standard output", 64 * 1024 * 1024),
+        process_supervision.ProcessSupervisionError(
+            "Site Ops could not confirm that Azure CLI and every process it started stopped."
+        ),
+    ], ids=["output-limit", "unconfirmed-stop"])
+    def test_a_submission_whose_result_was_not_read_stays_unknown(
+        self, tmp_workspace, sample_bicep_template, failure,
+    ):
+        """The request may have reached Azure, so it is neither failed nor submitted again."""
+        executor = AzCliExecutor(workspace=tmp_workspace)
+        executor._az_path = "/usr/bin/az"
+        verbs = []
+
+        def run_text(argv, **_options):
+            verbs.append(argv[3])
+            raise failure
+
+        with patch("siteops.process_supervision.run_text", side_effect=run_text):
+            result = executor.deploy_resource_group(
+                subscription="sub-123",
+                resource_group="rg-test",
+                template_path=sample_bicep_template,
+                parameters={},
+                deployment_name="test-deploy",
+                step_name="step-1",
+                site_name="site-1",
+            )
+
+        assert verbs == ["create"]
+        assert result.success is False
+        assert result.unconfirmed is UnconfirmedCompletion.SUBMIT_UNCLASSIFIED
+        assert result.error == str(failure)
+        assert result.failure == OTHER_FAILURE
+
     def test_deploy_resource_group_dry_run(self, tmp_workspace, sample_bicep_template):
         executor = AzCliExecutor(workspace=tmp_workspace, dry_run=True)
 
-        with patch("subprocess.run") as mock_run:
+        with patch("siteops.process_supervision.run_text") as mock_run:
             result = executor.deploy_resource_group(
                 subscription="sub-123",
                 resource_group="rg-test",
@@ -1517,6 +1549,321 @@ class TestArcProxyPortInUseRetry:
         # After exit, the successful slot is released too. No slots held.
         assert len(_allocated_arc_port_slots) == 0
 
+    def test_an_unconfirmed_stop_of_a_port_in_use_attempt_is_reported_and_not_retried(self, caplog):
+        """A process left by the failed attempt may still write the kubeconfig, so no retry uses it."""
+        executor = self._executor()
+        popen = self._make_popen_factory([
+            {"poll": 1, "stderr": "ERROR: Port 47020 is already in use."},
+            {"poll": None},
+        ])
+
+        class UnconfirmedTree:
+            closed = False
+
+            @staticmethod
+            def popen_options():
+                return {}
+
+            def assign_and_resume(self, _process, _deadline=None, **_options):
+                pass
+
+            @staticmethod
+            def launcher_exited(process):
+                return process.poll() is not None
+
+            @staticmethod
+            def wait_for_launcher(process, timeout):
+                process.wait(timeout=timeout)
+
+            def stop(self, _process):
+                raise process_supervision.ProcessSupervisionError("The tree did not stop.")
+
+            def close(self):
+                self.closed = True
+
+        trees = []
+
+        def unconfirmed_tree():
+            trees.append(UnconfirmedTree())
+            return trees[-1]
+
+        with patch("siteops.executor.subprocess.Popen", popen), \
+             patch("siteops.executor.time.sleep"), \
+             patch.object(process_supervision, "process_tree", unconfirmed_tree), \
+             patch("siteops.executor._probe_arc_proxy_ready", side_effect=[False, True]), \
+             caplog.at_level(logging.WARNING, logger="siteops"), recording_warnings() as recorder:
+            with executor._arc_proxy("cluster", "rg", "sub") as session:
+                outcome = (session.kubeconfig, session.error)
+
+        assert popen.call_count == 1
+        assert outcome[0] is None and "did not retry with the same kubeconfig" in outcome[1]
+        assert [document["code"] for document in recorder.documents()] == [ARC_PROXY_EXIT_UNCONFIRMED]
+        assert [tree.closed for tree in trees] == [True]
+        assert len(_allocated_arc_port_slots) == 0
+
+    class _RecordedTree:
+        """A supervised tree whose stop succeeds, or fails when `stops` is False.
+
+        `interrupt_wait` is raised from every wait for the launcher, and
+        `interrupt_stop` from the first stop only.
+        """
+
+        def __init__(self, *, refuse=None, stops=True, interrupt_wait=None, interrupt_stop=None):
+            self.refuse, self.stops = refuse, stops
+            self.interrupt_wait, self.interrupt_stop = interrupt_wait, interrupt_stop
+            self.stop_calls = self.close_calls = 0
+            self.events = []
+
+        @staticmethod
+        def popen_options():
+            return {}
+
+        def assign_and_resume(self, _process, _deadline=None, **_options):
+            if self.refuse is not None:
+                raise self.refuse
+
+        @staticmethod
+        def launcher_exited(process):
+            return process.poll() is not None
+
+        def wait_for_launcher(self, process, timeout):
+            self.events.append("wait")
+            if self.interrupt_wait is not None:
+                raise self.interrupt_wait
+            process.wait(timeout=timeout)
+
+        def stop(self, process):
+            self.stop_calls += 1
+            self.events.append("stop")
+            self.stopped_process = process
+            if self.interrupt_stop is not None:
+                interrupt, self.interrupt_stop = self.interrupt_stop, None
+                raise interrupt
+            if not self.stops:
+                raise process_supervision.ProcessSupervisionError("The tree did not stop.")
+
+        def close(self):
+            self.close_calls += 1
+            self.events.append("close")
+
+    @pytest.mark.parametrize(("stops", "codes"), [
+        (True, []),
+        (False, [ARC_PROXY_EXIT_UNCONFIRMED]),
+    ], ids=["stopped", "unconfirmed"])
+    def test_an_interrupt_while_a_port_in_use_attempt_stops_ends_it_before_its_close(self, stops, codes):
+        executor = self._executor()
+        popen = self._make_popen_factory([{"poll": 1, "stderr": "ERROR: Port 47020 is already in use."}])
+        # The stop of the attempt's tree is interrupted.
+        tree = self._RecordedTree(stops=stops, interrupt_stop=KeyboardInterrupt())
+
+        with patch("siteops.executor.subprocess.Popen", popen), \
+             patch("siteops.executor.time.sleep"), \
+             patch.object(process_supervision, "process_tree", lambda: tree), \
+             patch("siteops.executor._probe_arc_proxy_ready", return_value=False), \
+             recording_warnings() as recorder:
+            with pytest.raises(KeyboardInterrupt):
+                with executor._arc_proxy("cluster", "rg", "sub"):
+                    pytest.fail("An interrupted attempt yielded a session.")
+
+        # The tree is stopped again before it is closed, since closing a POSIX tree
+        # does not end it, and the final cleanup does not stop it a third time.
+        assert tree.events == ["stop", "stop", "close"]
+        assert [document["code"] for document in recorder.documents()] == codes
+        assert len(_allocated_arc_port_slots) == 0
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+    @pytest.mark.parametrize(("stops", "codes"), [
+        (True, []),
+        (False, [ARC_PROXY_EXIT_UNCONFIRMED]),
+    ], ids=["stopped", "unconfirmed"])
+    def test_an_interrupt_while_the_final_cleanup_asks_the_proxy_to_stop_ends_it_before_its_close(
+        self, interrupt, stops, codes,
+    ):
+        executor = self._executor()
+        popen = self._make_popen_factory([{"poll": None}])
+        tree = self._RecordedTree(stops=stops, interrupt_wait=interrupt())
+
+        with patch("siteops.executor.subprocess.Popen", popen), \
+             patch("siteops.executor.time.sleep"), \
+             patch.object(process_supervision, "process_tree", lambda: tree), \
+             patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
+             recording_warnings() as recorder:
+            with pytest.raises(interrupt):
+                with executor._arc_proxy("cluster", "rg", "sub") as session:
+                    assert session.kubeconfig
+
+        # The running proxy was asked to stop, and the interrupt in that wait
+        # still ends its tree before the tree is closed and its port released.
+        assert tree.events == ["wait", "stop", "close"]
+        assert [document["code"] for document in recorder.documents()] == codes
+        assert len(_allocated_arc_port_slots) == 0
+
+    @pytest.mark.parametrize("refused", ["stdout", "stderr"])
+    def test_a_proxy_reader_that_cannot_start_closes_its_pipes_and_stops_the_proxy(self, refused, monkeypatch):
+        executor = self._executor()
+        popen = self._make_popen_factory([{"poll": None}])
+        tree = self._RecordedTree()
+
+        class Refused(threading.Thread):
+            def start(self):
+                # A loaded host refuses this drainer's thread.
+                if self.name == f"arc-proxy-{refused}":
+                    raise RuntimeError("can't start new thread")
+                super().start()
+
+        monkeypatch.setattr("siteops.executor.threading", SimpleNamespace(**{**vars(threading), "Thread": Refused}))
+        with patch("siteops.executor.subprocess.Popen", popen), \
+             patch("siteops.executor.time.sleep"), \
+             patch.object(process_supervision, "process_tree", lambda: tree), \
+             patch("siteops.executor._probe_arc_proxy_ready", return_value=True):
+            with executor._arc_proxy("cluster", "rg", "sub") as session:
+                assert session.kubeconfig is None and "Failed to start Arc proxy" in session.error
+        proxy = tree.stopped_process
+        waited = time.monotonic() + 5
+        while not (proxy.stdout.closed and proxy.stderr.closed) and time.monotonic() < waited:
+            time.sleep(0.01)
+        assert proxy.stdout.closed and proxy.stderr.closed
+        assert tree.events[-2:] == ["stop", "close"]
+        assert len(_allocated_arc_port_slots) == 0
+
+    @pytest.mark.parametrize(("refuse", "stops", "codes"), [
+        (KeyboardInterrupt(), True, []),
+        (process_supervision.ProcessSupervisionError("No job."), True, []),
+        (process_supervision.ProcessSupervisionError("No job."), False, [ARC_PROXY_EXIT_UNCONFIRMED]),
+    ], ids=["interrupted", "refused", "refused-and-unconfirmed"])
+    def test_a_proxy_launcher_that_never_ran_ends_through_its_tree_alone(self, refuse, stops, codes):
+        executor = self._executor()
+        launcher = MagicMock()
+        launcher.poll.return_value = None
+        launcher.stdout, launcher.stderr = io.StringIO(""), io.StringIO("")
+        popen = MagicMock(return_value=launcher)
+        tree = self._RecordedTree(refuse=refuse, stops=stops)
+        graceful = MagicMock(side_effect=AssertionError("A launcher that never ran was asked to stop."))
+
+        def open_session():
+            with executor._arc_proxy("cluster", "rg", "sub") as session:
+                return session
+
+        with patch("siteops.executor.subprocess.Popen", popen), \
+             patch("siteops.executor.time.sleep"), \
+             patch.object(process_supervision, "process_tree", lambda: tree), \
+             patch("siteops.executor._stop_arc_proxy", graceful), \
+             patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
+             recording_warnings() as recorder:
+            if isinstance(refuse, KeyboardInterrupt):
+                with pytest.raises(KeyboardInterrupt):
+                    open_session()
+            else:
+                session = open_session()
+                assert session.kubeconfig is None and "Failed to start Arc proxy" in session.error
+
+        graceful.assert_not_called()
+        launcher.send_signal.assert_not_called()
+        assert (tree.stop_calls, tree.close_calls) == (1, 1)
+        assert launcher.stdout.closed and launcher.stderr.closed
+        assert [document["code"] for document in recorder.documents()] == codes
+        assert len(_allocated_arc_port_slots) == 0
+
+    @pytest.fixture
+    def registered(self, monkeypatch):
+        """A registry of its own, and trees that join it when made and leave it when closed."""
+        trees = process_supervision._Trees()
+        monkeypatch.setattr(process_supervision, "_TREES", trees)
+        recorded = self._RecordedTree
+
+        class Registered(recorded):
+            def __init__(self, **options):
+                super().__init__(**options)
+                trees.admit(self)
+
+            def close(self):
+                super().close()
+                trees.leave(self)
+
+        return trees, Registered
+
+    def test_a_proxy_admitted_as_site_ops_stops_does_not_start(self, registered):
+        trees, Registered = registered
+        executor = self._executor()
+        popen = MagicMock(side_effect=AssertionError("The proxy started after Site Ops began stopping."))
+
+        def admitted_then_terminated():
+            tree = Registered()
+            # A termination begins right after the tree is admitted.
+            trees.stopping = True
+            return tree
+
+        with patch("siteops.executor.subprocess.Popen", popen), \
+             patch("siteops.executor.time.sleep"), \
+             patch.object(process_supervision, "process_tree", admitted_then_terminated):
+            with executor._arc_proxy("cluster", "rg", "sub") as session:
+                assert session.kubeconfig is None and "Site Ops is stopping" in session.error
+                # The tree left before the session yielded, so the termination does not wait for it.
+                assert trees._entries == {}
+        popen.assert_not_called()
+        assert len(_allocated_arc_port_slots) == 0
+
+    def test_a_proxy_that_cannot_be_launched_leaves_its_tree_before_the_session(self, registered):
+        trees, Registered = registered
+        executor = self._executor()
+        tree = Registered()
+
+        with patch("siteops.executor.subprocess.Popen", MagicMock(side_effect=FileNotFoundError("az"))), \
+             patch("siteops.executor.time.sleep"), \
+             patch.object(process_supervision, "process_tree", lambda: tree):
+            with executor._arc_proxy("cluster", "rg", "sub") as session:
+                assert "Failed to start Arc proxy" in session.error
+                # A termination now would not wait for a launcher that will never exist.
+                assert trees._entries == {}
+        assert tree.events == ["close"]
+        assert len(_allocated_arc_port_slots) == 0
+
+    def test_a_proxy_refused_while_sigchld_is_ignored_reports_it_and_starts_nothing(self, registered, monkeypatch):
+        trees, _ = registered
+        executor = self._executor()
+        popen = MagicMock(side_effect=AssertionError("The proxy started while SIGCHLD was ignored."))
+        # As on POSIX when the caller left SIGCHLD ignored and `main` did not restore it.
+        monkeypatch.setattr(process_supervision, "sigchld_ignored", lambda: True)
+
+        with patch("siteops.executor.subprocess.Popen", popen), patch("siteops.executor.time.sleep"):
+            with executor._arc_proxy("cluster", "rg", "sub") as session:
+                assert (session.kubeconfig, session.diagnostic) == (None, OTHER_FAILURE)
+                assert session.error == (
+                    "Failed to start Arc proxy: Site Ops cannot supervise a process while SIGCHLD is "
+                    "ignored, because the system would discard its exit status. Set SIGCHLD to its "
+                    "default action first."
+                )
+                assert trees._entries == {}
+        popen.assert_not_called()
+        assert len(_allocated_arc_port_slots) == 0
+
+    @pytest.mark.parametrize("ends", ["stopped", "interrupted"])
+    def test_a_proxy_launcher_that_never_ran_leaves_its_tree_before_the_session(self, registered, ends):
+        trees, Registered = registered
+        executor = self._executor()
+        launcher = MagicMock()
+        launcher.poll.return_value = None
+        launcher.stdout, launcher.stderr = io.StringIO(""), io.StringIO("")
+        tree = Registered(
+            refuse=process_supervision.ProcessSupervisionError("Site Ops is stopping, so it did not let the process run."),
+            interrupt_stop=KeyboardInterrupt() if ends == "interrupted" else None,
+        )
+
+        with patch("siteops.executor.subprocess.Popen", MagicMock(return_value=launcher)), \
+             patch("siteops.executor.time.sleep"), \
+             patch.object(process_supervision, "process_tree", lambda: tree):
+            if ends == "interrupted":
+                # Its stop is interrupted, and its tree still leaves.
+                with pytest.raises(KeyboardInterrupt):
+                    with executor._arc_proxy("cluster", "rg", "sub"):
+                        pytest.fail("An interrupted start yielded a session.")
+            else:
+                with executor._arc_proxy("cluster", "rg", "sub") as session:
+                    assert "Failed to start Arc proxy" in session.error
+                    assert trees._entries == {}
+        assert tree.events == ["stop", "close"] and trees._entries == {}
+        assert len(_allocated_arc_port_slots) == 0
+
     def test_probe_timeout_with_proxy_still_running_yields_none(self):
         """Probe returns False but proxy is still alive (bound but unresponsive).
         Engine must terminate the proxy and yield None without retrying."""
@@ -1598,7 +1945,7 @@ class TestArcProxyPortInUseRetry:
 
         def recording_probe(
             proxy_process, port, *, timeout_s=None, kubectl_path=None, kubeconfig_path=None,
-            stop_requested=None,
+            stop_requested=None, launcher_exited=None,
         ):
             captured["kubeconfig_path"] = kubeconfig_path
             return True
@@ -1875,15 +2222,10 @@ class TestAzureCliUserAgent:
             recorded.append(options["env"])
             raise OSError("not started")
 
-        class Supervisor:
-            def close(self):
-                pass
-
-        supervisor = "_WindowsJob" if os.name == "nt" else "_PosixProcessGroup"
         compiler = TemplateCompilationSession(tool_resolver=lambda name: str(tmp_path / name))
         try:
             with azure_cli_run("aio-install"):
-                with patch("siteops.executor.subprocess.run", return_value=completed) as run, \
+                with patch("siteops.process_supervision.run_text", return_value=completed) as run, \
                      patch("siteops.executor.subprocess.Popen", popen), \
                      patch("siteops.executor._probe_arc_proxy_ready", return_value=True), \
                      patch("siteops.executor.os.killpg", create=True), \
@@ -1892,10 +2234,9 @@ class TestAzureCliUserAgent:
                     probe_azure_cli_extension("/usr/bin/az")
                     with executor._arc_proxy("cluster", "rg", "sub") as session:
                         assert session.kubeconfig is not None
-                with patch("siteops.compilation.subprocess.run", side_effect=compile_driver):
+                with patch("siteops.process_supervision.run_text", side_effect=compile_driver):
                     assert compiler.resolve_bicep_compiler().version is not None
-                with patch.object(arm_resources_azure_cli.subprocess, "Popen", resource_reader), \
-                     patch.object(arm_resources_azure_cli, supervisor, Supervisor):
+                with patch.object(arm_resources_azure_cli.subprocess, "Popen", resource_reader):
                     with pytest.raises(ArmResourceError):
                         arm_resources_azure_cli._run_az(["az", "resource", "show"])
         finally:
@@ -1934,7 +2275,7 @@ class TestAzureCliUserAgent:
         session = TemplateCompilationSession(
             tool_resolver=lambda name: str(tmp_path / name), bicep_options=options,
         )
-        with patch("siteops.compilation.subprocess.run", side_effect=run) as driver:
+        with patch("siteops.process_supervision.run_text", side_effect=run) as driver:
             assert session.resolve_bicep_compiler().version is not None
 
         # An isolated environment gains only the user agent, and an inherited
@@ -1967,7 +2308,7 @@ class TestAzureCliUserAgent:
             return subprocess.CompletedProcess(argv, 0, answers[tuple(argv[1:])], "")
 
         with azure_cli_run("aio-install"), \
-             patch("siteops.compilation.subprocess.run", side_effect=run) as driver:
+             patch("siteops.process_supervision.run_text", side_effect=run) as driver:
             assert session.resolve_bicep_compiler().version is not None
 
         assert [call.kwargs["env"] for call in driver.call_args_list] == [explicit] * 2
@@ -2268,12 +2609,23 @@ class TestPortRetrySurvivesABoundedTail:
     retryable collision into a hard failure once the proxy was chatty enough.
     """
 
-    def _proxy_writing(self, trailing_lines: int, popen=None) -> subprocess.Popen:
+    @staticmethod
+    def _creation(options):
+        """The executor's process creation options, for a stand-in started in its place.
+
+        It then starts suspended in its new group as the executor starts it. A
+        stand-in that ran at once could exit before the executor placed it in
+        its job, which refuses an exited process.
+        """
+        return {name: options[name] for name in ("creationflags", "start_new_session") if name in options}
+
+    def _proxy_writing(self, trailing_lines: int, popen=None, **options) -> subprocess.Popen:
         """Start a proxy that reports a port collision then keeps talking.
 
         `popen` is injectable because a test that patches
         `subprocess.Popen` to observe the retry would otherwise recurse into
-        this helper.
+        this helper. `options` are the process creation options of the
+        executor's own start.
         """
         script = (
             "import sys\n"
@@ -2288,6 +2640,7 @@ class TestPortRetrySurvivesABoundedTail:
             text=True,
             encoding="utf-8",
             errors="replace",
+            **options,
         )
 
     @pytest.mark.parametrize(
@@ -2360,8 +2713,8 @@ class TestPortRetrySurvivesABoundedTail:
         attempts: list[subprocess.Popen] = []
         real_popen = subprocess.Popen
 
-        def spawn(*_args, **_kwargs):
-            process = self._proxy_writing(trailing, popen=real_popen)
+        def spawn(*_args, **kwargs):
+            process = self._proxy_writing(trailing, popen=real_popen, **self._creation(kwargs))
             attempts.append(process)
             return process
 
@@ -2401,7 +2754,7 @@ class TestPortRetrySurvivesABoundedTail:
         attempts: list[subprocess.Popen] = []
         real_popen = subprocess.Popen
 
-        def spawn(*_args, **_kwargs):
+        def spawn(*_args, **kwargs):
             process = real_popen(
                 [
                     sys.executable,
@@ -2414,6 +2767,7 @@ class TestPortRetrySurvivesABoundedTail:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **self._creation(kwargs),
             )
             attempts.append(process)
             return process
@@ -2457,9 +2811,9 @@ class TestPortRetrySurvivesABoundedTail:
         real_popen = subprocess.Popen
         attempts: list[subprocess.Popen] = []
 
-        def spawn(cmd, *_args, **_kwargs):
+        def spawn(cmd, *_args, **kwargs):
             ports.append(int(cmd[cmd.index("--port") + 1]))
-            process = self._proxy_writing(0, popen=real_popen)
+            process = self._proxy_writing(0, popen=real_popen, **self._creation(kwargs))
             attempts.append(process)
             return process
 
@@ -2503,7 +2857,7 @@ class TestPortRetrySurvivesABoundedTail:
         real_popen = subprocess.Popen
         attempts: list[subprocess.Popen] = []
 
-        def spawn(*_args, **_kwargs):
+        def spawn(*_args, **kwargs):
             process = real_popen(
                 [sys.executable, "-c", "import sys; sys.stderr.write('nope\\n'); sys.exit(1)"],
                 stdout=subprocess.PIPE,
@@ -2511,6 +2865,7 @@ class TestPortRetrySurvivesABoundedTail:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **self._creation(kwargs),
             )
             attempts.append(process)
             return process
@@ -3422,17 +3777,12 @@ class TestAzureCliNeverWaitsForInput:
 
     def test_run_az_gives_az_empty_stdin(self, tmp_workspace):
         executor = AzCliExecutor(workspace=tmp_workspace)
-        executor._az_path = "/usr/bin/az"
-        captured: dict[str, object] = {}
+        # The interpreter stands in for `az` and reports what it reads from stdin.
+        executor._az_path = sys.executable
 
-        def fake_run(cmd, **kwargs):
-            captured.update(kwargs)
-            return MagicMock(returncode=0, stdout="{}", stderr="")
+        call = executor._run_az(["-c", "import sys; print(repr(sys.stdin.read()))"], timeout=30)
 
-        with patch("siteops.executor.subprocess.run", side_effect=fake_run):
-            executor._run_az(["deployment", "group", "create"])
-
-        assert captured["stdin"] is subprocess.DEVNULL
+        assert call.success and call.stdout.strip() == "''"
 
     def test_arc_proxy_gives_az_empty_stdin(self, tmp_workspace):
         executor = AzCliExecutor(workspace=tmp_workspace)
@@ -3487,6 +3837,18 @@ class TestKubectlNeverWaitsForInput:
 class TestArcProxyProcessGroup:
     """The proxy starts in its own process group, so cleanup stops it as one."""
 
+    def test_a_proxy_that_exited_keeps_its_group_until_the_stop_ends_what_it_left(self, monkeypatch):
+        # The launcher exited by itself, and a process it started still runs in its group.
+        launcher = PosixLauncher()
+        launcher.exited = True
+        system = PosixSystem(monkeypatch, launcher, {launcher.pid + 1: (launcher.pid, "S")})
+        with recording_warnings() as recorder:
+            ended = _stop_arc_proxy(launcher, "FactoryBlue", process_supervision.PosixProcessGroup())
+        # Reaped only after the group signal, so the group ID could not name another group.
+        assert ended and launcher.events == [("killpg", 9), "reap"]
+        assert system.members[launcher.pid + 1][1] == "Z"
+        assert recorder.documents() == []
+
     @pytest.fixture(autouse=True)
     def _isolated_slots(self):
         with _arc_port_lock:
@@ -3500,7 +3862,7 @@ class TestArcProxyProcessGroup:
         pytest.param("nt", marks=pytest.mark.skipif(os.name != "nt", reason="Windows process flags")),
     ])
     def test_the_proxy_gets_a_new_group_without_a_child_callback(self, tmp_workspace, platform):
-        # Replaces only the executor's `os` name, never the shared module.
+        # Replaces only the executor's and the supervisor's `os` names, never the shared module.
         platform_os = SimpleNamespace(**{
             **vars(os), "name": platform, "setsid": MagicMock(),
             "killpg": MagicMock(), "getpgid": MagicMock(return_value=12345),
@@ -3516,6 +3878,7 @@ class TestArcProxyProcessGroup:
 
         try:
             with patch("siteops.executor.os", platform_os), \
+                 patch("siteops.process_supervision.os", platform_os), \
                  patch("siteops.executor.subprocess.Popen", popen), \
                  patch("siteops.executor._probe_arc_proxy_ready", return_value=True):
                 with executor._arc_proxy("cluster", "rg", "sub") as session:
@@ -3526,7 +3889,10 @@ class TestArcProxyProcessGroup:
         options = popen.call_args.kwargs
         assert "preexec_fn" not in options
         if platform == "nt":
-            assert options["creationflags"] == subprocess.CREATE_NEW_PROCESS_GROUP
+            # Suspended until it joins the job, and in a group that CTRL_BREAK_EVENT can reach.
+            assert options["creationflags"] == (
+                subprocess.CREATE_NEW_PROCESS_GROUP | process_supervision._CREATE_SUSPENDED
+            )
             assert "start_new_session" not in options
         else:
             assert options["start_new_session"] is True
@@ -3541,8 +3907,8 @@ def _stubborn_proxy(honors):
 
 
 # A launcher that ignores every stop request and starts a process that does the
-# same, so the forced stop ends the launcher while its child keeps running. The
-# child beats into a file until a stop file appears, or for 30 seconds at most.
+# same, so only the forced stop of the whole tree ends them. The child beats into
+# a file until a stop file appears, or for 30 seconds at most.
 _LAUNCHER = r"""
 import os, signal, subprocess, sys, time
 for name in ("SIGTERM", "SIGBREAK"):
@@ -3729,14 +4095,16 @@ class TestAForcedArcProxyStopIsAWarning:
 
     @pytest.mark.parametrize(("refuses_signal", "kill_fails", "observed"), [
         pytest.param(False, False, "The Arc proxy for cluster 'FactoryBlue' did not stop when asked, so Site Ops "
-                     "ended the `az connectedk8s proxy` process it started.", id="ignored-then-ended"),
+                     f"ended it and {process_supervision.TREE_SCOPE}.", id="ignored-then-ended"),
         pytest.param(False, True, "The Arc proxy for cluster 'FactoryBlue' did not stop when asked, and Site Ops "
-                     "could not end it. The `az connectedk8s proxy` process it started has since exited.",
+                     "could not end it. The `az connectedk8s proxy` process it started has since exited. "
+                     "A process that the proxy started can still be running.",
                      id="ignored-then-exited-on-its-own"),
         pytest.param(True, False, "Site Ops could not ask the Arc proxy for cluster 'FactoryBlue' to stop, so it "
-                     "ended the `az connectedk8s proxy` process it started.", id="unreachable-then-ended"),
+                     f"ended it and {process_supervision.TREE_SCOPE}.", id="unreachable-then-ended"),
         pytest.param(True, True, "Site Ops could not ask the Arc proxy for cluster 'FactoryBlue' to stop or end it. "
-                     "The `az connectedk8s proxy` process it started has since exited.",
+                     "The `az connectedk8s proxy` process it started has since exited. "
+                     "A process that the proxy started can still be running.",
                      id="unreachable-then-exited-on-its-own"),
     ])
     def test_the_forced_stop_warning_states_only_what_was_observed(
@@ -3765,7 +4133,7 @@ class TestAForcedArcProxyStopIsAWarning:
         assert stopped.codes == [ARC_PROXY_STOP_FORCED]
         (message,) = [record.getMessage() for record in caplog.records
                       if getattr(record, "siteops_diagnostic", None) == ARC_PROXY_STOP_FORCED]
-        assert message == f"{observed} A process that the proxy started can still be running."
+        assert message == observed
 
     def test_a_failing_reader_join_still_releases_the_port_and_removes_the_kubeconfig(
         self, tmp_workspace, monkeypatch,
@@ -3805,8 +4173,10 @@ class TestAForcedArcProxyStopIsAWarning:
         finally:
             executor.close()
 
-    def test_a_forced_stop_ends_only_the_launcher(self, tmp_workspace, tmp_path, monkeypatch, caplog):
-        """The forced stop confirms the launcher's exit, and a process it started keeps running."""
+    def test_a_forced_stop_ends_the_launcher_and_every_process_it_started(
+        self, tmp_workspace, tmp_path, monkeypatch, caplog,
+    ):
+        """The forced stop confirms that the launcher and the process it started have both stopped."""
         beat = tmp_path / "child.beat"
         # The base interpreter, because a virtual environment's launcher on
         # Windows would add a process between Site Ops and this launcher.
@@ -3839,11 +4209,12 @@ class TestAForcedArcProxyStopIsAWarning:
             executor.close()
 
         assert launcher_exited
-        assert child_running
+        assert not child_running
         assert [document["code"] for document in recorder.documents()] == [ARC_PROXY_STOP_FORCED]
-        assert "A process that the proxy started can still be running." in caplog.text
+        assert f"so Site Ops ended it and {process_supervision.TREE_SCOPE}." in caplog.text
+        assert "can still be running" not in caplog.text
         guidance = recorder.documents()[0]["guidance"]
-        assert "can still be running" in guidance and "no longer runs" not in guidance
+        assert "whether Site Ops ended the proxy together with the processes it supervises" in guidance
 
 
 class TestSubscriptionNotVisible:
@@ -4118,18 +4489,18 @@ class TestProbeAzureCliExtension:
         captured: dict[str, object] = {}
         document = {"name": "connectedk8s", "version": "1.11.1", "path": "C:/private"}
         with patch(
-            "siteops.executor.subprocess.run",
+            "siteops.process_supervision.run_text",
             side_effect=self._run(stdout=json.dumps(document), captured=captured),
         ):
             probe = probe_azure_cli_extension("/usr/bin/az")
 
         assert probe == AzureCliExtensionProbe(AzureCliExtensionStatus.INSTALLED, "1.11.1")
         assert captured["cmd"][1:5] == ["extension", "show", "--name", "connectedk8s"]
-        assert captured["stdin"] is subprocess.DEVNULL
         assert captured["timeout"] == AZURE_CLI_EXTENSION_PROBE_TIMEOUT_SECONDS
+        assert "AZURE_HTTP_USER_AGENT" in captured["env"]
 
     def test_installed_extension_without_a_version_is_still_installed(self):
-        with patch("siteops.executor.subprocess.run", side_effect=self._run(stdout="not json")):
+        with patch("siteops.process_supervision.run_text", side_effect=self._run(stdout="not json")):
             probe = probe_azure_cli_extension("/usr/bin/az")
 
         assert probe == AzureCliExtensionProbe(AzureCliExtensionStatus.INSTALLED, None)
@@ -4145,7 +4516,7 @@ class TestProbeAzureCliExtension:
         }
         calls: list[list[str]] = []
         with patch(
-            "siteops.executor.subprocess.run",
+            "siteops.process_supervision.run_text",
             side_effect=self._dispatch(responses, calls),
         ):
             probe = probe_azure_cli_extension("/usr/bin/az")
@@ -4165,7 +4536,7 @@ class TestProbeAzureCliExtension:
             "config": config,
         }
         with patch(
-            "siteops.executor.subprocess.run",
+            "siteops.process_supervision.run_text",
             side_effect=self._dispatch(responses, []),
         ):
             probe = probe_azure_cli_extension("/usr/bin/az")
@@ -4175,7 +4546,6 @@ class TestProbeAzureCliExtension:
     def _dispatch(self, responses, calls):
         def fake_run(cmd, **kwargs):
             calls.append(cmd)
-            assert kwargs["stdin"] is subprocess.DEVNULL
             response = responses[cmd[1]]
             if isinstance(response, BaseException):
                 raise response
@@ -4189,14 +4559,14 @@ class TestProbeAzureCliExtension:
         OSError("cannot start"),
     ])
     def test_an_inconclusive_probe_is_unknown(self, failure):
-        with patch("siteops.executor.subprocess.run", side_effect=failure):
+        with patch("siteops.process_supervision.run_text", side_effect=failure):
             probe = probe_azure_cli_extension("/usr/bin/az")
 
         assert probe.status is AzureCliExtensionStatus.UNKNOWN
 
     def test_an_unrecognized_error_is_unknown(self):
         with patch(
-            "siteops.executor.subprocess.run",
+            "siteops.process_supervision.run_text",
             side_effect=self._run(returncode=1, stderr="ERROR: unexpected failure"),
         ):
             probe = probe_azure_cli_extension("/usr/bin/az")

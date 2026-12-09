@@ -25,6 +25,7 @@ from siteops.artifacts import ArtifactError, hash_file, load_artifact_json, open
 from siteops.cache_filesystem import (
     check_cache_ancestors,
     check_private_node,
+    create_private_file,
     make_private_directory,
 )
 from siteops.diagnostics import CLEANUP_INCOMPLETE, warn
@@ -95,9 +96,7 @@ def _stop_worker(process: subprocess.Popen[bytes]) -> None:
 def _run_worker(operation: Path, request: bytes, timeout: float) -> tuple[int, bytes]:
     deadline = time.monotonic() + timeout
     request_path = operation / "request.json"
-    descriptor = os.open(
-        request_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600,
-    )
+    descriptor = create_private_file(request_path, os.O_WRONLY)
     with os.fdopen(descriptor, "wb") as output:
         output.write(request)
     check_private_node(request_path, directory=False)
@@ -111,16 +110,23 @@ def _run_worker(operation: Path, request: bytes, timeout: float) -> tuple[int, b
             )
         except OSError:
             raise AssetTransferError("worker") from None
-        readers = []
+        # Each reader with the stream it owns and closes.
+        owned: list[tuple[threading.Thread, Any]] = []
         stdout = BoundedCapture.create(worker.MAX_STATUS_BYTES)
         stderr = BoundedCapture.create(worker.MAX_STATUS_BYTES)
         try:
             if process.stdout is None or process.stderr is None:
                 raise AssetTransferError("worker")
             for capture, stream in ((stdout, process.stdout), (stderr, process.stderr)):
-                reader = threading.Thread(target=capture.read, args=(stream,), daemon=True)
-                reader.start()
-                readers.append(reader)
+                reader = threading.Thread(target=capture.read_then_close, args=(stream,), daemon=True)
+                # Tracked before it starts, since from then on it may own the stream.
+                owned.append((reader, stream))
+                try:
+                    reader.start()
+                except RuntimeError:
+                    owned.pop()
+                    raise AssetTransferError("worker") from None
+            readers = [reader for reader, _ in owned]
             while process.poll() is None:
                 if any(capture.exceeded.is_set() or capture.failed.is_set() for capture in (stdout, stderr)):
                     raise AssetTransferError("worker")
@@ -138,12 +144,26 @@ def _run_worker(operation: Path, request: bytes, timeout: float) -> tuple[int, b
                 raise AssetTransferError("worker")
             return process.returncode, bytes(stdout.content)
         finally:
-            _stop_worker(process)
-            for reader in readers:
-                reader.join(timeout=_STOP_SECONDS)
-            for stream in (process.stdout, process.stderr):
-                if stream is not None:
-                    stream.close()
+            try:
+                _stop_worker(process)
+            finally:
+                # Even when the worker's exit cannot be confirmed. A reader still
+                # reading keeps its stream: closing it here could wait for a worker
+                # that survived its stop.
+                deadline = time.monotonic() + _STOP_SECONDS
+                for reader, _ in owned:
+                    try:
+                        reader.join(timeout=max(0.0, deadline - time.monotonic()))
+                    except RuntimeError:
+                        # An interrupt came before its start, so it never reads.
+                        pass
+                for stream in (process.stdout, process.stderr):
+                    # Only a stream no reader owns closes here, each on its own.
+                    if stream is not None and all(stream is not taken for _, taken in owned):
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
 
 
 def _check_result(returncode: int, raw: bytes, identity: ArtifactIdentity) -> None:

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from siteops import cli
+from siteops import _private_nodes, cli
 from siteops.cache_filesystem import CacheError
 from siteops.command_context import require_trust_inputs
 from siteops.project import ProjectError
@@ -24,6 +24,7 @@ from siteops.source_profiles import (
     read_source,
     remove_source,
 )
+from tests.windows_security import owner_and_access, private_to
 from tests.workspace_acquisition_helpers import make_source, release_evidence
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -733,6 +734,26 @@ def test_successful_standard_renewal_leaves_no_holding_directory(inputs, monkeyp
     enroll_standard_source("core")
     assert read_source(enroll_standard_source("core").name).trusted_root.read_bytes() == ROOT_TWO
     assert sorted(path.name for path in storage.parent.iterdir()) == ["sources"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows access-control contract")
+def test_windows_renewal_holding_directory_is_private_to_the_current_user(inputs, monkeypatch):
+    import siteops.source_profiles as profiles
+    from siteops.source_profiles import enroll_standard_source
+
+    _standard_root(monkeypatch, ROOT_ONE, ROOT_TWO)
+    enroll_standard_source("core")
+    admitted = []
+    check = profiles.check_private_node
+
+    def record(path, *, directory):
+        if path.name.startswith(".renew-"):
+            admitted.append(owner_and_access(path))
+        check(path, directory=directory)
+
+    monkeypatch.setattr(profiles, "check_private_node", record)
+    enroll_standard_source("core")
+    assert admitted == [private_to(_private_nodes.current_sid(), directory=True)]
 
 
 def test_standard_enrollment_never_replaces_different_trust(inputs, monkeypatch):

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from siteops.arm_resources_azure_cli import _CREATE_SUSPENDED, _WindowsJob
+from siteops.process_supervision import _CREATE_SUSPENDED, WindowsJob
 
 UV_DIGESTS = {
     "win32": "a0d2742d49564a32488753b02e76276e7b5ef1b1ea8cf30bcbf06ee28f60cd73",
@@ -32,7 +32,7 @@ LINUX_UV_ARCHIVE_SHA256 = "6590717592ace991ff83a63fef799e3ad9d33ecc8f96c5d6bdd73
 LINUX_UV_ARCHIVE_SIZE = 19827214
 
 
-def _windows_child_names(job: _WindowsJob) -> list[str]:
+def _windows_child_names(job: WindowsJob) -> list[str]:
     class ProcessIds(ctypes.Structure):
         _fields_ = [
             ("assigned", wintypes.DWORD), ("count", wintypes.DWORD),
@@ -77,7 +77,7 @@ def run_windows_installer(
     phase: Path, timeout: float = 60,
 ) -> subprocess.CompletedProcess[str]:
     """Keep timeout diagnostics bounded and stop only this invocation's process tree."""
-    job = _WindowsJob()
+    job = WindowsJob()
     try:
         process = subprocess.Popen(
             arguments, env=environment, cwd=cwd, stdin=subprocess.DEVNULL,

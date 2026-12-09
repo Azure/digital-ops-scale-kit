@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
+from siteops import _private_nodes
 from siteops.artifacts import ArtifactError, check_portable_component, require_node
 
 
@@ -38,20 +39,13 @@ def _windows():
     void = ctypes.c_void_p
     pointer = ctypes.POINTER
     declarations = (
-        (advapi.OpenProcessToken, [w.HANDLE, w.DWORD, pointer(w.HANDLE)], w.BOOL),
-        (advapi.GetTokenInformation, [w.HANDLE, ctypes.c_int, void, w.DWORD, pointer(w.DWORD)], w.BOOL),
         (advapi.ConvertSidToStringSidW, [void, pointer(w.LPWSTR)], w.BOOL),
-        (advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW,
-         [w.LPCWSTR, w.DWORD, pointer(void), pointer(w.DWORD)], w.BOOL),
         (advapi.GetNamedSecurityInfoW,
          [w.LPCWSTR, ctypes.c_int, w.DWORD, pointer(void), pointer(void),
           pointer(void), pointer(void), pointer(void)], w.DWORD),
         (advapi.GetAclInformation, [void, void, w.DWORD, ctypes.c_int], w.BOOL),
         (advapi.GetAce, [void, w.DWORD, pointer(void)], w.BOOL),
-        (kernel.GetCurrentProcess, [], w.HANDLE),
-        (kernel.CloseHandle, [w.HANDLE], w.BOOL),
         (kernel.LocalFree, [void], void),
-        (kernel.CreateDirectoryW, [w.LPCWSTR, void], w.BOOL),
         (kernel.LockFileEx, [w.HANDLE, w.DWORD, w.DWORD, w.DWORD, w.DWORD, void], w.BOOL),
         (kernel.UnlockFileEx, [w.HANDLE, w.DWORD, w.DWORD, w.DWORD, void], w.BOOL),
     )
@@ -73,24 +67,12 @@ def _sid_text(advapi, kernel, sid) -> str:
         kernel.LocalFree(value)
 
 
-@lru_cache(maxsize=1)
-def _current_windows_sid(advapi, kernel) -> str:
-    from ctypes import wintypes as w
-
-    token = w.HANDLE()
-    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
-        raise CacheError("The cache owner identity could not be read.", code="cache.permissions")
+def _current_windows_sid() -> str:
+    """Return the identity that creates private nodes, so admission checks the same owner."""
     try:
-        size = w.DWORD()
-        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
-        if not 0 < size.value <= 65536:
-            raise CacheError("The cache owner identity is unsupported.", code="cache.permissions")
-        buffer = ctypes.create_string_buffer(size.value)
-        if not advapi.GetTokenInformation(token, 1, buffer, size, ctypes.byref(size)):
-            raise CacheError("The cache owner identity could not be read.", code="cache.permissions")
-        return _sid_text(advapi, kernel, ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0])
-    finally:
-        kernel.CloseHandle(token)
+        return _private_nodes.current_sid()
+    except OSError:
+        raise CacheError("The cache owner identity could not be read.", code="cache.permissions") from None
 
 
 def _check_windows_access(path: Path, *, private: bool, executable: bool = False) -> None:
@@ -103,7 +85,7 @@ def _check_windows_access(path: Path, *, private: bool, executable: bool = False
         _fields_ = [("kind", w.BYTE), ("flags", w.BYTE), ("size", w.WORD), ("mask", w.DWORD)]
 
     advapi, kernel = _windows()
-    current = _current_windows_sid(advapi, kernel)
+    current = _current_windows_sid()
     trusted = {current, "S-1-5-18", "S-1-5-32-544"}
     # Windows Modules Installer can own the system volume and write Program Files.
     trusted_owners = trusted | {
@@ -219,29 +201,17 @@ def check_trusted_executable(path: Path) -> None:
 
 
 def make_private_directory(path: Path) -> None:
-    """Create one new private directory, including its initial Windows DACL."""
-    if os.name != "nt":
-        path.mkdir(mode=0o700)
-        return
-    from ctypes import wintypes as w
+    """Create one new private directory, including its initial Windows owner and DACL."""
+    _private_nodes.create_directory(path)
 
-    class SecurityAttributes(ctypes.Structure):
-        _fields_ = [("length", w.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", w.BOOL)]
 
-    advapi, kernel = _windows()
-    sid = _current_windows_sid(advapi, kernel)
-    descriptor = ctypes.c_void_p()
-    sddl = f"O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-    if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        sddl, 1, ctypes.byref(descriptor), None,
-    ):
-        raise CacheError("Private cache access controls could not be created.", code="cache.permissions")
-    try:
-        attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
-        if not kernel.CreateDirectoryW(str(path), ctypes.byref(attributes)):
-            raise ctypes.WinError(ctypes.get_last_error())
-    finally:
-        kernel.LocalFree(descriptor)
+def create_private_file(path: Path, access: int) -> int:
+    """Create one new private file for `os.O_WRONLY` or `os.O_RDWR` access and return its descriptor.
+
+    Create every file that `check_private_node` later admits here, so an elevated
+    Windows token does not make the Administrators group its owner.
+    """
+    return _private_nodes.create_file(path, access)
 
 
 @contextmanager
@@ -254,10 +224,7 @@ def cache_lock(path: Path, *, exclusive: bool, timeout: float) -> Iterator[None]
     locked = False
     try:
         try:
-            descriptor = os.open(
-                path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
-                0o600,
-            )
+            descriptor = create_private_file(path, os.O_RDWR)
         except FileExistsError:
             check_private_node(path, directory=False)
             descriptor = os.open(

@@ -182,25 +182,30 @@ hold resolved parameter values.
 ## warning.arc-proxy-stop-forced
 
 A kubectl step's Arc proxy did not stop on request as the step ended, so Site
-Ops tried to end the `az connectedk8s proxy` process it started, then observed
-that this process exited. The message on stderr says what Site Ops observed:
-whether its request to stop reached the proxy, and whether Site Ops ended the
-process or the process exited after Site Ops could not end it. Site Ops
-observes only that process. A process the proxy started, such as the one that
-holds the connection, can still be running, holding a local port and a
-connection to the cluster. When no Site Ops command is running, look for one
-and stop it. The step's outcome is unchanged. A local run names the cluster on
-stderr. Redacted output names no cluster.
+Ops tried to end the `az connectedk8s proxy` process it started, with the
+processes it supervises for that one: every process that one started on
+Windows, or every process in its process group on other platforms. Site Ops
+then observed that this process exited. The message on stderr says what Site
+Ops observed: whether its request to stop reached the proxy, and whether Site
+Ops ended the proxy with those processes or the proxy exited after Site Ops
+could not end it. In that second
+case a process the proxy started, such as the one that holds the connection,
+can still be running, holding a local port and a connection to the cluster.
+When no Site Ops command is running, look for one and stop it. The step's
+outcome is unchanged. A local run names the cluster on stderr. Redacted
+output names no cluster.
 
 ## warning.arc-proxy-exit-unconfirmed
 
 Site Ops could not confirm that a kubectl step's Arc proxy exited. Either the
-`az connectedk8s proxy` process it started outlived the forced stop, or the
-request to stop it failed.
-That process may still be running, holding a local port and a connection to
+`az connectedk8s proxy` process it started, or a process that one started,
+outlived the forced stop, or the request to stop it failed.
+Such a process may still be running, holding a local port and a connection to
 the cluster. When no Site Ops command is running, find it and stop it, with any
 process it started. A local run names the cluster on stderr. The step's
-outcome is unchanged.
+outcome is unchanged. When the proxy is one whose local port was in use, Site
+Ops starts no other attempt with the same kubeconfig, so the proxy does not
+start and the step fails.
 
 ## warning.step-reported
 
@@ -490,6 +495,36 @@ The operation failed or its completion could not be established.
 Inspect the detailed error locally or in the Azure activity log. Confirm
 unknown work before another deployment. Unrecognized or conflicting causes
 use this category without an Azure code, including `QuotaExceeded`.
+
+An Azure CLI call of a deployment step that writes more than 64 MiB to
+standard output or standard error also reports this category. Site Ops stops
+the call with the processes it supervises. When it confirms that they stopped,
+the message names the stream. Otherwise the message says that Site Ops could
+not confirm that the call and those processes stopped. ARM limits keep a
+deployment record far below that size, so inspect the step's Azure CLI output
+locally to find what produced it. A submission whose result Site Ops did not
+read stays unknown, so confirm the deployment state in Azure before another
+deployment. Other Azure CLI calls report their own outcome: a resource read has
+smaller limits and its own code, a template compilation fails, and an Arc
+proxy's output has no byte limit.
+
+A deployment step also reports this category with one of these messages when
+Site Ops cannot supervise its Azure CLI call to the end:
+
+- `Site Ops could not confirm that Azure CLI and every process it started
+  stopped.` On Linux and macOS the message ends `every process in its process
+  group stopped.` Site Ops stopped the call but could not confirm that its
+  processes exited. Treat the step's Azure work as unknown and confirm it in
+  Azure before another deployment. End any process from the call that is still
+  running.
+- `Site Ops could not supervise Azure CLI, so it did not let it run.` The
+  operating system did not let Site Ops place the call in a process tree it
+  supervises, so the call never ran and nothing reached Azure. Retry the
+  command.
+- `Site Ops could not read the output of Azure CLI.` Site Ops stopped the call
+  because it could not read its output, for example when the system could not
+  start another thread. Azure CLI may already have sent its request, so confirm
+  the deployment state in Azure before you retry.
 
 Provider groups count logical Site Ops operations, not provider attempts,
 Sites or nested ARM operations. Failed and unknown groups stay distinct.

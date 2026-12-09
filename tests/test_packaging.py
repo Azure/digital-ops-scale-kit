@@ -411,6 +411,14 @@ def test_installed_worker_is_present_and_uses_its_fixed_protocol(installed_engin
     )
     assert result.returncode == 1 and result.stderr == b""
     assert json.loads(result.stdout) == {"status": "input"}
+    # The isolated worker creates its download with the private file helper installed beside it.
+    helper = subprocess.run(
+        [str(app.python), "-I", "-S", "-c",
+         "import runpy, sys; print(runpy.run_path(sys.argv[1])['_private_nodes']().__file__)", str(worker)],
+        cwd=app.root / "unrelated", env=app.environment, capture_output=True, text=True, timeout=30,
+    )
+    assert helper.returncode == 0, helper.stderr
+    assert Path(helper.stdout.strip()) == worker.parent / "_private_nodes.py"
 
 
 def test_installed_command_environment_excludes_ambient_credentials(tmp_path, monkeypatch):

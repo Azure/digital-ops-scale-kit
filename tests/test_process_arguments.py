@@ -2,7 +2,6 @@
 
 import json
 import os
-import subprocess
 import sys
 import time
 from unittest.mock import patch
@@ -157,10 +156,6 @@ def test_compiler_commands_receive_empty_stdin():
     ), 10)
     assert result.returncode == 0
     assert result.stdout.strip() == "''"
-
-    with patch("siteops.compilation.subprocess.run") as run:
-        _run_command((sys.executable, "--version"), 10)
-    assert run.call_args.kwargs["stdin"] is subprocess.DEVNULL
 
 
 @pytest.mark.parametrize("arguments", [[], (), "az --version"])

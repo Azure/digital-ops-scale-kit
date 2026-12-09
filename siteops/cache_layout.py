@@ -20,6 +20,7 @@ from siteops.cache_filesystem import (
     CacheError,
     check_cache_ancestors,
     check_private_node,
+    create_private_file,
     make_private_directory,
 )
 from siteops.diagnostics import CLEANUP_INCOMPLETE, warn
@@ -59,15 +60,21 @@ def default_cache_root(environment: Mapping[str, str] | None = None) -> Path:
 
 def write_new(
     path: Path, data: bytes, *, name_is_chosen: bool = True, parent_is_engine_owned: bool = False,
+    inherit_windows_access: bool = False,
 ) -> None:
     """Write a new private file, and remove it when the write does not complete.
 
     A redacted cleanup warning withholds the file's location unless the caller
-    passes `name_is_chosen=False` for a name Site Ops generated.
+    passes `name_is_chosen=False` for a name Site Ops generated. An output file
+    the operator chose passes `inherit_windows_access=True` to keep its folder's
+    Windows access controls. POSIX creates mode 0o600 either way.
     """
-    descriptor = os.open(
-        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600,
-    )
+    if inherit_windows_access:
+        descriptor = os.open(
+            path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600,
+        )
+    else:
+        descriptor = create_private_file(path, os.O_WRONLY)
     complete = False
     try:
         with os.fdopen(descriptor, "wb") as output:
