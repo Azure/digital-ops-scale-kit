@@ -135,9 +135,18 @@ demonstrates OPC UA node identifiers from the simulator's boiler model.
 The `resource-set-samples` value of the `tests` input in the
 [E2E workflow](../../../../docs/e2e-testing.md) automates this proof on a fresh
 cluster. It waits for the simulator trust job, checks the projected device,
-asset, endpoint, profile, and dataflow resources, waits for dataflow health
-where the API reports it, and subscribes independently to all three routed
-topics.
+asset, endpoint, profile, and dataflow resources, and waits for dataflow health
+where the API reports it. Two checks follow, each with its own MQTT client pod.
+The telemetry check watches each asset's topic for a nonempty message other
+than the test's own probe messages. Once its subscription is acknowledged, the
+route check publishes a nonce unique to the run and the asset to each asset's
+topic and watches the asset's routed topic for that nonce. A check passes only
+when the broker granted its subscriptions and it saw every asset. Otherwise its
+report gives each asset as seen, as not observed over the subscription interval
+the probe measured, or as not assessed with the reason, and the route check also
+counts the probe messages the broker acknowledged in time to be observed. On
+the cluster, inspect the named asset's status and the connector and dataflow
+pods.
 
 ## Remove the sample
 

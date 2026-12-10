@@ -18,6 +18,11 @@ from tests.integration.helpers.assertions import (
     site_names,
     skip_unless_health_is_reported,
 )
+from tests.integration.helpers.asset_probe import (
+    AssetTopics,
+    check_asset_routes,
+    check_asset_telemetry,
+)
 from tests.integration.helpers.kube import (
     apply_manifest,
     dataflow_runtime_summary,
@@ -30,10 +35,7 @@ from tests.integration.helpers.kube import (
     wait_for_pod_phase,
     wait_for_service_endpoints,
 )
-from tests.integration.helpers.mqtt import (
-    mqtt_roundtrip_pod_manifest,
-    mqtt_subscriber_pod_manifest,
-)
+from tests.integration.helpers.mqtt import mqtt_roundtrip_pod_manifest
 from tests.integration.helpers.releases import load_aio_release
 
 pytestmark = [
@@ -63,10 +65,11 @@ _MANAGED_DEVICE = "composition-opc-ua"
 _MANAGED_OVEN = "composition-oven"
 _MANAGED_BOILER = "composition-boiler"
 _EXTERNAL_OVEN = "composition-external-oven"
+# Each asset with the last segment of the topic its declaration publishes to.
 _MANAGED_ASSETS = (
-    _MANAGED_OVEN,
-    _MANAGED_BOILER,
-    _EXTERNAL_OVEN,
+    (_MANAGED_OVEN, "oven"),
+    (_MANAGED_BOILER, "boiler"),
+    (_EXTERNAL_OVEN, "external-oven"),
 )
 _ADVANCED_ENDPOINT = "catalog-mqtt-out"
 _ADVANCED_PROFILE = "catalog-profile"
@@ -162,26 +165,13 @@ def _delete_mqtt_clients(namespace: str, pod_names: tuple[str, ...], sa_name: st
     delete_resource("serviceaccount", sa_name, namespace, wait=False)
 
 
-def _wait_for_advanced_subscriber(
-    pod_name: str,
-    namespace: str,
-) -> None:
-    try:
-        wait_for_pod_phase(
-            pod_name,
-            namespace,
-            timeout=420,
-        )
-    except RuntimeError:
-        raise RuntimeError(
-            "Advanced subscriber entered a failure phase. "
-            f"{dataflow_runtime_summary(_ADVANCED_PROFILE, namespace)}"
-        ) from None
-    except TimeoutError:
-        raise TimeoutError(
-            "Advanced subscriber timed out. "
-            f"{dataflow_runtime_summary(_ADVANCED_PROFILE, namespace)}"
-        ) from None
+def _asset_topics(site_name: str) -> tuple[AssetTopics, ...]:
+    """Each asset's topic, and the topic `catalog-routing` republishes it to."""
+    topics = []
+    for asset, suffix in _MANAGED_ASSETS:
+        source = f"azure-iot-operations/data/{site_name}/resource-set-composition/{suffix}"
+        topics.append(AssetTopics(asset, source, f"catalog/{site_name}/{source}"))
+    return tuple(topics)
 
 
 class TestResourceSetBasicSample:
@@ -312,7 +302,7 @@ class TestResourceSetCompositionSample:
         ) == "Microsoft.OpcUa"
 
         wait_for_cr(_DEVICE_TYPE, _MANAGED_DEVICE, aio_namespace)
-        for asset_name in _MANAGED_ASSETS:
+        for asset_name, _ in _MANAGED_ASSETS:
             asset = wait_for_cr(_ASSET_TYPE, asset_name, aio_namespace)
             device_ref = asset.get("spec", {}).get("deviceRef", {})
             expected_device = (
@@ -353,12 +343,13 @@ class TestResourceSetCompositionSample:
             ),
         )
 
-    def test_every_asset_topic_is_routed_independently(
+    def test_every_asset_publishes_telemetry(
         self,
         resource_set_composition_result,
         aio_namespace,
         kubectl_available,
     ):
+        """Each asset's own topic carries a nonempty message without the probe marker."""
         site_name = _single_site_name(resource_set_composition_result)
         wait_for_deployment_ready(
             _SIMULATOR_DEPLOYMENT,
@@ -368,41 +359,28 @@ class TestResourceSetCompositionSample:
             _SIMULATOR_SERVICE,
             aio_namespace,
         )
-
-        suffixes = ("oven", "boiler", "external-oven")
-        run_suffix = uuid.uuid4().hex[:8]
-        pod_names = tuple(
-            f"resource-set-{index}-{run_suffix}"
-            for index in range(len(suffixes))
+        report = check_asset_telemetry(
+            _asset_topics(site_name),
+            aio_namespace,
+            run_id=uuid.uuid4().hex[:8],
+            profile_name=_ADVANCED_PROFILE,
         )
-        sa_name = f"resource-set-advanced-{run_suffix}"
+        if report:
+            pytest.fail(report, pytrace=False)
 
-        try:
-            for pod_name, suffix in zip(pod_names, suffixes, strict=True):
-                source_topic = (
-                    "azure-iot-operations/data/"
-                    f"{site_name}/resource-set-composition/{suffix}"
-                )
-                destination_topic = (
-                    f"catalog/{site_name}/{source_topic}"
-                )
-                apply_manifest(
-                    mqtt_subscriber_pod_manifest(
-                        sa_name=sa_name,
-                        pod_name=pod_name,
-                        namespace=aio_namespace,
-                        topic=destination_topic,
-                        wait_seconds=360,
-                    )
-                )
-
-            for pod_name in pod_names:
-                _wait_for_advanced_subscriber(
-                    pod_name,
-                    aio_namespace,
-                )
-                assert get_pod_logs(pod_name, aio_namespace).strip(), (
-                    "An advanced-sample destination produced no MQTT payload."
-                )
-        finally:
-            _delete_mqtt_clients(aio_namespace, pod_names, sa_name)
+    def test_every_asset_topic_is_routed_independently(
+        self,
+        resource_set_composition_result,
+        aio_namespace,
+        kubectl_available,
+    ):
+        """Each asset's routed topic carries the nonce the probe published to its own topic."""
+        site_name = _single_site_name(resource_set_composition_result)
+        report = check_asset_routes(
+            _asset_topics(site_name),
+            aio_namespace,
+            run_id=uuid.uuid4().hex[:8],
+            profile_name=_ADVANCED_PROFILE,
+        )
+        if report:
+            pytest.fail(report, pytrace=False)

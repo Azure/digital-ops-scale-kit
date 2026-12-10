@@ -266,6 +266,39 @@ class TestIntegrationConstantsMatchTheWorkspace:
             f"CATALOG_SELECTIONS in tests/integration/conftest.py."
         )
 
+    def test_the_asset_probes_use_the_topics_the_composition_declares(self, workspace):
+        """The probes cover exactly the assets whose declared topic the route reads, once each."""
+        from tests.integration import test_resource_set_samples_manifest as sample
+
+        sets = workspace / "resource-sets"
+        declared = [
+            (asset["name"], destination["configuration"]["topic"])
+            for path in (sets / "assets").glob("*.yaml")
+            for asset in (harness.load_yaml(path) or {}).get("assets", [])
+            for dataset in asset["properties"].get("datasets", [])
+            for destination in dataset.get("destinations", [])
+        ]
+        routing = harness.load_yaml(sets / "dataflows" / "advanced-routing.yaml")["dataflows"][0]
+        settings = {
+            operation["operationType"]: operation
+            for operation in routing["properties"]["operations"]
+        }
+        [source_filter] = settings["Source"]["sourceSettings"]["dataSources"]
+        expected = sorted(
+            (asset, topic.replace("{{ site.name }}", "site"))
+            for asset, topic in declared
+            if topic.startswith(source_filter.removesuffix("#"))
+        )
+        assert expected and len({asset for asset, _ in expected}) == len(expected)
+        assert len({topic for _, topic in expected}) == len(expected)
+
+        topics = sample._asset_topics("site")
+        assert sorted((item.asset, item.source) for item in topics) == expected
+        republished = settings["Destination"]["destinationSettings"]["dataDestination"]
+        routed = republished.replace("{{ site.name }}", "site")
+        for item in topics:
+            assert item.routed == routed.replace("${inputTopic}", item.source)
+
 
 class TestIntegrationStepNamesMatchTheManifests:
     """A step name an integration module asserts is a step some manifest has."""
