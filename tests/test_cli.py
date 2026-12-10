@@ -3804,6 +3804,14 @@ class TestTermination:
         monkeypatch.setattr(cli_module, "_TERMINATING", _thread.allocate_lock())
         return events
 
+    @pytest.fixture(autouse=True)
+    def interrupts(self):
+        # A termination on this thread ignores Ctrl+C, which the rest of the session needs back.
+        previous = signal.getsignal(signal.SIGINT)
+        yield previous
+        if previous is not None and threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, previous)
+
     @pytest.fixture
     def handler(self):
         # As `main` installs it before any call starts.
@@ -4069,14 +4077,23 @@ with open(sys.argv[1], "w") as stream:
             silenced.append("stopping")
             return starting
 
+        ignore = cli_module._ignore_interrupts
+
+        def ignore_interrupts():
+            silenced.append("ignored")
+            return ignore()
+
+        monkeypatch.setattr(cli_module, "_ignore_interrupts", ignore_interrupts)
         monkeypatch.setattr(process_supervision, "stop_after_start_on_this_thread", stopping)
         monkeypatch.setattr(process_supervision, "stop_every_tree", lambda wait: silenced.append("stopped"))
         monkeypatch.setattr(
             cli_module, "_TERMINATION_WORKER", SimpleNamespace(end=lambda signum: silenced.append("worker")),
         )
         cli_module._terminate(signal.SIGTERM, None)
-        # Once Site Ops is stopping, other threads fail their calls and would report them.
-        assert silenced == ["silenced", "stopping", "worker" if starting else "stopped"]
+        # Ctrl+C is ignored first, so it cannot cut short what follows. Once Site Ops is
+        # stopping, other threads fail their calls and would report them.
+        assert silenced == ["ignored", "silenced", "stopping", "worker" if starting else "stopped"]
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
 
     @pytest.mark.parametrize("starting", [False, True], ids=["running", "starting"])
     def test_termination_exits_while_the_interrupted_thread_starts_a_thread(
@@ -4126,25 +4143,114 @@ with open(sys.argv[1], "w") as stream:
         # One wait, and the first signal's status.
         assert events == ["stopping", "second returned", 128 + signal.SIGTERM]
 
-    @pytest.mark.parametrize("interruption", [KeyboardInterrupt, RuntimeError])
+    @pytest.mark.parametrize("cut_short", ["by-ctrl-c-before-the-ignore", "after-the-ignore"])
     def test_a_termination_cut_short_before_its_exit_leaves_the_next_one_free(
-        self, trees, exits, monkeypatch, interruption,
+        self, trees, exits, monkeypatch, interrupts, cut_short,
     ):
-        attempts = []
+        ignore, attempts = cli_module._ignore_interrupts, []
+
+        def ignore_once():
+            attempts.append("ignore")
+            if cut_short == "by-ctrl-c-before-the-ignore" and attempts.count("ignore") == 1:
+                # `signal.signal` first runs a Ctrl+C that came just before, and Python's own handler raises.
+                raise KeyboardInterrupt
+            return ignore()
 
         def silence_once():
             attempts.append("silence")
-            if len(attempts) == 1:
-                # Such as Ctrl+C under Python's own handler, before the exit begins.
-                raise interruption
+            if cut_short == "after-the-ignore" and attempts.count("silence") == 1:
+                raise RuntimeError
 
+        monkeypatch.setattr(cli_module, "_ignore_interrupts", ignore_once)
         monkeypatch.setattr(cli_module, "_silence_output", silence_once)
-        with pytest.raises(interruption):
+        with pytest.raises(KeyboardInterrupt if cut_short == "by-ctrl-c-before-the-ignore" else RuntimeError):
             cli_module._terminate(signal.SIGTERM, None)
         assert exits == []
+        # Ctrl+C acts as it did before the termination began.
+        assert signal.getsignal(signal.SIGINT) is interrupts
         # The latch is free, so a later termination still ends Site Ops.
         cli_module._terminate(signal.SIGTERM, None)
-        assert exits == [128 + signal.SIGTERM] and attempts == ["silence", "silence"]
+        assert exits == [128 + signal.SIGTERM]
+        assert attempts == (
+            ["ignore", "ignore", "silence"] if cut_short == "by-ctrl-c-before-the-ignore"
+            else ["ignore", "silence", "ignore", "silence"]
+        )
+
+    @pytest.mark.parametrize(
+        ("handler", "moment"),
+        [
+            ("python", "latch"), ("python", "before-the-stop"), ("python", "stop"), ("python", "pending"),
+            ("execution", "latch"),
+        ],
+    )
+    def test_ctrl_c_during_a_termination_changes_nothing(self, tmp_path, handler, moment):
+        record = tmp_path / "record"
+        site_ops = r"""
+import ctypes, signal, sys, threading
+from siteops import cli, process_supervision
+
+record, handler, moment = sys.argv[1:4]
+if handler == "python":
+    # Raises `KeyboardInterrupt` wherever Python runs it.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+else:
+    cli._install_stop_handler(threading.Event())
+cli._install_termination_handler()
+get_handler = ctypes.pythonapi.PyOS_getsig
+get_handler.argtypes = [ctypes.c_int]
+get_handler.restype = ctypes.PYFUNCTYPE(None, ctypes.c_int)
+# The handler a Ctrl+C reaches first, which only marks it for Python to run at its next check.
+reach_python = get_handler(signal.SIGINT)
+
+
+def ctrl_c(at):
+    if at == moment:
+        signal.raise_signal(signal.SIGINT)
+    elif moment == "pending" and at == "before-the-stop":
+        # A Ctrl+C that reached Python as the termination ignored SIGINT, before Python ran it.
+        reach_python(signal.SIGINT)
+
+
+class Latch:
+    # The termination's latch, with a Ctrl+C right after the handler takes it.
+    def __init__(self, lock):
+        self._lock = lock
+
+    def acquire(self, blocking=True):
+        taken = self._lock.acquire(blocking)
+        ctrl_c("latch")
+        return taken
+
+    def release(self):
+        self._lock.release()
+
+
+cli._TERMINATING = Latch(cli._TERMINATING)
+starting = process_supervision.stop_after_start_on_this_thread
+
+
+def stop_after_start_on_this_thread():
+    ctrl_c("before-the-stop")
+    return starting()
+
+
+def stop_every_tree(wait):
+    ctrl_c("stop")
+    with open(record, "w") as stream:
+        stream.write("stopped")
+    return True
+
+
+process_supervision.stop_after_start_on_this_thread = stop_after_start_on_this_thread
+process_supervision.stop_every_tree = stop_every_tree
+signal.raise_signal(signal.SIGTERM)
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", site_ops, str(record), handler, moment],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+        )
+        assert (completed.returncode, completed.stdout, completed.stderr) == (128 + signal.SIGTERM, b"", b"")
+        assert record.read_text() == "stopped"
 
     def test_a_second_termination_on_a_held_thread_runs_no_second_exit(self, trees, exits, handler, monkeypatch):
         launcher, tree = _Started(), _EndableTree()

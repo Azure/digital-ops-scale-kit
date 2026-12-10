@@ -1612,16 +1612,17 @@ def _install_termination_handler() -> Callable[[], None]:
     sent to Site Ops' process group does not reach it. The handler ends every
     tree, including those of calls on Site threads, then exits at once with
     status 128 plus the signal number, the status a shell reported when the
-    signal ended Site Ops. Once the first termination signal has begun the
-    exit, a second one changes nothing. Once the handler runs, standard
-    output and standard error go to the null device, so no thread writes
-    anything from then on, including a Site thread whose call the handler
-    ended. Until Python runs it on the main thread, other threads write as
-    usual. Writing the interrupted run result would wait for calls in
-    progress, which a supervisor's grace does not allow. A thread started
+    signal ended Site Ops. It ignores Ctrl+C before anything else, so a
+    Ctrl+C after that changes nothing, and once the first termination signal
+    has begun the exit, a second one changes nothing either. Once the handler
+    runs, standard output and standard error go to the null device, so no
+    thread writes anything from then on, including a Site thread whose call
+    the handler ended. Until Python runs it on the main thread, other threads
+    write as usual. Writing the interrupted run result would wait for calls
+    in progress, which a supervisor's grace does not allow. A thread started
     here ends Site Ops when the signal interrupts the start of a call. SIGINT
-    keeps `_install_stop_handler`, and a SIGTERM or SIGHUP that Site Ops
-    inherits as ignored stays ignored.
+    keeps `_install_stop_handler` until a termination begins, and a SIGTERM
+    or SIGHUP that Site Ops inherits as ignored stays ignored.
 
     Like that handler it applies only on the main thread, so an embedded
     caller keeps its own disposition and can call
@@ -1658,7 +1659,28 @@ def _install_termination_handler() -> Callable[[], None]:
     return restore
 
 
+def _ignore_interrupts() -> Any:
+    """Ignore SIGINT from now on, and return the handler to restore, or None.
+
+    `signal.signal` first runs a SIGINT that arrived but has not run yet,
+    under the handler it replaces, so Python's own handler can raise
+    `KeyboardInterrupt` here, with SIGINT unchanged. One that arrives as the
+    change takes effect does not run, and CPython reports it on standard
+    error as an ignored `OSError`. None means SIGINT keeps its handler, off
+    the main thread or when the system refuses, or that the replaced handler
+    was installed outside Python.
+    """
+    try:
+        return signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (OSError, ValueError):
+        return None
+
+
 def _terminate(signum: int, frame: FrameType | None) -> None:
+    # First, before the latch: from here Ctrl+C changes nothing, and one that
+    # Python runs here under its own handler raises with nothing taken, so a
+    # later termination signal still ends Site Ops.
+    interrupts = _ignore_interrupts()
     # A later SIGTERM or SIGHUP returns at once, so it neither extends the wait,
     # changes the exit status nor runs a second exit beside the first. It can
     # arrive on a main thread that a first one holds after an interrupted start.
@@ -1680,9 +1702,14 @@ def _terminate(signum: int, frame: FrameType | None) -> None:
         _end_after_termination(signum)
     finally:
         if not dispatched:
-            # Something, such as Ctrl+C, ended this handler before it began the
-            # exit, so a later termination signal still can.
+            # Something ended this handler before it began the exit, so a later
+            # termination signal still can, and Ctrl+C acts as it did before.
             _TERMINATING.release()
+            if interrupts is not None:
+                try:
+                    signal.signal(signal.SIGINT, interrupts)
+                except (OSError, ValueError):
+                    pass
 
 
 def _require_interactive_deployment(args: argparse.Namespace) -> None:
@@ -2548,7 +2575,9 @@ def main() -> None:
     if process_supervision.sigchld_ignored():
         # Left ignored, the kernel would reap each process Site Ops starts as it
         # exits, so a failed tool would read as a success and a timed-out tool's
-        # process group could not be stopped. A handler or the default stays.
+        # process group could not be stopped. A handler is never inherited, so
+        # code in this process installed it. It stays, and
+        # `process_supervision.process_tree` refuses while it does.
         try:
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         except ValueError:

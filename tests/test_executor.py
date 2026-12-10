@@ -1822,16 +1822,16 @@ class TestArcProxyPortInUseRetry:
         trees, _ = registered
         executor = self._executor()
         popen = MagicMock(side_effect=AssertionError("The proxy started while SIGCHLD was ignored."))
-        # As on POSIX when the caller left SIGCHLD ignored and `main` did not restore it.
-        monkeypatch.setattr(process_supervision, "sigchld_ignored", lambda: True)
+        # As on POSIX while SIGCHLD is ignored or has a handler.
+        monkeypatch.setattr(process_supervision, "_sigchld_changed", lambda: True)
 
         with patch("siteops.executor.subprocess.Popen", popen), patch("siteops.executor.time.sleep"):
             with executor._arc_proxy("cluster", "rg", "sub") as session:
                 assert (session.kubeconfig, session.diagnostic) == (None, OTHER_FAILURE)
                 assert session.error == (
                     "Failed to start Arc proxy: Site Ops cannot supervise a process while SIGCHLD is "
-                    "ignored, because the system would discard its exit status. Set SIGCHLD to its "
-                    "default action first."
+                    "ignored or has a handler, because either can discard its exit status. Set SIGCHLD "
+                    "to its default action first."
                 )
                 assert trees._entries == {}
         popen.assert_not_called()

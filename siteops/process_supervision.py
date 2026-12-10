@@ -91,11 +91,15 @@ class PosixProcessGroup:
     another group or session is outside it. The group is signalled only while
     the launcher is this process's unreaped child, because until then its
     process ID, and so the group ID, cannot name another process. That needs
-    SIGCHLD not ignored, so `process_tree` refuses while it is. One lock
-    covers each signal and the reap, so a termination on another thread
-    cannot signal between them. Without `os.waitid`, as on macOS, the
-    launcher's exit is seen by reaping it, as before, so a signal can still
-    reach a group that took the ID in that moment.
+    SIGCHLD at its default action, so `process_tree` refuses otherwise.
+    Where `os.waitid` exists, SIGCHLD ignored, or given a handler that reaps
+    the launcher, after a tree starts leaves the group unsignalled: the
+    tree's stop is then unconfirmed while a process remains in the group,
+    and the launcher's exit status can read 0. One lock covers each signal
+    and the reap, so a termination on another thread cannot signal between
+    them. Without `os.waitid`, as on macOS, the launcher's exit is seen by
+    reaping it, as before, so a signal can still reach a group that took the
+    ID in that moment, or after such a handler reaped the launcher.
     """
 
     def __init__(self) -> None:
@@ -611,15 +615,31 @@ def sigchld_ignored() -> bool:
     return child_exit is not None and signal.getsignal(child_exit) is signal.SIG_IGN
 
 
+def _sigchld_changed() -> bool:
+    """Whether this platform has SIGCHLD and gives it any action but its default.
+
+    Ignored, or with a handler that reaps the launcher, `subprocess` can read
+    the launcher's exit status as 0, and its ID stops reserving its process
+    group. A handler installed outside Python reads as None here. One that C
+    code installs after Python starts is out of Python's view.
+    """
+    child_exit = getattr(signal, "SIGCHLD", None)
+    return child_exit is not None and signal.getsignal(child_exit) is not signal.SIG_DFL
+
+
 def process_tree() -> ProcessTree:
     """Return a supervisor for one new process tree on this platform.
 
     Raises `ProcessSupervisionError` once `stop_every_tree` has run, and on
-    POSIX while SIGCHLD is ignored: the launcher's exit status would then read
-    0 and its process group could not be stopped. `siteops.cli.main` restores
-    the default before any call.
+    POSIX unless SIGCHLD has its default action. Ignored, or with a handler
+    that reaps the launcher, the launcher's exit status would read 0 and its
+    process group could not be stopped. `siteops.cli.main` restores an
+    inherited ignored SIGCHLD before any call. Where `os.waitid` exists,
+    SIGCHLD ignored, or given a handler that reaps the launcher, after a tree
+    starts leaves that tree's stop unconfirmed while a process remains in its
+    group.
     """
-    if sigchld_ignored():
+    if _sigchld_changed():
         raise ProcessSupervisionError(_sigchld_refusal("a process"))
     tree = WindowsJob() if os.name == "nt" else PosixProcessGroup()
     try:
@@ -735,9 +755,10 @@ def run(
     `prepare_process_args` raises, and a process the operating system does not
     start raises `ProcessStartError`. `ProcessSupervisionError` means Site Ops
     is stopping, the tree's end could not be confirmed or the tree could not
-    be supervised, as on POSIX while SIGCHLD is ignored. It replaces any other
-    outcome except an interrupt, which propagates once the tree has been
-    stopped or its stop has failed. `tool` names the program in messages.
+    be supervised, as on POSIX unless SIGCHLD has its default action. It
+    replaces any other outcome except an interrupt, which propagates once the
+    tree has been stopped or its stop has failed. `tool` names the program in
+    messages.
 
     On the main thread, while Python's own SIGINT handler is installed, Ctrl+C
     is held from before the tree exists until it is stopped and closed. A
@@ -791,7 +812,7 @@ def _run_in_tree(
     except ProcessSupervisionError:
         if _TREES.stopping:
             message = f"Site Ops is stopping, so it did not start {tool}."
-        elif sigchld_ignored():
+        elif _sigchld_changed():
             message = _sigchld_refusal(tool)
         else:
             message = _unsupervised(tool)
@@ -998,8 +1019,8 @@ def run_text(
 
 def _sigchld_refusal(subject: str) -> str:
     return (
-        f"Site Ops cannot supervise {subject} while SIGCHLD is ignored, because the system "
-        "would discard its exit status. Set SIGCHLD to its default action first."
+        f"Site Ops cannot supervise {subject} while SIGCHLD is ignored or has a handler, because "
+        "either can discard its exit status. Set SIGCHLD to its default action first."
     )
 
 

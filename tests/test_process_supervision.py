@@ -1611,9 +1611,9 @@ def test_site_ops_keeps_a_sigchld_handler_it_starts_with(monkeypatch):
 
 
 # Asks for a tree and runs a failing tool while SIGCHLD is ignored, then has a
-# handler, then is back at its default.
+# handler that reaps every exited child, then is back at its default.
 TREES_BY_SIGCHLD = r"""
-import signal, sys
+import os, signal, sys
 from siteops import process_supervision
 
 
@@ -1635,10 +1635,19 @@ def call():
         return str(error)
 
 
+def reap(signum, frame):
+    # Such as an embedding program's handler, which would take the launcher's exit status first.
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+
+
 signal.signal(signal.SIGCHLD, signal.SIG_IGN)
 outcomes = [tree(), call(), str(len(process_supervision._TREES._entries))]
-signal.signal(signal.SIGCHLD, lambda signum, frame: None)
-outcomes.append(tree())
+signal.signal(signal.SIGCHLD, reap)
+outcomes += [tree(), call(), str(len(process_supervision._TREES._entries))]
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 outcomes += [tree(), call()]
 print("\n".join(outcomes))
@@ -1646,7 +1655,7 @@ print("\n".join(outcomes))
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGCHLD"), reason="POSIX SIGCHLD")
-def test_a_process_tree_is_refused_while_sigchld_is_ignored():
+def test_a_process_tree_is_refused_unless_sigchld_has_its_default_action():
     root = Path(__file__).resolve().parents[1]
     environment = {**os.environ, "PYTHONPATH": os.pathsep.join([str(root), *site.getsitepackages()])}
     completed = subprocess.run(
@@ -1655,9 +1664,19 @@ def test_a_process_tree_is_refused_while_sigchld_is_ignored():
     )
 
     refusal = (
-        "Site Ops cannot supervise {} while SIGCHLD is ignored, because the system would discard "
-        "its exit status. Set SIGCHLD to its default action first."
+        "Site Ops cannot supervise {} while SIGCHLD is ignored or has a handler, because either can "
+        "discard its exit status. Set SIGCHLD to its default action first."
     )
-    assert completed.stdout.splitlines() == [
-        refusal.format("a process"), refusal.format("Azure CLI"), "0", "supervised", "supervised", "3",
-    ], completed.stderr
+    refused = [refusal.format("a process"), refusal.format("Azure CLI"), "0"]
+    assert completed.stdout.splitlines() == [*refused, *refused, "supervised", "3"], completed.stderr
+
+
+def test_a_process_tree_is_refused_under_a_sigchld_handler_installed_outside_python(monkeypatch, trees):
+    # `signal.getsignal` reports such a handler, such as an embedding program's, as None.
+    without_python = SimpleNamespace(
+        **{**vars(signal), "SIGCHLD": getattr(signal, "SIGCHLD", 17), "getsignal": lambda signum: None},
+    )
+    monkeypatch.setattr(process_supervision, "signal", without_python)
+    with pytest.raises(process_supervision.ProcessSupervisionError, match="SIGCHLD is ignored or has a handler"):
+        process_supervision.process_tree()
+    assert trees._entries == {}

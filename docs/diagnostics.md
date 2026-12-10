@@ -525,6 +525,13 @@ Site Ops cannot supervise its Azure CLI call to the end:
   because it could not read its output, for example when the system could not
   start another thread. Azure CLI may already have sent its request, so confirm
   the deployment state in Azure before you retry.
+- `Site Ops cannot supervise Azure CLI while SIGCHLD is ignored or has a
+  handler, because either can discard its exit status. Set SIGCHLD to its
+  default action first.` On Linux and macOS, Site Ops runs Azure CLI only while
+  SIGCHLD has its default action, so the call never ran. The `siteops` command
+  restores a SIGCHLD it starts with ignored, so this message comes from a
+  program that runs Site Ops in its own process. Restore the default action
+  there before it calls Site Ops.
 
 Provider groups count logical Site Ops operations, not provider attempts,
 Sites or nested ARM operations. Failed and unknown groups stay distinct.
