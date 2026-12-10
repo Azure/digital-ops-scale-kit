@@ -402,9 +402,9 @@ group or session is outside it. Each call runs in its own process group, so a
 signal sent only to Site Ops' process group does not reach it. If Site Ops is
 ended without cleanup, such as by SIGKILL, a call on Linux or macOS runs until
 it finishes, and an Arc proxy keeps running until it is stopped. On macOS,
-which is not a supported operator platform, Python cannot see that a process
-exited without releasing its ID, so a stop can in rare cases signal a new group
-that took that ID.
+which is not a supported operator platform, Python 3.12 and earlier cannot see
+that a process exited without releasing its ID, so a stop can in rare cases
+signal a new group that took that ID.
 
 ## Preparation failures
 

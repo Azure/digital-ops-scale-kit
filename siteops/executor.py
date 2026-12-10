@@ -17,7 +17,6 @@ import logging
 import os
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import threading
@@ -954,12 +953,14 @@ def _stop_arc_proxy(
 ) -> bool:
     """Ask a running proxy to stop, then end it and its supervised tree.
 
-    The request goes to the proxy's process group: CTRL+BREAK on Windows and
-    SIGTERM elsewhere. Whatever the launcher does, its supervised tree is then
-    stopped, so no process the proxy started keeps the local port or the
-    cluster connection. A launcher that did not exit when asked is reported
-    with what Site Ops observed, and a tree whose end Site Ops cannot confirm
-    is reported as unconfirmed. Ordinary failures of these steps are handled
+    The request goes to the proxy's process group through its tree:
+    CTRL+BREAK on Windows and SIGTERM elsewhere, which the tree sends only
+    while it can tell that the launcher's ID still names that group.
+    Whatever the launcher does, its supervised tree is then stopped, so no
+    process the proxy started keeps the local port or the cluster
+    connection. A launcher that did not exit when asked is reported with
+    what Site Ops observed, and a tree whose end Site Ops cannot confirm is
+    reported as unconfirmed. Ordinary failures of these steps are handled
     here, so the caller's cleanup and the step's outcome survive them.
     Anything that still escapes, such as an interrupt, first ends the tree
     through its stop alone, since closing a POSIX tree does not end it, and
@@ -980,22 +981,20 @@ def _ask_then_stop_arc_proxy(
     exited = _launcher_exited(process, tree)
     if not exited:
         try:
-            if os.name == "nt":
-                # CTRL+BREAK reaches every process in the proxy's console group.
-                process.send_signal(signal.CTRL_BREAK_EVENT)
-            else:
-                # SIGTERM reaches every process in the proxy's session group.
-                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-            tree.wait_for_launcher(process, 5)
-            exited = True
+            # SIGTERM, or CTRL+BREAK on Windows, reaches every process in the proxy's group.
+            asked = tree.ask_to_stop(process)
+            if asked:
+                tree.wait_for_launcher(process, 5)
+                exited = True
         except subprocess.TimeoutExpired:
             pass
         except Exception as error:
             logger.debug("Arc proxy stop request failed." if is_redaction_enabled()
                          else f"Arc proxy stop request failed: {error}")
+            asked = False
+        if not asked:
+            # Unasked, the launcher gets no wait, only a check that it exited.
             exited = _launcher_exited(process, tree)
-            if not exited:
-                asked = False
     try:
         tree.stop(process)
     except Exception as error:
@@ -1722,11 +1721,8 @@ class AzCliExecutor:
                     )
                     logger.error(detail)
                     try:
-                        if os.name == "nt":
-                            proxy_process.send_signal(signal.CTRL_BREAK_EVENT)
-                        else:
-                            os.killpg(os.getpgid(proxy_process.pid), signal.SIGTERM)
-                        proxy_tree.wait_for_launcher(proxy_process, 5)
+                        if proxy_tree.ask_to_stop(proxy_process):
+                            proxy_tree.wait_for_launcher(proxy_process, 5)
                     except (subprocess.TimeoutExpired, ProcessLookupError, OSError):
                         # Best-effort terminate. Finally block handles full cleanup.
                         pass

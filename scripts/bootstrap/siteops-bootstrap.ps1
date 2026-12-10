@@ -3,8 +3,11 @@
 if ($MyInvocation.InvocationName -eq '.' -or -not {}.File) {
     throw 'Run siteops-bootstrap.ps1 in its own process with powershell.exe -NoProfile -ExecutionPolicy Bypass -File, not by dot-sourcing it or through Invoke-Expression.'
 }
-# The options bind here, in this script's scope, through the call at the end of the file.
+# The options bind here, in this script's scope, through the call at the end of the file. Each binds
+# only by its name, so a value left over, such as one Windows PowerShell -File separates from a
+# switch, or an option the script does not declare, is refused rather than taken by another option.
 function Install-SiteOps {
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$Release,
     [string]$ContentRelease,
@@ -1529,20 +1532,29 @@ try {
     Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Management\Microsoft.PowerShell.Management.psd1" -Scope Local
     # Splatting $args passes each option by name, except that it separates a value written as
     # -Name:value from its name, which would turn -Yes:$false into -Yes. Such values go by name
-    # instead. Windows PowerShell -File drops the colon before this point, so there the value lands
-    # on a release option, which the checks refuse. An option given twice, in any form or by an
-    # abbreviation, is refused as binding the options directly refused it.
+    # instead. Windows PowerShell -File drops the colon before this point, so there the value is
+    # left over, and Install-SiteOps refuses it. An option given twice, in any form or by an
+    # abbreviation, is refused as binding the options directly refused it. As binding does, a name
+    # resolves among the installation's own options first, so -D is -DryRun rather than ambiguous
+    # with -Debug, and among the common parameters and their aliases, such as -ea, only after.
     $private:named = @{}
     $private:arguments = @()
     $private:given = @{}
-    $private:declared = @((Get-Command Install-SiteOps).Parameters.Keys)
+    $private:common = @([Management.Automation.Cmdlet]::CommonParameters) + @([Management.Automation.Cmdlet]::OptionalCommonParameters)
+    $private:declared = @((Get-Command Install-SiteOps).Parameters.Values)
+    $private:groups = @(@($declared | Where-Object { $common -notcontains $_.Name }), @($declared | Where-Object { $common -contains $_.Name }))
     for ($private:index = 0; $index -lt $args.Count; $index++) {
         $private:parameter = if ($null -ne $args[$index]) { $args[$index].PSObject.Properties['<CommandParameterName>'] }
         if ($parameter) {
             $private:written = [string]$parameter.Value
-            $private:prefixed = @($declared | Where-Object { $_.StartsWith($written, [StringComparison]::OrdinalIgnoreCase) })
-            $private:exact = @($declared | Where-Object { [string]::Equals($_, $written, [StringComparison]::OrdinalIgnoreCase) })
-            $private:option = if ($exact.Count) { $exact[0] } elseif ($prefixed.Count -eq 1) { $prefixed[0] } else { $written }
+            $private:option = $written
+            foreach ($private:group in $groups) {
+                $private:exact = @($group | Where-Object { $_.Name -eq $written -or $_.Aliases -contains $written })
+                $private:prefixed = @($group | Where-Object { $_.Name.StartsWith($written, [StringComparison]::OrdinalIgnoreCase) })
+                if ($exact.Count) { $option = $exact[0].Name } elseif ($prefixed.Count -eq 1) { $option = $prefixed[0].Name }
+                # A name that matches here, or matches several, is not looked up any further.
+                if ($exact.Count -or $prefixed.Count) { break }
+            }
             if ($given.ContainsKey($option)) {
                 throw "Cannot bind parameter because parameter '$option' is specified more than once."
             }

@@ -530,13 +530,22 @@ def _bound_entry(tmp_path):
         source[:parameters]
         + "cmd.exe /d /c exit 7\n"
         + "[IO.File]::WriteAllText($env:TEST_OUT, (ConvertTo-Json -Compress @{\n"
-        + "    Release = $Release; ContentRelease = $ContentRelease; Caller = $Caller\n"
-        + "    Yes = [bool]$Yes; DryRun = [bool]$DryRun\n"
+        + "    Release = $Release; ContentRelease = $ContentRelease; SourceCommit = $SourceCommit\n"
+        + "    Repository = $Repository; SourceRef = $SourceRef; Caller = $Caller; EnrollSource = $EnrollSource\n"
+        + "    Yes = [bool]$Yes; DryRun = [bool]$DryRun; Replace = [bool]$Replace; NoModifyPath = [bool]$NoModifyPath\n"
         + "}))\n}\n"
         + source[end:],
         encoding="utf-8",
     )
     return entry
+
+
+# Each option as the installation binds it when the call does not give it.
+_UNSET = {
+    "Release": "", "ContentRelease": "", "SourceCommit": "", "Repository": "Azure/digital-ops-scale-kit",
+    "SourceRef": "refs/heads/main", "Caller": "release.yaml", "EnrollSource": "",
+    "Yes": False, "DryRun": False, "Replace": False, "NoModifyPath": False,
+}
 
 
 @pytest.mark.parametrize("shell", ["powershell.exe", "pwsh"])
@@ -559,43 +568,93 @@ def test_native_options_bind_as_written_and_a_session_call_changes_nothing(tmp_p
     assert result.returncode == 0, result.stdout + result.stderr
     # -Yes:$false never means -Yes.
     assert json.loads(out.read_text(encoding="utf-8")) == {
-        "Release": "v1.0.0", "ContentRelease": "", "Caller": "ci.yaml", "Yes": False, "DryRun": True,
+        **_UNSET, "Release": "v1.0.0", "Caller": "ci.yaml", "DryRun": True,
     }
     for observed in ("STATUS=3", "MODULES_KEPT=True", "PREFERENCE=Continue"):
         assert observed in result.stdout, result.stdout + result.stderr
 
-    def run_file(*arguments):
-        out.unlink(missing_ok=True)
-        return subprocess.run(
-            [_shell(shell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(entry), *arguments],
-            env=environment, cwd=tmp_path, capture_output=True, text=True, timeout=60,
-        )
-
-    completed = run_file("-Release", "v1.0.0", "-Yes:False")
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    bound = json.loads(out.read_text(encoding="utf-8"))
-    if shell == "pwsh":
-        assert (bound["Yes"], bound["ContentRelease"]) == (False, "")
-    else:
-        # Windows PowerShell -File drops the colon, so the value lands on a release option. The
-        # installation refuses both release options together before it changes anything.
-        assert bound["ContentRelease"] == "False"
-    refused = run_file("-Caller", "unknown")
+    out.unlink()
+    refused = subprocess.run(
+        [_shell(shell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(entry), "-Caller", "unknown"],
+        env=environment, cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
     assert refused.returncode == 1 and not out.exists(), refused.stdout + refused.stderr
 
 
+# Every string option, by name, as a release's notes write a call.
+_COMMIT = "0" * 40
+_NAMED = [
+    "-Release", "v1.0.0", "-ContentRelease", "", "-SourceCommit", _COMMIT,
+    "-Repository", "Azure/digital-ops-scale-kit", "-SourceRef", "refs/heads/main", "-Caller", "release.yaml",
+]
+_ENROLL = ["-EnrollSource", "official"]
+
+
 @pytest.mark.parametrize("shell", ["powershell.exe", "pwsh"])
+@pytest.mark.parametrize(("written", "windows", "core"), [
+    pytest.param([*_ENROLL, "-Yes", "-NoModifyPath"], {"Yes": True, "NoModifyPath": True},
+                 {"Yes": True, "NoModifyPath": True}, id="consent"),
+    # Windows PowerShell -File separates each value below from its switch. Left over, the value
+    # would otherwise bind to the first option the call did not give, or be dropped.
+    pytest.param(["-Yes:false"], None, {"Yes": False}, id="yes-false-without-a-source"),
+    pytest.param([*_ENROLL, "-Yes:false"], None, {"Yes": False}, id="yes-false"),
+    pytest.param(["-Yes:false", *_ENROLL], None, {"Yes": False}, id="yes-false-first"),
+    pytest.param([*_ENROLL, "-Yes:$false"], None, {"Yes": False}, id="yes-dollar-false"),
+    pytest.param([*_ENROLL, "-DryRun:false"], None, {}, id="dry-run-false"),
+    pytest.param([*_ENROLL, "-Replace:false"], None, {}, id="replace-false"),
+    pytest.param([*_ENROLL, "-NoModifyPath:false"], None, {}, id="no-modify-path-false"),
+    # PowerShell 7 leaves this value over too.
+    pytest.param([*_ENROLL, "-Yes:0"], None, None, id="yes-zero"),
+    pytest.param([*_ENROLL, "extra"], None, None, id="value-without-an-option"),
+    pytest.param([*_ENROLL, "-DryRn"], None, None, id="undeclared-option"),
+])
+def test_native_options_bind_only_by_name_when_every_option_is_given(tmp_path, shell, written, windows, core):
+    entry, out = _bound_entry(tmp_path), tmp_path / "bound.json"
+    result = subprocess.run(
+        [_shell(shell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(entry), *_NAMED, *written],
+        env={**os.environ, "TEST_ENTRY": str(entry), "TEST_OUT": str(out)},
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    bound = core if shell == "pwsh" else windows
+    if bound is None:
+        # Refused before the installation runs, so nothing installs or enrolls without consent.
+        assert result.returncode == 1 and not out.exists(), result.stdout + result.stderr
+        assert re.search(
+            r"A (positional parameter|parameter) cannot be found that (accepts argument|matches parameter name)",
+            " ".join(result.stderr.split()),
+        ), result.stderr
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    enrolled = {"EnrollSource": "official"} if "-EnrollSource" in written else {}
+    assert json.loads(out.read_text(encoding="utf-8")) == {
+        **_UNSET, "Release": "v1.0.0", "SourceCommit": _COMMIT, **enrolled, **bound,
+    }
+
+
+@pytest.mark.parametrize("shell", ["powershell.exe", "pwsh"])
+@pytest.mark.parametrize("launch", ["-Command", "-File"])
 @pytest.mark.parametrize("options", [
     "-Release:v1.0.0 -Release:v2.0.0",
     "-Yes:$false -Yes:$true",
     "-Release v1.0.0 -Release:v2.0.0",
     "-Release:v1.0.0 -Release v2.0.0",
     "-Rel v1.0.0 -Release:v2.0.0",
+    # An abbreviation that a common parameter shares, as -D does with -Debug, names the option.
+    "-D -DryRun:$false",
+    "-DryRun:$false -D",
+    "-E official -EnrollSource:other",
+    "-EnrollSource:other -E official",
+    "-ea SilentlyContinue -ErrorAction:Stop",
 ])
-def test_native_an_option_given_twice_is_refused(tmp_path, shell, options):
+def test_native_an_option_given_twice_is_refused(tmp_path, shell, launch, options):
     entry, out = _bound_entry(tmp_path), tmp_path / "bound.json"
+    # -File passes each word as written, so a value there carries no variable.
+    command = (
+        ["-Command", f"& $env:TEST_ENTRY {options}"] if launch == "-Command"
+        else ["-File", str(entry), *options.replace("$", "").split()]
+    )
     result = subprocess.run(
-        [_shell(shell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", f"& $env:TEST_ENTRY {options}"],
+        [_shell(shell), "-NoProfile", "-ExecutionPolicy", "Bypass", *command],
         env={**os.environ, "TEST_ENTRY": str(entry), "TEST_OUT": str(out)},
         cwd=tmp_path, capture_output=True, text=True, timeout=60,
     )
@@ -605,13 +664,18 @@ def test_native_an_option_given_twice_is_refused(tmp_path, shell, options):
 
 
 def test_native_colon_switch_values_never_install_without_consent(tmp_path):
+    # Every option is given, so a value Windows PowerShell -File separates from -Yes has no option
+    # left. -DryRun and private storage keep a regression from installing anything.
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
-         "-Release", "v1.0.0", "-Yes:False"],
+         *_NAMED, *_ENROLL, "-DryRun", "-Yes:False"],
+        env={**os.environ, "LOCALAPPDATA": str(tmp_path / "state")},
         cwd=tmp_path, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 1
-    assert "Choose either -Release for an engine or -ContentRelease" in result.stdout + result.stderr
+    assert "A positional parameter cannot be found that accepts argument 'False'" in " ".join(
+        (result.stdout + result.stderr).split()
+    )
 
 
 def test_native_tool_run_gives_the_environment_back_when_the_console_goes_away(tmp_path):

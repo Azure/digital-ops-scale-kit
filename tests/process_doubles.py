@@ -55,6 +55,8 @@ class _SupervisedDoubles:
 
     A double has no operating system handle to place in a job or session, so
     stopping its tree ends the double alone, which is all a double can record.
+    A job asks a double to stop as it asks a process, and a POSIX group sends
+    a double SIGTERM itself.
     """
 
     def __init__(self, tree):
@@ -75,6 +77,13 @@ class _SupervisedDoubles:
             self._tree.wait_for_launcher(process, timeout)
         else:
             process.wait(timeout=timeout)
+
+    def ask_to_stop(self, process):
+        # A job asks through the process itself, which a double records.
+        if isinstance(process, _POPEN) or isinstance(self._tree, process_supervision.WindowsJob):
+            return self._tree.ask_to_stop(process)
+        process.send_signal(signal.SIGTERM)
+        return True
 
     def is_done(self, process):
         return self._tree.is_done(process) if isinstance(process, _POPEN) else process.poll() is not None
@@ -132,8 +141,8 @@ class PosixSystem:
     shows them. A kill ends every member of the group except `survivors`,
     and an ended member stays a zombie, as under a first process that never
     reaps. Without `proc` the system has no /proc, and without `waitid` no
-    `os.waitid`, as on macOS. `reaped_elsewhere` makes the launcher a child
-    that something other than Site Ops reaped.
+    `os.waitid`, as on macOS with Python 3.12 or earlier. `reaped_elsewhere`
+    makes the launcher a child that something other than Site Ops reaped.
     """
 
     def __init__(self, monkeypatch, launcher, members=None, *, proc=True, survivors=(), waitid=True):

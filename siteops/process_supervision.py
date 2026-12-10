@@ -97,9 +97,10 @@ class PosixProcessGroup:
     tree's stop is then unconfirmed while a process remains in the group,
     and the launcher's exit status can read 0. One lock covers each signal
     and the reap, so a termination on another thread cannot signal between
-    them. Without `os.waitid`, as on macOS, the launcher's exit is seen by
-    reaping it, as before, so a signal can still reach a group that took the
-    ID in that moment, or after such a handler reaped the launcher.
+    them. Without `os.waitid`, as on macOS with Python 3.12 or earlier, the
+    launcher's exit is seen by reaping it, as before, so a signal can still
+    reach a group that took the ID in that moment, or after such a handler
+    reaped the launcher.
     """
 
     def __init__(self) -> None:
@@ -150,6 +151,25 @@ class PosixProcessGroup:
         except ChildProcessError:
             # Something else reaped it, so its ID may already name another process.
             return False
+        return True
+
+    def ask_to_stop(self, process: subprocess.Popen[Any]) -> bool:
+        """Send the group SIGTERM without waiting, and return whether it was sent.
+
+        The group is the launcher's process ID. As for `kill`, the signal
+        goes under the lock that covers Site Ops' own reap, and where
+        `os.waitid` exists only while the launcher is unreaped, so nothing is
+        sent once something else reaped it. Anything that reaps the launcher
+        between that check and the signal, such as a SIGCHLD handler, can
+        still let SIGTERM reach a group that took the ID.
+        """
+        group = _owned_group(process)
+        if group is None:
+            return False
+        with self._lock:
+            if not self._signalable(process):
+                return False
+            os.killpg(group, signal.SIGTERM)
         return True
 
     def kill(self, process: subprocess.Popen[Any]) -> bool:
@@ -426,6 +446,14 @@ class WindowsJob:
 
     def wait_for_launcher(self, process: subprocess.Popen[Any], timeout: float) -> None:
         process.wait(timeout=timeout)
+
+    def ask_to_stop(self, process: subprocess.Popen[Any]) -> bool:
+        """Send the launcher's process group CTRL_BREAK_EVENT without waiting, and return True.
+
+        The launcher's ID names that group while Site Ops holds its handle.
+        """
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+        return True
 
     def is_done(self, process: subprocess.Popen[Any]) -> bool:
         # A job handle does not signal when its processes exit normally.

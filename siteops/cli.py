@@ -1621,40 +1621,71 @@ def _install_termination_handler() -> Callable[[], None]:
     write as usual. Writing the interrupted run result would wait for calls
     in progress, which a supervisor's grace does not allow. A thread started
     here ends Site Ops when the signal interrupts the start of a call. SIGINT
-    keeps `_install_stop_handler` until a termination begins, and a SIGTERM
-    or SIGHUP that Site Ops inherits as ignored stays ignored.
+    keeps `_install_stop_handler` until a termination begins. A SIGTERM or
+    SIGHUP that Site Ops inherits as ignored stays ignored, and one with a
+    handler installed outside Python keeps that handler, so that signal does
+    not end the trees.
 
     Like that handler it applies only on the main thread, so an embedded
     caller keeps its own disposition and can call
     `process_supervision.stop_every_tree` itself. Returns the callable that
     restores the previous dispositions. Raises `RuntimeError`, with nothing
     installed, when that thread cannot start: without it, a termination
-    during the start of a call could exit and leave that call running.
+    during the start of a call could exit and leave that call running. A
+    signal whose handler raises while the handlers go in, such as a Ctrl+C
+    that `signal.signal` runs first, propagates once the handlers set so far
+    are back and the thread has ended. Restoring puts every handler back and
+    ends the thread before such an error propagates.
     """
     if threading.current_thread() is not threading.main_thread():
         return lambda: None
     global _TERMINATION_WORKER, _TERMINATING
-    worker = _TerminationWorker()
-    _TERMINATION_WORKER = worker
-    _TERMINATING = _thread.allocate_lock()
     previous = {}
-    for name in ("SIGTERM", "SIGHUP"):
-        signum = getattr(signal, name, None)
-        # A signal the caller ignores stays ignored, as `nohup` relies on for SIGHUP.
-        if signum is None or signal.getsignal(signum) is signal.SIG_IGN:
-            continue
-        try:
-            previous[signum] = signal.signal(signum, _terminate)
-        except (OSError, ValueError):  # pragma: no cover - host restriction
-            pass
 
     def restore() -> None:
         global _TERMINATION_WORKER, _TERMINATING
-        for signum, disposition in previous.items():
-            signal.signal(signum, disposition)
-        _TERMINATION_WORKER = None
+        interrupted = None
+        try:
+            for signum, disposition in previous.items():
+                while True:
+                    try:
+                        signal.signal(signum, disposition)
+                    except (OSError, TypeError, ValueError):
+                        pass
+                    except BaseException as error:
+                        # A signal that arrived, such as a Ctrl+C, ran first and raised before the
+                        # change, so the change is made again and the error raised once all are back.
+                        interrupted = interrupted or error
+                        continue
+                    break
+        finally:
+            _TERMINATION_WORKER = None
+            _TERMINATING = _thread.allocate_lock()
+            worker.close()
+        if interrupted is not None:
+            raise interrupted
+
+    worker = _TerminationWorker()
+    try:
+        _TERMINATION_WORKER = worker
         _TERMINATING = _thread.allocate_lock()
-        worker.close()
+        for name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            current = signal.getsignal(signum)
+            # A signal the caller ignores stays ignored, as `nohup` relies on for SIGHUP. A handler
+            # installed outside Python reads as None and stays too, since Python could not put it back.
+            if current is signal.SIG_IGN or current is None:
+                continue
+            try:
+                previous[signum] = signal.signal(signum, _terminate)
+            except (OSError, ValueError):  # pragma: no cover - host restriction
+                pass
+    except BaseException:
+        # Such as a Ctrl+C that `signal.signal` ran first: what was set goes back and the worker ends.
+        restore()
+        raise
 
     return restore
 
@@ -2571,7 +2602,16 @@ def _global_option_hint(parser: argparse.ArgumentParser, args: argparse.Namespac
 
 
 def main() -> None:
-    """Main entry point for the Site Ops CLI."""
+    """Main entry point for the Site Ops CLI.
+
+    On the main thread, a termination signal ends every Azure CLI call
+    before Site Ops exits. A program that runs this in its own process keeps
+    that guarantee when its own signal handlers only request a shutdown,
+    which its ordinary code then carries out. A handler that raises while a
+    termination runs can cut it short, before it ends the calls or before it
+    exits. A program that needs such a handler runs Site Ops as a separate
+    process.
+    """
     if process_supervision.sigchld_ignored():
         # Left ignored, the kernel would reap each process Site Ops starts as it
         # exits, so a failed tool would read as a success and a timed-out tool's

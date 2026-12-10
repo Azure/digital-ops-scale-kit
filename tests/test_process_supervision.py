@@ -1148,6 +1148,7 @@ def test_a_posix_tree_stop_signals_the_session_and_confirms_the_launcher(monkeyp
         with pytest.raises(process_supervision.ProcessSupervisionError):
             group.stop(stranger)
         assert group.kill(stranger) is False
+        assert group.ask_to_stop(stranger) is False
     assert system.signals == []
 
     # A termination ends the group without waiting for it.
@@ -1184,11 +1185,18 @@ def test_a_reaped_posix_launcher_group_gets_no_signal(monkeypatch):
 
     group.stop(launcher)
     assert group.kill(launcher) is False
+    assert group.ask_to_stop(launcher) is False
     # Its ID can name another group by now, so only a signal 0 checks it.
     assert system.signals == [(launcher.pid, 0)]
 
 
-def test_a_termination_cannot_signal_a_group_while_its_launcher_is_reaped(monkeypatch):
+@pytest.mark.parametrize(("signalling", "signum"), [
+    pytest.param("kill", 9, id="termination-kill"),
+    pytest.param("ask_to_stop", signal.SIGTERM, id="stop-request"),
+])
+def test_no_signal_reaches_a_group_from_another_thread_while_its_launcher_is_reaped(
+    monkeypatch, signalling, signum,
+):
     class SlowReap(PosixLauncher):
         def __init__(self):
             super().__init__()
@@ -1206,13 +1214,14 @@ def test_a_termination_cannot_signal_a_group_while_its_launcher_is_reaped(monkey
     stopping = threading.Thread(target=group.stop, args=(launcher,))
     stopping.start()
     killed = {}
-    # The termination handler's kill, on another thread, while the call reaps its launcher.
-    killer = threading.Thread(target=lambda: killed.update(result=group.kill(launcher)))
+    # A termination handler's kill, or an Arc proxy's stop request, on another
+    # thread, while the call reaps its launcher.
+    killer = threading.Thread(target=lambda: killed.update(result=getattr(group, signalling)(launcher)))
     try:
         assert launcher.reaping.wait(10)
         killer.start()
         killer.join(0.3)
-        assert killer.is_alive(), "the kill did not wait for the reap"
+        assert killer.is_alive(), "the signal did not wait for the reap"
     finally:
         launcher.release.set()
         stopping.join(10)
@@ -1221,7 +1230,7 @@ def test_a_termination_cannot_signal_a_group_while_its_launcher_is_reaped(monkey
     assert killed["result"] is False
     # Once the reap begins, the launcher's ID can name another group, so only the probe follows.
     reaping = launcher.events.index("reaping")
-    assert ("killpg", 9) not in launcher.events[reaping:]
+    assert ("killpg", signum) not in launcher.events[reaping:]
 
 
 def test_a_launcher_reaped_elsewhere_gets_no_group_signal(monkeypatch):
@@ -1230,20 +1239,28 @@ def test_a_launcher_reaped_elsewhere_gets_no_group_signal(monkeypatch):
     system.reaped_elsewhere = True
     group = process_supervision.PosixProcessGroup()
     assert group.kill(launcher) is False
+    assert group.ask_to_stop(launcher) is False
     group.stop(launcher)
     assert system.signals == [(launcher.pid, 0)]
 
 
 def test_without_waitid_the_group_stops_as_before(monkeypatch):
-    # macOS Python has no os.waitid, so the exit is seen by reaping, as before.
+    # Python 3.12 and earlier on macOS have no os.waitid, so the exit is seen by reaping, as before.
     launcher = PosixLauncher()
     system = PosixSystem(monkeypatch, launcher, {launcher.pid + 1: (launcher.pid, "S")}, waitid=False)
     group = process_supervision.PosixProcessGroup()
+    # Without os.waitid, only its process ID shows that a process is not one Site Ops started.
+    for pid in (0, 1, -5, MagicMock().pid):
+        stranger = PosixLauncher()
+        stranger.pid = pid
+        assert group.ask_to_stop(stranger) is False and group.kill(stranger) is False
+    assert system.signals == []
     assert group.launcher_exited(launcher) is False
     group.stop(launcher)
     assert system.signals[0] == (launcher.pid, 9)
     assert launcher.returncode == -9 and system.members[launcher.pid + 1][1] == "Z"
     assert group.kill(launcher) is False
+    assert group.ask_to_stop(launcher) is False
 
 
 def test_a_posix_tree_stop_waits_for_live_members_of_its_group_only(monkeypatch):

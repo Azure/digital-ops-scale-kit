@@ -4306,6 +4306,80 @@ signal.raise_signal(signal.SIGTERM)
         finally:
             signal.signal(signum, previous)
 
+    def test_a_termination_signal_with_a_handler_installed_outside_python_keeps_it(self, monkeypatch):
+        changed = []
+
+        def change(signum, handler):
+            if handler is None:
+                raise TypeError("signal handler must be signal.SIG_IGN, signal.SIG_DFL, or a callable object")
+            changed.append(signum)
+            # What `signal.signal` returns for a handler installed outside Python.
+            return None
+
+        # `signal.getsignal` reads such a handler, such as an embedding program's, as None.
+        outside = SimpleNamespace(**{**vars(signal), "getsignal": lambda signum: None, "signal": change})
+        monkeypatch.setattr(cli_module, "signal", outside)
+        restore = cli_module._install_termination_handler()
+        restore()
+        assert changed == []
+        assert cli_module._TERMINATION_WORKER is None
+
+    @staticmethod
+    def _termination_workers():
+        return sum(thread.name == "siteops-termination" for thread in threading.enumerate())
+
+    def _assert_nothing_left(self, before, previous):
+        assert {signum: signal.getsignal(signum) for signum in previous} == previous
+        assert cli_module._TERMINATION_WORKER is None
+        waited = time.monotonic() + 10
+        while self._termination_workers() > before and time.monotonic() < waited:
+            time.sleep(0.01)
+        assert self._termination_workers() == before
+
+    def test_restoring_the_termination_handlers_puts_each_back_when_ctrl_c_interrupts_it(self, monkeypatch):
+        before = self._termination_workers()
+        previous = {getattr(signal, name): signal.getsignal(getattr(signal, name)) for name in _TERMINATION_SIGNALS}
+        restore = cli_module._install_termination_handler()
+        try:
+            assert self._termination_workers() == before + 1
+            pending = [KeyboardInterrupt()]
+
+            def arrived(signum, handler):
+                # `signal.signal` first runs a Ctrl+C that has arrived, and Python's own handler
+                # raises before the change.
+                if pending:
+                    raise pending.pop()
+                return signal.signal(signum, handler)
+
+            monkeypatch.setattr(cli_module, "signal", SimpleNamespace(**{**vars(signal), "signal": arrived}))
+            with pytest.raises(KeyboardInterrupt):
+                restore()
+            self._assert_nothing_left(before, previous)
+        finally:
+            for signum, disposition in previous.items():
+                signal.signal(signum, disposition)
+
+    def test_a_ctrl_c_while_the_termination_handlers_go_in_leaves_nothing_installed(self, monkeypatch):
+        before = self._termination_workers()
+        previous = {getattr(signal, name): signal.getsignal(getattr(signal, name)) for name in _TERMINATION_SIGNALS}
+        last = getattr(signal, _TERMINATION_SIGNALS[-1])
+        pending = [KeyboardInterrupt()]
+
+        def arrived(signum, handler):
+            # It arrives as the last handler goes in, after any other one is set.
+            if signum == last and handler is cli_module._terminate and pending:
+                raise pending.pop()
+            return signal.signal(signum, handler)
+
+        monkeypatch.setattr(cli_module, "signal", SimpleNamespace(**{**vars(signal), "signal": arrived}))
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                cli_module._install_termination_handler()
+            self._assert_nothing_left(before, previous)
+        finally:
+            for signum, disposition in previous.items():
+                signal.signal(signum, disposition)
+
 
 class TestDocumentedInterruptBounds:
     """The published wait bounds are the ones the executor actually enforces.

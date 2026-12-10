@@ -1432,26 +1432,6 @@ class TestArcProxyPortInUseRetry:
         with _arc_port_lock:
             _allocated_arc_port_slots.clear()
 
-    @pytest.fixture(autouse=True)
-    def _block_real_signal_to_runner(self):
-        """Block the executor's cleanup branch from issuing real OS signals
-        when `proxy_process` is a MagicMock.
-
-        `_arc_proxy`'s `finally` block runs the Unix cleanup path when
-        `proxy_process.poll() is None`. With a MagicMock subprocess
-        `mock.pid` is itself a MagicMock whose `__int__` coerces to 1, so an
-        unpatched `os.killpg(os.getpgid(mock.pid), SIGTERM)` resolves to
-        `os.killpg(getpgid(1), SIGTERM)`. On a GitHub-hosted Linux runner
-        PID 1's process group includes the runner agent, so that SIGTERM
-        terminates the runner and the job ends with
-        `##[error]The operation was canceled` instead of a test failure.
-        `create=True` keeps the patches valid on Windows test hosts where
-        `os.killpg` and `os.getpgid` are not defined on the os module.
-        """
-        with patch("siteops.executor.os.killpg", create=True), \
-             patch("siteops.executor.os.getpgid", create=True):
-            yield
-
     def _make_popen_factory(self, sequence):
         """Build a subprocess.Popen replacement that yields a sequence of
         configured mock processes. Each entry is a dict like
@@ -1626,6 +1606,10 @@ class TestArcProxyPortInUseRetry:
         def launcher_exited(process):
             return process.poll() is not None
 
+        def ask_to_stop(self, process):
+            self.events.append("ask")
+            return True
+
         def wait_for_launcher(self, process, timeout):
             self.events.append("wait")
             if self.interrupt_wait is not None:
@@ -1694,7 +1678,7 @@ class TestArcProxyPortInUseRetry:
 
         # The running proxy was asked to stop, and the interrupt in that wait
         # still ends its tree before the tree is closed and its port released.
-        assert tree.events == ["wait", "stop", "close"]
+        assert tree.events == ["ask", "wait", "stop", "close"]
         assert [document["code"] for document in recorder.documents()] == codes
         assert len(_allocated_arc_port_slots) == 0
 
@@ -1873,30 +1857,17 @@ class TestArcProxyPortInUseRetry:
         alive_mock.poll.return_value = None  # still running throughout
         alive_mock.wait.return_value = 0
         popen = MagicMock(return_value=alive_mock)
-        # create=True lets the patch work on Windows where os.killpg / os.getpgid
-        # are not defined as attributes. On Windows the production code uses
-        # proxy_process.send_signal (already a MagicMock method) so the killpg
-        # patches are never actually invoked.
         with patch("siteops.executor.subprocess.Popen", popen), \
              patch("siteops.executor.time.sleep"), \
-             patch("siteops.executor._probe_arc_proxy_ready", return_value=False), \
-             patch("siteops.executor.os.killpg", create=True) as mock_killpg, \
-             patch("siteops.executor.os.getpgid", create=True, return_value=12345):
+             patch("siteops.executor._probe_arc_proxy_ready", return_value=False):
             with executor._arc_proxy("cluster", "rg", "sub") as session:
                 kubeconfig = session.kubeconfig
                 assert kubeconfig is None
         # No retry: only one Popen call.
         assert popen.call_count == 1
-        # Termination must have been attempted. A regression that drops
-        # the signal/kill call would leak the proxy on every timeout.
-        if os.name == "nt":
-            assert alive_mock.send_signal.called, (
-                "Windows cleanup branch must call proxy_process.send_signal"
-            )
-        else:
-            assert mock_killpg.called, (
-                "Unix cleanup branch must call os.killpg to terminate the proxy"
-            )
+        # Termination must have been attempted through the proxy's tree. A
+        # regression that drops the request would leak the proxy on every timeout.
+        assert alive_mock.send_signal.called, "The proxy's tree must be asked to stop it"
         # The wait must run after the signal so the process is reaped.
         assert alive_mock.wait.called, "proxy_process.wait must be called to reap"
 
@@ -3645,15 +3616,6 @@ class TestAnUnusableTempRootFailsClearly:
 class TestTheArcProxyKubeconfigIsEngineOwned:
     """The per-proxy kubeconfig holds a bearer token and is transient."""
 
-    @pytest.fixture(autouse=True)
-    def _block_real_signal_to_runner(self):
-        """A MagicMock `pid` coerces to 1, so an unpatched `killpg` would
-        signal the runner's own process group. Mirrors the guard in
-        `TestArcProxyPortInUseRetry`."""
-        with patch("siteops.executor.os.killpg", create=True), \
-             patch("siteops.executor.os.getpgid", create=True):
-            yield
-
     def _running_proxy(self):
         process = MagicMock()
         process.poll.return_value = None
@@ -3849,6 +3811,79 @@ class TestArcProxyProcessGroup:
         assert system.members[launcher.pid + 1][1] == "Z"
         assert recorder.documents() == []
 
+    @staticmethod
+    def _asked_group(monkeypatch, reaped):
+        """A running launcher's group, and the requests and waits its tree gets, in order.
+
+        With `reaped`, something else reaps the launcher right before the
+        request, so the check just before the signal finds no child, as after
+        a SIGCHLD handler reaped it.
+        """
+        launcher = PosixLauncher()
+        launcher.stdout, launcher.stderr = io.StringIO(""), io.StringIO("")
+        system = PosixSystem(monkeypatch, launcher, {launcher.pid + 1: (launcher.pid, "S")})
+        # A member left in a group Site Ops cannot signal makes the stop unconfirmed, without the full wait.
+        monkeypatch.setattr(process_supervision, "STOP_SECONDS", 0.2)
+        tree, requests = process_supervision.PosixProcessGroup(), []
+        ask, wait = tree.ask_to_stop, tree.wait_for_launcher
+
+        def reaped_then_asked(process):
+            requests.append("ask")
+            system.reaped_elsewhere = reaped
+            return ask(process)
+
+        def recorded_wait(process, timeout):
+            requests.append(timeout)
+            wait(process, timeout)
+
+        monkeypatch.setattr(tree, "ask_to_stop", reaped_then_asked)
+        monkeypatch.setattr(tree, "wait_for_launcher", recorded_wait)
+        return launcher, system, tree, requests
+
+    @staticmethod
+    def _assert_asked_only_while_the_group_was_its_own(launcher, system, requests, reaped, recorder):
+        if reaped:
+            # One request, with no signal and no wait, and the member left makes the end unconfirmed.
+            assert (system.signals, launcher.events, requests) == ([], [], ["ask"])
+            assert system.members[launcher.pid + 1][1] == "S"
+            assert [document["code"] for document in recorder.documents()] == [ARC_PROXY_EXIT_UNCONFIRMED]
+        else:
+            # SIGTERM to the launcher's own group, then SIGKILL, and the reap only after both.
+            assert system.signals == [(launcher.pid, signal.SIGTERM), (launcher.pid, 9)]
+            assert launcher.events == [("killpg", signal.SIGTERM), ("killpg", 9), "reap"]
+            assert requests == ["ask", 5] and system.members[launcher.pid + 1][1] == "Z"
+            assert recorder.documents() == []
+
+    @pytest.mark.parametrize("reaped", [False, True], ids=["running", "reaped-before-the-request"])
+    def test_the_stop_asks_a_proxys_group_only_while_its_launcher_is_unreaped(self, monkeypatch, reaped):
+        launcher, system, tree, requests = self._asked_group(monkeypatch, reaped)
+        with recording_warnings() as recorder:
+            ended = _stop_arc_proxy(launcher, "FactoryBlue", tree)
+        assert ended is not reaped
+        self._assert_asked_only_while_the_group_was_its_own(launcher, system, requests, reaped, recorder)
+
+    @pytest.mark.parametrize("reaped", [False, True], ids=["running", "reaped-before-the-request"])
+    def test_a_startup_timeout_asks_a_proxys_group_only_while_its_launcher_is_unreaped(
+        self, tmp_workspace, monkeypatch, reaped,
+    ):
+        launcher, system, tree, requests = self._asked_group(monkeypatch, reaped)
+        executor = AzCliExecutor(workspace=tmp_workspace)
+        executor._az_path = "/usr/bin/az"
+        try:
+            with patch("siteops.executor.subprocess.Popen", return_value=launcher), \
+                 patch.object(process_supervision, "process_tree", lambda: tree), \
+                 patch("siteops.executor._probe_arc_proxy_ready", return_value=False), \
+                 patch("siteops.executor._arc_proxy_port_open", return_value=False), \
+                 recording_warnings() as recorder:
+                with executor._arc_proxy("FactoryBlue", "rg", "sub") as session:
+                    assert session.kubeconfig is None and session.diagnostic.category == "timeout"
+                    # The timeout asked before the session, and waited only when the request was sent.
+                    assert requests == (["ask"] if reaped else ["ask", 5])
+        finally:
+            executor.close()
+        # The final stop finds the launcher exited, so it asks nothing more.
+        self._assert_asked_only_while_the_group_was_its_own(launcher, system, requests, reaped, recorder)
+
     @pytest.fixture(autouse=True)
     def _isolated_slots(self):
         with _arc_port_lock:
@@ -3897,7 +3932,12 @@ class TestArcProxyProcessGroup:
         else:
             assert options["start_new_session"] is True
             assert "creationflags" not in options
-            platform_os.killpg.assert_called_once_with(12345, signal.SIGTERM)
+        # The stop request goes through the proxy's tree, which looks up no group by process ID.
+        platform_os.getpgid.assert_not_called()
+        platform_os.killpg.assert_not_called()
+        process.send_signal.assert_called_once_with(
+            signal.CTRL_BREAK_EVENT if platform == "nt" else signal.SIGTERM
+        )
 
 
 def _stubborn_proxy(honors):
@@ -3966,10 +4006,6 @@ class TestAForcedArcProxyStopIsAWarning:
 
     def _stop(self, monkeypatch, tmp_workspace, proxy, body=None):
         """Run one proxy session around `proxy` and return what its stop left behind."""
-        monkeypatch.setattr("siteops.executor.os.getpgid", lambda pid: pid, raising=False)
-        monkeypatch.setattr(
-            "siteops.executor.os.killpg", lambda group, signum: proxy.send_signal(signum), raising=False,
-        )
         executor = AzCliExecutor(workspace=tmp_workspace)
         executor._az_path = "/usr/bin/az"
         raised = kubeconfig = None
@@ -4005,10 +4041,6 @@ class TestAForcedArcProxyStopIsAWarning:
     ):
         monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", str(int(redacted)))
         proxy = _stubborn_proxy(honors)
-        monkeypatch.setattr("siteops.executor.os.getpgid", lambda pid: pid, raising=False)
-        monkeypatch.setattr(
-            "siteops.executor.os.killpg", lambda group, signum: proxy.send_signal(signum), raising=False,
-        )
         executor = AzCliExecutor(workspace=tmp_workspace)
         executor._az_path = "/usr/bin/az"
 
@@ -4155,10 +4187,6 @@ class TestAForcedArcProxyStopIsAWarning:
                 return super().wait(timeout)
 
         proxy = InterruptedWait(set(), pid=2**22 + 7, stdout=io.StringIO(""), stderr=io.StringIO(""))
-        monkeypatch.setattr("siteops.executor.os.getpgid", lambda pid: pid, raising=False)
-        monkeypatch.setattr(
-            "siteops.executor.os.killpg", lambda group, signum: proxy.send_signal(signum), raising=False,
-        )
         executor = AzCliExecutor(workspace=tmp_workspace)
         executor._az_path = "/usr/bin/az"
         try:
