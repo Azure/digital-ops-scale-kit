@@ -737,6 +737,12 @@ siteops-env/bin/siteops -w "<workspace>" plan aio-install --describe
 siteops-env/bin/siteops -w "<workspace>" plan aio-install
 ```
 
+These commands use a local workspace, which needs no approved source. A
+project pinned to a published release and run with `--approved-source`
+checks that source on every use, including `--offline-content` runs, and a
+standard enrollment lasts 30 days. To renew it inside your network, follow
+[Renew on a restricted network](projects.md#renew-on-a-restricted-network).
+
 In Azure Pipelines, reference the imported repository as a `git` resource
 and set `siteopsSource` on `siteops-validate.yaml` and `siteops-deploy.yaml`.
 The agent then installs Site Ops with pip from its configured feed, instead
