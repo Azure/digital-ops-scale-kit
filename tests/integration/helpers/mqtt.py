@@ -5,8 +5,15 @@ rendering can be exercised by unit tests in the top-level `tests/`
 directory without pulling in any kubectl machinery.
 """
 
+import json
 import shlex
 import textwrap
+
+PROBE_CONTAINER = "mqtt-probe"
+# The probe client's keepalive. libmosquitto notices a silent connection within two periods.
+KEEPALIVE_SECONDS = 10
+# The limit of each probe publish, so that a send the broker never acknowledges ends.
+PUBLISH_LIMIT_SECONDS = 10
 
 
 def _mqtt_client_pod_manifest(
@@ -19,8 +26,12 @@ def _mqtt_client_pod_manifest(
     image: str,
     sat_audience: str,
     trust_bundle_configmap: str,
+    active_deadline_seconds: int | None = None,
 ) -> str:
     """Render the shared ServiceAccount, token, trust, and resource shape."""
+    deadline = ""
+    if active_deadline_seconds:
+        deadline = f"\n          activeDeadlineSeconds: {active_deadline_seconds}"
     return textwrap.dedent(
         f"""\
         apiVersion: v1
@@ -38,7 +49,7 @@ def _mqtt_client_pod_manifest(
             app.kubernetes.io/component: scalekit-mqtt-test-client
         spec:
           serviceAccountName: {sa_name}
-          restartPolicy: Never
+          restartPolicy: Never{deadline}
           containers:
             - name: {container_name}
               image: {image}
@@ -181,13 +192,7 @@ def mqtt_roundtrip_pod_manifest(
     broker_port: int = 18883,
 ) -> str:
     """Render one pod that subscribes before publishing a probe message."""
-    connection = (
-        f"--host {shlex.quote(broker_host)} --port {broker_port} "
-        f"--qos {qos} --cafile /var/run/certs/ca.crt "
-        f"-D CONNECT authentication-method 'K8S-SAT' "
-        f"-D CONNECT authentication-data "
-        f"$(cat /var/run/secrets/tokens/broker-sat)"
-    )
+    connection = _broker_connection(broker_host, broker_port, qos)
     args = (
         f"set -e; "
         f"apk add --no-cache --quiet mosquitto-clients >/dev/null; "
@@ -211,4 +216,103 @@ def mqtt_roundtrip_pod_manifest(
         image=image,
         sat_audience=sat_audience,
         trust_bundle_configmap=trust_bundle_configmap,
+    )
+
+
+def _broker_connection(broker_host: str, broker_port: int, qos: int) -> str:
+    return (
+        f"--host {shlex.quote(broker_host)} --port {broker_port} "
+        f"--qos {qos} --cafile /var/run/certs/ca.crt "
+        f"-D CONNECT authentication-method 'K8S-SAT' "
+        f"-D CONNECT authentication-data "
+        f"$(cat /var/run/secrets/tokens/broker-sat)"
+    )
+
+
+def probe_payload(nonce: str) -> str:
+    """The message a probe publishes, marked so that a telemetry watch skips it."""
+    return json.dumps({"siteopsProbe": nonce}, separators=(",", ":"))
+
+
+def mqtt_asset_probe_pod_manifest(
+    *,
+    name: str,
+    namespace: str,
+    token: str,
+    watches: tuple[tuple[str, str, str], ...],
+    run_seconds: int,
+    deadline_seconds: int,
+    publishes: tuple[tuple[str, str, str], ...] = (),
+    publish_until_seconds: int = 0,
+    publish_seconds: int = 3,
+) -> str:
+    """Render one pod whose single MQTT client watches one exact topic per asset.
+
+    A watch `(asset, topic, text)` prints `<token> <asset>` once, for the first message on
+    `topic` whose payload holds `text`, or, with empty `text`, for the first nonempty payload
+    without `siteopsProbe`, the key of every probe message. The shell reads the clock as `t0`
+    just before the client starts, and the first subscription acknowledgement prints
+    `ACKED <seconds since t0>`. With `publishes`, that acknowledgement also starts a loop that
+    sends each `(asset, topic, payload)`, not retained, every `publish_seconds` until
+    `publish_until_seconds` after `t0`. Each send has a `PUBLISH_LIMIT_SECONDS` timeout and
+    prints `PUBLISHED <asset>` only when the broker acknowledged it without an error before
+    the loop's end.
+
+    Otherwise the log holds each acknowledgement line, `CONNECT` and `DISCONNECT` for each
+    one the client sends, and `PROBE exit N` when the client ends by itself, or only
+    `PROBE install-failed`. Payloads are matched in hexadecimal and never printed, and
+    retained messages never count. Once an acknowledgement and every token are seen, the
+    filter stops reading and stops the loop. The client then ends when it next prints, or at
+    its `run_seconds` timer. The shell exits 0 on each of these paths, and Kubernetes ends the
+    pod after `deadline_seconds`. Topics follow the safe input contract of
+    `mqtt_subscriber_pod_manifest`.
+    """
+    connection = _broker_connection("aio-broker", 18883, 1)
+    arms = ""
+    for index, (asset, topic, text) in enumerate(watches):
+        prefix = shlex.quote(f"{topic} ")
+        if not text:
+            arms += f"{prefix}*{b'siteopsProbe'.hex()}*) ;; "
+        match = f"*{text.encode().hex()}*" if text else "?*"
+        arms += (
+            f'{prefix}{match}) [ -n "$seen{index}" ] || '
+            f"{{ seen{index}=1; echo {shlex.quote(f'{token} {asset}')}; }};; "
+        )
+    sends = "".join(
+        f"out=$(timeout {PUBLISH_LIMIT_SECONDS} mosquitto_pub {connection} "
+        f"--topic {shlex.quote(topic)} --message {shlex.quote(payload)} 2>&1) && "
+        f'[ -z "$out" ] && [ "$(date +%s)" -lt "$stop" ] && '
+        f"echo {shlex.quote(f'PUBLISHED {asset}')}; "
+        for asset, topic, payload in publishes
+    )
+    publisher = (
+        f'stop=$((t0 + {publish_until_seconds})); while [ "$(date +%s)" -lt "$stop" ]; '
+        f"do {sends}sleep {publish_seconds}; done & publisher=$!; "
+    )
+    args = (
+        # The client prints its acknowledgement through stdio, which a pipe would hold until the
+        # first message, so coreutils' `stdbuf` makes each line reach the filter when printed.
+        "apk add --no-cache --quiet mosquitto-clients coreutils >/dev/null 2>&1 "
+        "|| { echo 'PROBE install-failed'; exit 0; }; t0=$(date +%s); "
+        f"{{ stdbuf -oL mosquitto_sub {connection} -d -R -k {KEEPALIVE_SECONDS} "
+        f"-W {run_seconds} -F '%t %x' "
+        + " ".join(f"--topic {shlex.quote(topic)}" for _, topic, _ in watches)
+        + ' 2>/dev/null; echo "PROBE exit $?"; } | { while IFS= read -r line; do '
+        "case \"$line\" in 'Subscribed (mid: '*) echo \"$line\"; [ -n \"$acked\" ] || "
+        f'{{ acked=1; echo "ACKED $(($(date +%s) - t0))"; {publisher if publishes else ""}}};; '
+        "'PROBE exit '*) echo \"$line\";; 'Client '*' sending CONNECT') echo CONNECT;; "
+        f"'Client '*' sending DISCONNECT') echo DISCONNECT;; {arms}esac; "
+        + " && ".join(['[ -n "$acked" ]', *(f'[ -n "$seen{i}" ]' for i in range(len(watches)))])
+        + ' && break; done; [ -z "$publisher" ] || kill "$publisher" 2>/dev/null || true; }'
+    )
+    return _mqtt_client_pod_manifest(
+        sa_name=name,
+        pod_name=name,
+        namespace=namespace,
+        container_name=PROBE_CONTAINER,
+        command=args,
+        image="alpine:3.20",
+        sat_audience="aio-internal",
+        trust_bundle_configmap="azure-iot-operations-aio-ca-trust-bundle",
+        active_deadline_seconds=deadline_seconds,
     )

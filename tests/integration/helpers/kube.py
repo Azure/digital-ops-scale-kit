@@ -458,7 +458,11 @@ def dataflow_runtime_summary(
         event_list = kubectl_json(["get", "events", "-n", namespace])
     except (KubectlError, subprocess.TimeoutExpired, OSError):
         return "Runtime summary unavailable."
+    return runtime_summary(pod_list, event_list, profile_name)
 
+
+def runtime_summary(pod_list: Any, event_list: Any, profile_name: str) -> str:
+    """Return allowlisted workload counts from one pod and event snapshot."""
     pods = pod_list.get("items", []) if isinstance(pod_list, dict) else []
     events = (
         event_list.get("items", [])
@@ -480,7 +484,7 @@ def dataflow_runtime_summary(
             _allowlisted_reason(status.get("phase"), _POD_PHASES)
         ] += 1
         labels = metadata.get("labels", {})
-        owners = metadata.get("ownerReferences", [])
+        owners = metadata.get("ownerReferences") or []
         searchable = [
             metadata.get("name"),
             *(
@@ -499,14 +503,14 @@ def dataflow_runtime_summary(
             for value in searchable
         ):
             profile_pods += 1
-        conditions = status.get("conditions", [])
+        conditions = status.get("conditions") or []
         if any(
             isinstance(condition, dict)
             and condition.get("reason") == "Unschedulable"
             for condition in conditions
         ):
             unschedulable += 1
-        for container in status.get("containerStatuses", []):
+        for container in status.get("containerStatuses") or []:
             if not isinstance(container, dict):
                 continue
             state = container.get("state", {})
@@ -547,6 +551,13 @@ def dataflow_runtime_summary(
         f"waitingReasons={render(waiting_reasons)}, "
         f"warningEvents={render(warning_reasons)}."
     )
+
+
+def pod_phase(pod: Any) -> str:
+    """The allowlisted phase of one pod resource."""
+    status = pod.get("status") if isinstance(pod, dict) else None
+    phase = status.get("phase") if isinstance(status, dict) else None
+    return _allowlisted_reason(phase, _POD_PHASES)
 
 
 def wait_for_cr_health(
