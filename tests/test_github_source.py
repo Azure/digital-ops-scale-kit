@@ -6,9 +6,13 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,6 +41,10 @@ def _blob(content: bytes, mode: str = "100644") -> tuple[GitHubTreeEntry, dict[s
 
 def _assert_code(error: pytest.ExceptionInfo[BrowseError], code: str) -> None:
     assert error.value.diagnostic.code == code
+
+
+# Captured before the fixture below blocks every process start in this module.
+_REAL_POPEN = subprocess.Popen
 
 
 @pytest.fixture(autouse=True)
@@ -584,6 +592,118 @@ def test_github_cli_bounds_stdout_stderr_and_elapsed_time(monkeypatch):
         github_source._run_gh(["gh", "attestation"], timeout=0.01)
     _assert_code(error, "github.timeout")
     assert hanging.terminated
+
+
+@pytest.mark.parametrize("refused", ["stdout", "stderr"])
+def test_a_github_cli_reader_that_cannot_start_is_a_typed_failure(monkeypatch, refused):
+    process = _Process(b"", hangs=True)
+    _install_process(monkeypatch, process)
+    refusing = getattr(process, refused)
+
+    class Refused(threading.Thread):
+        def start(self):
+            # A loaded host refuses this reader's thread.
+            if self._args[0] is refusing:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(github_source, "threading", SimpleNamespace(**{**vars(threading), "Thread": Refused}))
+    with pytest.raises(BrowseError) as error:
+        github_source._run_gh(["gh", "attestation"])
+    _assert_code(error, "github.network")
+    assert process.terminated and process.stdout.closed and process.stderr.closed
+
+
+class _EndsAfterStop(io.BytesIO):
+    """A pipe whose read ends shortly after its process is stopped, as a real pipe's does."""
+
+    def __init__(self, stopped):
+        super().__init__()
+        self.stopped = stopped
+
+    def read(self, size=-1):
+        self.stopped.wait(10)
+        time.sleep(0.2)
+        return b""
+
+
+def test_a_github_cli_read_returns_once_its_readers_closed_their_pipes(monkeypatch):
+    stopped = threading.Event()
+    process = _Process(b"", hangs=True)
+    process.stdout = _EndsAfterStop(stopped)
+    terminate = process.terminate
+    process.terminate = lambda: (terminate(), stopped.set())
+    _install_process(monkeypatch, process)
+
+    class Refused(threading.Thread):
+        def start(self):
+            if self._args[0] is process.stderr:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(github_source, "threading", SimpleNamespace(**{**vars(threading), "Thread": Refused}))
+    with pytest.raises(BrowseError):
+        github_source._run_gh(["gh", "attestation"])
+    # The stdout reader, which owns its pipe, ended within the stop bound before the call returned.
+    assert process.terminated and process.stdout.closed and process.stderr.closed
+
+
+def test_an_interrupted_github_cli_stop_still_closes_the_unread_pipes(monkeypatch):
+    process = _Process(b"", hangs=True)
+    _install_process(monkeypatch, process)
+
+    class Refused(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    def interrupted_stop(_process):
+        # Ctrl+C while Site Ops waits for gh to end.
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(github_source, "threading", SimpleNamespace(**{**vars(threading), "Thread": Refused}))
+    monkeypatch.setattr(github_source, "_stop_process", interrupted_stop)
+    with pytest.raises(KeyboardInterrupt):
+        github_source._run_gh(["gh", "attestation"])
+    assert process.stdout.closed and process.stderr.closed
+
+
+@pytest.mark.parametrize("path", ["refused-reader", "timeout"])
+def test_a_github_cli_that_survives_its_stop_cannot_hold_the_read(monkeypatch, path):
+    # A real gh that keeps both pipes open and never exits, as one that survived its stop does.
+    process = _REAL_POPEN(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+    )
+
+    class Refused(threading.Thread):
+        def start(self):
+            if path == "refused-reader" and self._args[0] is process.stderr:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(github_source.subprocess, "Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr(github_source, "_stop_process", lambda _process: None)
+    monkeypatch.setattr(github_source, "threading", SimpleNamespace(**{**vars(threading), "Thread": Refused}))
+    outcome = {}
+
+    def read():
+        try:
+            github_source._run_gh(["gh", "attestation"], timeout=0.5)
+        except BaseException as error:
+            outcome["error"] = error
+
+    caller = threading.Thread(target=read, daemon=True)
+    caller.start()
+    try:
+        # A started reader still reads a pipe gh holds, so closing that pipe here would wait for gh.
+        caller.join(10)
+        assert not caller.is_alive(), "the read waited for a gh that survived its stop"
+        assert isinstance(outcome["error"], BrowseError)
+        assert outcome["error"].diagnostic.code == "github.network"
+    finally:
+        process.kill()
+        process.wait()
+        caller.join(10)
 
 
 def test_github_cli_cancellation_terminates_the_owned_process(monkeypatch):

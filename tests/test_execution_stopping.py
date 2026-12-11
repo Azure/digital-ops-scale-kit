@@ -507,6 +507,7 @@ def test_a_preview_never_reaches_the_executor_it_is_given(tmp_path, executor, mo
         monkeypatch.setattr(executor, "_run_az", command)
         monkeypatch.setattr(executor, "_run_kubectl", command)
         monkeypatch.setattr("siteops.executor.subprocess.run", command)
+        monkeypatch.setattr("siteops.process_supervision.run_text", command)
         orchestrator.executor = executor
     else:
         orchestrator.executor = MagicMock(side_effect=AssertionError("No call in a preview"))

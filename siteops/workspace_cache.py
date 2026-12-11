@@ -22,6 +22,7 @@ from siteops.cache_filesystem import (
     CacheError,
     cache_lock,
     check_private_node,
+    create_private_file,
     make_private_directory,
 )
 from siteops.cache_layout import CACHE_DIR_ENV as CACHE_DIR_ENV
@@ -62,10 +63,7 @@ def _copy_artifact(
     digest = hashlib.sha256()
     size = 0
     with open_regular_file(source) as original:
-        descriptor = os.open(
-            destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
-            0o600,
-        )
+        descriptor = create_private_file(destination, os.O_WRONLY)
         with os.fdopen(descriptor, "wb") as output:
             while chunk := original.read(min(1024 * 1024, limit - size + 1)):
                 size += len(chunk)

@@ -19,7 +19,7 @@ from typing import Any, Callable, TypeAlias
 
 from packaging.version import InvalidVersion, Version
 
-from siteops.process_args import prepare_process_args
+from siteops import process_supervision
 from siteops.runtime import RuntimePathError, RuntimePaths, prepare_root
 from siteops.user_agent import azure_cli_environment
 
@@ -907,15 +907,12 @@ def _run_command(
     timeout: int,
     environment: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        prepare_process_args(argv),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+    """Run one Azure CLI command and stop its whole process tree before returning."""
+    return process_supervision.run_text(
+        argv,
         timeout=timeout,
         env=None if environment is None else dict(environment),
+        tool="Azure CLI",
     )
 
 
@@ -1448,6 +1445,16 @@ class TemplateCompilationSession:
                     detail=(
                         f"Template '{source.identity.path}' did not compile "
                         f"within {self._timeout_seconds}s."
+                    ),
+                    key=key,
+                )
+            except subprocess.SubprocessError as error:
+                return CompilationFailure(
+                    code=CompilationFailureCode.FAILED,
+                    summary="Template compilation failed.",
+                    detail=(
+                        f"Template '{source.identity.path}' could not be "
+                        f"compiled: {error}"
                     ),
                     key=key,
                 )

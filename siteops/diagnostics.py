@@ -409,13 +409,17 @@ _WARNINGS = (
      "outcome is unchanged."),
     (ARC_PROXY_STOP_FORCED, None, "An Arc proxy did not stop on request, so Site Ops tried to end its process.",
      "Site Ops observed that the `az connectedk8s proxy` process it started has exited. The message on stderr "
-     "says whether Site Ops ended it. A process that the proxy started can still be running, holding a local "
-     "port and a connection to the cluster. When no Site Ops command is running, look for one and stop it. A "
-     "local run names the cluster on stderr. The kubectl step's outcome is unchanged."),
+     "says whether Site Ops ended the proxy together with the processes it supervises for it: every process the "
+     "proxy started on Windows, or every process in the proxy's process group on other platforms. When Site Ops "
+     "could not, a process that the "
+     "proxy started can still be running, holding a local port and a connection to the cluster. When no Site "
+     "Ops command is running, look for one and stop it. A local run names the cluster on stderr. The kubectl "
+     "step's outcome is unchanged."),
     (ARC_PROXY_EXIT_UNCONFIRMED, None, "Site Ops could not confirm that an Arc proxy exited.",
-     "An `az connectedk8s proxy` process may still be running, holding a local port and a connection to the "
-     "cluster. When no Site Ops command is running, find that process and stop it, with any process it "
-     "started. A local run names the cluster on stderr. The kubectl step's outcome is unchanged."),
+     "An `az connectedk8s proxy` process, or a process it started, may still be running, holding a local port "
+     "and a connection to the cluster. When no Site Ops command is running, find that process and stop it, "
+     "with any process it started. A local run names the cluster on stderr. The kubectl step's outcome is "
+     "unchanged."),
     (STEP_REPORTED, "template", "A deployment step reported a warning.",
      "The operation outcome is unchanged. Consult the Manifest documentation. Detailed messages are "
      "available in authorized local stderr or the deployment outputs."),

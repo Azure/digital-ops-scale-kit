@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from siteops import process_supervision
 from siteops.arm_resources import ArmResourceObservation
 from siteops.browse import inspect_content
 from siteops.compilation import TemplateKind
@@ -133,7 +134,7 @@ def _guard_local_compilation(
     azure_cli = Path(az_path()).resolve()
     builds = []
     original_popen = subprocess.Popen
-    original_run = subprocess.run
+    original_run_text = process_supervision.run_text
 
     def local_only_popen(argv, *args, **kwargs):
         assert not kwargs.get("shell"), "Shell commands are not permitted"
@@ -161,7 +162,7 @@ def _guard_local_compilation(
         return original_popen(argv, *args, **kwargs)
 
     def checked_run(argv, *args, **kwargs):
-        result = original_run(argv, *args, **kwargs)
+        result = original_run_text(argv, *args, **kwargs)
         if tuple(_logical_process_args(argv)[1:3]) == ("bicep", "build"):
             output = f"{result.stdout or ''}\n{result.stderr or ''}"
             assert not _DIAGNOSTIC.search(output), output
@@ -169,7 +170,8 @@ def _guard_local_compilation(
 
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(subprocess, "Popen", local_only_popen)
-    monkeypatch.setattr(subprocess, "run", checked_run)
+    # Compiler commands run through the supervised runner, which starts them with Popen.
+    monkeypatch.setattr(process_supervision, "run_text", checked_run)
     monkeypatch.setenv("AZURE_CORE_COLLECT_TELEMETRY", "0")
     return builds
 

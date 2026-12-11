@@ -39,3 +39,18 @@ class BoundedCapture:
                     self.content.extend(chunk)
         except (OSError, ValueError):
             self.failed.set()
+
+    def read_then_close(self, stream: BinaryIO) -> None:
+        """Read `stream` to its end, then close it.
+
+        Only the reader closes its stream. Closing it from another thread can
+        wait for this read, which on Windows lasts as long as any process holds
+        the pipe open.
+        """
+        try:
+            self.read(stream)
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass

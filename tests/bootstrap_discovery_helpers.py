@@ -73,6 +73,8 @@ prepare_runtime() {
 # Bash starts no extra shell for them. gh stays a program because the bootstrap resolves its path.
 _BASH_DOUBLES = r'''curl() {
   [[ "$TEST_FORBID_DOWNLOAD" != 1 ]] || return 99
+  # A curl configuration file must not change the bootstrap's downloads.
+  [[ "${1:-}" == -q ]] || return 98
   local output="" url=""
   while (($#)); do
     if [[ "$1" == -o ]]; then output="$2"; shift 2
@@ -90,13 +92,12 @@ export -f curl fixture_python
 
 def _powershell_overrides():
     return r'''
-function Native([string]$Name) {
-    if ($Name -ceq 'curl.exe') { return 'Test-Download' }
-    throw 'Unexpected tool selection.'
-}
+function Native([string]$Name) { throw 'Unexpected tool selection.' }
+function Select-Curl { return 'Test-Download' }
 function Select-GitHubCli { return 'Test-Verify' }
 function Get-InstallerHelper { Write-Host 'PINNED_FLOW_REACHED'; exit 0 }
 function Test-Download {
+    if ($args[0] -cne '-q') { throw 'A curl configuration file must not change the download.' }
     if ($args[-1] -notmatch '^https://github.com/example/publisher/releases/download/[^/]+/(siteops-install.zip|siteops-engine.json)(.attestation.jsonl)?$') {
         throw 'Unexpected fixture download.'
     }
@@ -169,7 +170,7 @@ def run_bootstrap(
                  "PYTHONPATH", "PYTHONHOME"):
         env.pop(name, None)
     if shell == "powershell":
-        anchor = "$curl = Native 'curl.exe'\n"
+        anchor = "$curl = Select-Curl\n"
         assert source.count(anchor) == 1
         source = source.replace(anchor, _powershell_overrides() + "\n" + anchor)
         wrapper.write_text(source, encoding="utf-8")

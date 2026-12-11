@@ -16,6 +16,7 @@ from siteops.guided_inputs import (
     write_yaml_exclusive,
 )
 from siteops.models import Site
+from tests.windows_security import owner_and_access
 
 VERSION = "siteops.inputs/v1"
 GENERIC_MANIFEST = (
@@ -1649,6 +1650,9 @@ def test_exclusive_yaml_writer_does_not_overwrite_or_create_parents(tmp_path):
     assert yaml.safe_load(destination.read_text(encoding="utf-8")) == data
     if os.name == "posix":
         assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+    else:
+        # A file the operator chose keeps its folder's inherited access controls.
+        assert not owner_and_access(destination).partition("D:")[2].startswith("P")
     with pytest.raises(GuidedInputError, match="already exists") as existing:
         write_yaml_exclusive(destination, {"subscription": "different"})
     assert str(destination) not in str(existing.value)

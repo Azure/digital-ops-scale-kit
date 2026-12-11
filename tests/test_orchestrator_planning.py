@@ -2829,6 +2829,7 @@ def test_a_preview_dispatches_nothing_to_the_executor_it_holds(tmp_path, monkeyp
         monkeypatch.setattr(orchestrator.executor, "_run_az", command)
         monkeypatch.setattr(orchestrator.executor, "_run_kubectl", command)
         monkeypatch.setattr("siteops.executor.subprocess.run", command)
+        monkeypatch.setattr("siteops.process_supervision.run_text", command)
 
     execution = orchestrator.execute_plan(plan, mode=mode)
 

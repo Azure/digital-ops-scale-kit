@@ -9,10 +9,11 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from siteops import __version__, arm_resources, arm_resources_azure_cli
+from siteops import __version__, arm_resources, arm_resources_azure_cli, process_supervision
 from siteops.arm_resources import (
     ArmResourceError,
     ArmResourceObservation,
@@ -24,6 +25,7 @@ from siteops.arm_resources import (
 from siteops.compilation import VersionProvenance
 from siteops.planning import CapabilityProviderIdentity
 from siteops.process_args import prepare_process_args
+from tests.process_doubles import PosixLauncher, PosixSystem
 
 RESOURCE_ID = (
     "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/group-1/"
@@ -233,6 +235,19 @@ def test_related_resource_ids_are_private_closed_and_immutable():
         assert_safe(error, ISSUER, related)
 
 
+class _ProductionOptions:
+    """Start a process with the options of this platform's real supervisor."""
+
+    @staticmethod
+    def popen_options():
+        real = process_supervision.WindowsJob if os.name == "nt" else process_supervision.PosixProcessGroup
+        return real.popen_options()
+
+    @staticmethod
+    def launcher_exited(process):
+        return process.poll() is not None
+
+
 class FakeProcess:
     def __init__(self, stdout=b"", stderr=b"", returncode=0, running=False):
         self.stdout = io.BytesIO(stdout)
@@ -255,6 +270,30 @@ class FakeProcess:
 
     def kill(self):
         self.stopped = True
+        # Ending the tree ends its pipes, since no process is left to hold them.
+        for stream in (self.stdout, self.stderr):
+            getattr(stream, "end", lambda: None)()
+
+
+class StepClock:
+    """A clock that moves only when the read loop sleeps, and only once `settled()` holds.
+
+    A deadline then passes after a fixed number of waits, never because a
+    busy host delayed the process start or a reader thread.
+    """
+
+    def __init__(self, settled=lambda: True):
+        self.now = 0.0
+        self.settled = settled
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        waited = time.monotonic() + 10
+        while not self.settled() and time.monotonic() < waited:
+            time.sleep(0.001)
+        self.now += seconds
 
 
 @pytest.fixture
@@ -282,10 +321,10 @@ def controlled_process(monkeypatch, tmp_path):
         monkeypatch.setattr(arm_resources_azure_cli.subprocess, "Popen", launch)
         return process
 
-    class FakeGroup:
+    class FakeGroup(_ProductionOptions):
         active_processes = 0
 
-        def assign_and_resume(self, _process):
+        def assign_and_resume(self, _process, _deadline=None, **_options):
             self.active_processes = 1 if _process.poll() is None else 0
 
         def is_done(self, process):
@@ -299,8 +338,7 @@ def controlled_process(monkeypatch, tmp_path):
             pass
 
     # Mock both platform supervisors: tests must never signal an actual PID.
-    group = "_WindowsJob" if os.name == "nt" else "_PosixProcessGroup"
-    monkeypatch.setattr(arm_resources_azure_cli, group, FakeGroup)
+    monkeypatch.setattr(process_supervision, "process_tree", FakeGroup)
 
     return run, calls, processes, tool
 
@@ -333,7 +371,9 @@ def test_cli_reads_fixed_argv_from_absolute_path_without_account_mutation(contro
     assert options["stderr"] is subprocess.PIPE
     assert options["shell"] is False
     if os.name == "nt":
-        assert options["creationflags"] == arm_resources_azure_cli._CREATE_SUSPENDED
+        assert options["creationflags"] == (
+            process_supervision._CREATE_SUSPENDED | process_supervision._CREATE_NEW_PROCESS_GROUP
+        )
     else:
         assert options["start_new_session"] is True
     assert f"siteops/{__version__} (ci=" in options["env"]["AZURE_HTTP_USER_AGENT"]
@@ -555,7 +595,8 @@ def test_cli_bounds_stderr_even_on_success(controlled_process, monkeypatch):
 
 def test_cli_deadline_stops_process_without_returning_live_child(controlled_process, monkeypatch):
     run, _, _, _ = controlled_process
-    monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(process_supervision, "time", StepClock())
+    monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0.05)
     process = run(FakeProcess(running=True))
     with pytest.raises(ArmResourceError) as error:
         arm_resources_azure_cli.AzureCliArmReader().read(reference())
@@ -599,6 +640,8 @@ class SlowAzureCli:
         self.closed = True
         self.due.set()
 
+    end = close
+
 
 @pytest.mark.parametrize(
     ("answer_at", "code"),
@@ -609,7 +652,7 @@ def test_a_slow_azure_cli_start_gets_its_answer_while_a_hang_still_stops(
 ):
     run, _, _, _ = controlled_process
     cli = SlowAzureCli(answer_at, b"ERROR: Please run 'az login' to setup account.\n")
-    monkeypatch.setattr(arm_resources_azure_cli, "time", cli)
+    monkeypatch.setattr(process_supervision, "time", cli)
 
     class Launched(FakeProcess):
         def poll(self):
@@ -630,7 +673,7 @@ def test_a_slow_azure_cli_start_gets_its_answer_while_a_hang_still_stops(
 def test_a_call_limit_counts_the_process_startup(controlled_process, monkeypatch):
     run, _, _, _ = controlled_process
     cli = SlowAzureCli(None, b"")
-    monkeypatch.setattr(arm_resources_azure_cli, "time", cli)
+    monkeypatch.setattr(process_supervision, "time", cli)
 
     class Launched(FakeProcess):
         def poll(self):
@@ -657,7 +700,7 @@ def test_a_call_limit_counts_the_process_startup(controlled_process, monkeypatch
 def test_a_call_limit_can_shorten_the_cli_deadline_but_never_extend_it(controlled_process, monkeypatch, limit, ends_at):
     run, _, _, _ = controlled_process
     cli = SlowAzureCli(None, b"")
-    monkeypatch.setattr(arm_resources_azure_cli, "time", cli)
+    monkeypatch.setattr(process_supervision, "time", cli)
 
     class Launched(FakeProcess):
         def poll(self):
@@ -685,6 +728,8 @@ def test_an_error_written_before_the_deadline_names_its_cause(controlled_process
     run, _, _, _ = controlled_process
     monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0.25)
     process = run(FakeProcess(stderr=stderr + f" {RESOURCE_ID}".encode(), running=True))
+    # The error is read before the clock can reach the deadline.
+    monkeypatch.setattr(process_supervision, "time", StepClock(lambda: process.stderr.closed))
     with pytest.raises(ArmResourceError) as error:
         arm_resources_azure_cli.AzureCliArmReader().read(reference())
     assert error.value.code == code
@@ -703,11 +748,11 @@ def test_failed_tree_cleanup_overrides_success_or_timeout(controlled_process, mo
     run, _, _, _ = controlled_process
     process = run(FakeProcess(stdout=response() if not running else b"", running=running))
 
-    class UnstoppableGroup:
+    class UnstoppableGroup(_ProductionOptions):
         attempted = False
         closed = False
 
-        def assign_and_resume(self, _process):
+        def assign_and_resume(self, _process, _deadline=None, **_options):
             pass
 
         def is_done(self, _process):
@@ -715,26 +760,36 @@ def test_failed_tree_cleanup_overrides_success_or_timeout(controlled_process, mo
 
         def stop(self, _process):
             self.attempted = True
-            raise ArmResourceError("FAILED")
+            self.stopped_at = clock.now
+            raise process_supervision.ProcessSupervisionError("The tree did not stop.")
 
         def close(self):
             if self.closed:
                 return
-            assert not process.stdout.closed and not process.stderr.closed
             self.closed = True
             process.kill()
 
+    readers = []
+
+    class Reader(threading.Thread):
+        def start(self):
+            readers.append(self)
+            super().start()
+
     group = UnstoppableGroup()
-    monkeypatch.setattr(
-        arm_resources_azure_cli,
-        "_WindowsJob" if os.name == "nt" else "_PosixProcessGroup",
-        lambda: group,
-    )
-    monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0 if running else 0.25)
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: group)
+    monkeypatch.setattr(process_supervision, "threading", SimpleNamespace(**{**vars(threading), "Thread": Reader}))
+    # Time passes only once both readers have ended, so the valid output is read before the deadline.
+    clock = StepClock(lambda: len(readers) == 2 and not any(reader.is_alive() for reader in readers))
+    monkeypatch.setattr(process_supervision, "time", clock)
+    limit = 0.05 if running else 0.25
+    monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", limit)
     with pytest.raises(ArmResourceError) as error:
         arm_resources_azure_cli.AzureCliArmReader().read(reference())
     assert error.value.code == "FAILED"
     assert group.attempted and group.closed and process.stopped
+    # The failed cleanup overrode the timeout, or the success read before it.
+    assert (group.stopped_at >= limit) is running
     assert process.stdout.closed and process.stderr.closed
     assert_safe(error, RESOURCE_ID)
 
@@ -745,11 +800,11 @@ def test_exited_launcher_with_drained_pipes_stops_remaining_job_child(
     run, _, _, _ = controlled_process
     process = run(FakeProcess(stdout=response(), returncode=0))
 
-    class ChildGroup:
+    class ChildGroup(_ProductionOptions):
         child_stopped = False
         stop_calls = 0
 
-        def assign_and_resume(self, _process):
+        def assign_and_resume(self, _process, _deadline=None, **_options):
             pass
 
         def is_done(self, _process):
@@ -763,10 +818,10 @@ def test_exited_launcher_with_drained_pipes_stops_remaining_job_child(
             pass
 
     group = ChildGroup()
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: group)
+    # Both pipes are drained before the clock can reach the deadline.
     monkeypatch.setattr(
-        arm_resources_azure_cli,
-        "_WindowsJob" if os.name == "nt" else "_PosixProcessGroup",
-        lambda: group,
+        process_supervision, "time", StepClock(lambda: process.stdout.closed and process.stderr.closed),
     )
     monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0.25)
     result = arm_resources_azure_cli.AzureCliArmReader().read(reference())
@@ -796,10 +851,10 @@ def test_exited_launcher_with_pipe_held_by_child_still_times_out(controlled_proc
     process.stdout = held_pipe
     run(process)
 
-    class ChildGroup:
+    class ChildGroup(_ProductionOptions):
         child_stopped = False
 
-        def assign_and_resume(self, _process):
+        def assign_and_resume(self, _process, _deadline=None, **_options):
             pass
 
         def is_done(self, _process):
@@ -813,11 +868,8 @@ def test_exited_launcher_with_pipe_held_by_child_still_times_out(controlled_proc
             pass
 
     group = ChildGroup()
-    monkeypatch.setattr(
-        arm_resources_azure_cli,
-        "_WindowsJob" if os.name == "nt" else "_PosixProcessGroup",
-        lambda: group,
-    )
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: group)
+    monkeypatch.setattr(process_supervision, "time", StepClock())
     monkeypatch.setattr(arm_resources_azure_cli, "_CLI_TIMEOUT_SECONDS", 0.02)
     with pytest.raises(ArmResourceError) as error:
         arm_resources_azure_cli.AzureCliArmReader().read(reference())
@@ -836,12 +888,12 @@ def test_interrupted_read_stops_child_tree_and_returns_safe_cancelled(
                 raise KeyboardInterrupt("synthetic private value")
             return self.returncode
 
-    class FakeTree:
+    class FakeTree(_ProductionOptions):
         child_stopped = False
         stopped = False
         closed = False
 
-        def assign_and_resume(self, _process):
+        def assign_and_resume(self, _process, _deadline=None, **_options):
             pass
 
         def is_done(self, process):
@@ -856,11 +908,7 @@ def test_interrupted_read_stops_child_tree_and_returns_safe_cancelled(
             self.closed = True
 
     tree = FakeTree()
-    monkeypatch.setattr(
-        arm_resources_azure_cli,
-        "_WindowsJob" if os.name == "nt" else "_PosixProcessGroup",
-        lambda: tree,
-    )
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
     process = run(InterruptedProcess(stdout=response(), running=True))
     with pytest.raises((ArmResourceError, KeyboardInterrupt)) as error:
         arm_resources_azure_cli.AzureCliArmReader().read(reference())
@@ -872,7 +920,7 @@ def test_interrupted_read_stops_child_tree_and_returns_safe_cancelled(
 
 
 def test_windows_job_stops_suspended_launcher_if_assignment_fails():
-    job = object.__new__(arm_resources_azure_cli._WindowsJob)
+    job = object.__new__(process_supervision.WindowsJob)
 
     class EmptyJob:
         def WaitForSingleObject(self, _handle, _timeout):
@@ -888,13 +936,13 @@ def test_windows_job_stops_suspended_launcher_if_assignment_fails():
 
 def _set_fake_active_process_count(buffer, size, count):
     assert size == 48
-    assert arm_resources_azure_cli._JobAccounting.active_processes.offset == 40
+    assert process_supervision.JobAccounting.active_processes.offset == 40
     ctypes.memset(buffer, 0, size)
     ctypes.cast(buffer, ctypes.POINTER(ctypes.c_uint32))[10] = count
 
 
 def test_windows_job_accounting_waits_for_children_after_launcher_exits():
-    job = object.__new__(arm_resources_azure_cli._WindowsJob)
+    job = object.__new__(process_supervision.WindowsJob)
     process = FakeProcess(returncode=0)
 
     class AccountingKernel:
@@ -917,7 +965,7 @@ def test_windows_job_accounting_waits_for_children_after_launcher_exits():
 
 
 def test_windows_job_accounting_failure_cannot_claim_completion():
-    job = object.__new__(arm_resources_azure_cli._WindowsJob)
+    job = object.__new__(process_supervision.WindowsJob)
 
     class FailingKernel:
         def QueryInformationJobObject(self, _handle, _info_class, _buffer, _size, _returned):
@@ -925,13 +973,12 @@ def test_windows_job_accounting_failure_cannot_claim_completion():
 
     job._kernel = FailingKernel()
     job._handle = 1
-    with pytest.raises(ArmResourceError) as error:
+    with pytest.raises(process_supervision.ProcessSupervisionError):
         job.is_done(FakeProcess())
-    assert error.value.code == "FAILED"
 
 
 def test_windows_job_terminates_assigned_tree_before_failure_returns():
-    job = object.__new__(arm_resources_azure_cli._WindowsJob)
+    job = object.__new__(process_supervision.WindowsJob)
     process = FakeProcess(running=True)
 
     class RunningJob:
@@ -959,7 +1006,7 @@ def test_windows_job_terminates_assigned_tree_before_failure_returns():
 
 
 def test_windows_job_waits_even_if_termination_call_reports_failure():
-    job = object.__new__(arm_resources_azure_cli._WindowsJob)
+    job = object.__new__(process_supervision.WindowsJob)
     process = FakeProcess(running=True)
 
     class UncertainJob:
@@ -982,15 +1029,14 @@ def test_windows_job_waits_even_if_termination_call_reports_failure():
     job._kernel = UncertainJob()
     job._handle = 1
     job._assigned = True
-    with pytest.raises(ArmResourceError) as error:
+    with pytest.raises(process_supervision.ProcessSupervisionError):
         job.stop(process)
-    assert error.value.code == "FAILED"
     assert job._kernel.queries >= 2 and process.stopped
 
 
 def test_windows_job_failed_termination_is_bounded_and_explicit(monkeypatch):
-    monkeypatch.setattr(arm_resources_azure_cli, "_PROCESS_STOP_SECONDS", 0)
-    job = object.__new__(arm_resources_azure_cli._WindowsJob)
+    monkeypatch.setattr(process_supervision, "STOP_SECONDS", 0)
+    job = object.__new__(process_supervision.WindowsJob)
     process = FakeProcess(running=True)
 
     class UnstoppableJob:
@@ -1013,25 +1059,17 @@ def test_windows_job_failed_termination_is_bounded_and_explicit(monkeypatch):
     job._kernel = UnstoppableJob()
     job._handle = 1
     job._assigned = True
-    with pytest.raises(ArmResourceError) as error:
+    with pytest.raises(process_supervision.ProcessSupervisionError):
         job.stop(process)
-    assert error.value.code == "FAILED"
     assert job._kernel.queried and job._kernel.termination_attempted
 
 
 def test_posix_group_stops_only_the_selected_process_group(monkeypatch):
-    process = FakeProcess(running=True)
-    calls = []
-
-    def fake_killpg(pid, signal_number):
-        calls.append((pid, signal_number))
-        process.kill()
-
-    monkeypatch.setattr(arm_resources_azure_cli.signal, "SIGKILL", 9, raising=False)
-    monkeypatch.setattr(arm_resources_azure_cli.os, "killpg", fake_killpg, raising=False)
-    arm_resources_azure_cli._PosixProcessGroup().stop(process)
-    assert calls == [(process.pid, arm_resources_azure_cli.signal.SIGKILL)]
-    assert process.stopped
+    process = PosixLauncher()
+    system = PosixSystem(monkeypatch, process, {process.pid + 1: (process.pid + 1, "S")})
+    process_supervision.PosixProcessGroup().stop(process)
+    assert system.signals == [(process.pid, process_supervision.signal.SIGKILL)]
+    assert process.returncode == -9 and system.members[process.pid + 1][1] == "S"
 
 
 def test_missing_tool_and_start_failure_have_safe_codes(controlled_process, monkeypatch):

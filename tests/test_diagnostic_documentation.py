@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from siteops import __version__
+from siteops import __version__, process_supervision
 from siteops.diagnostics import ProviderFailure
 from siteops.orchestrator import Orchestrator
 from siteops.planning import OperationIdentity, OperationKind, PlanProjection, TargetKind
@@ -85,6 +85,11 @@ def test_documented_failure_aggregate_matches_logical_operations_and_registry():
     expected = _document((site,))["summary"]["operations"]
     examples = [item for item in _examples() if "failureDiagnostics" in item]
     assert examples == [expected]
+
+
+def test_the_diagnostic_guide_quotes_the_sigchld_refusal_as_a_deployment_step_reports_it():
+    guide = " ".join((DOCS / "diagnostics.md").read_text(encoding="utf-8").split())
+    assert f"`{process_supervision._sigchld_refusal('Azure CLI')}`" in guide
 
 
 @pytest.mark.parametrize("name", ["run-output.md", "plan-output.md", "ci-cd-setup.md", "migrating.md"])

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import importlib.util
 import ipaddress
 import json
 import math
@@ -19,6 +20,7 @@ import urllib.request
 from datetime import timezone
 from email.message import Message
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -42,6 +44,16 @@ class TransferFailure(Exception):
         ):
             if value is not None:
                 self.result[key] = value
+
+
+@lru_cache(maxsize=1)
+def _private_nodes():
+    """Load Site Ops' private file helper by path, because isolated mode keeps the package off sys.path."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_private_nodes.py")
+    spec = importlib.util.spec_from_file_location("siteops_worker_private_nodes", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _origin(value: str) -> tuple[str, int]:
@@ -207,10 +219,7 @@ def _copy_response(value: dict[str, Any], response: Any, destination: str) -> di
         digest = hashlib.sha256()
         size = 0
         try:
-            descriptor = os.open(
-                destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
-                0o600,
-            )
+            descriptor = _private_nodes().create_file(destination, os.O_WRONLY)
             with os.fdopen(descriptor, "wb") as output:
                 while True:
                     try:

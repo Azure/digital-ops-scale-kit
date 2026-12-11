@@ -42,6 +42,15 @@ def serialized(document):
     return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
+# Imported by path, as the bootstrap does. Otherwise the first command from either module makes
+# Windows PowerShell analyze every module on its module path, which this isolated profile has never
+# cached and which takes longer than the test's bound on a hosted runner.
+POWERSHELL_MODULES = (
+    "Import-Module \"$PSHOME\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1\"\n"
+    "Import-Module \"$PSHOME\\Modules\\Microsoft.PowerShell.Management\\Microsoft.PowerShell.Management.psd1\"\n"
+)
+
+
 def powershell_functions(*names):
     source = (BOOTSTRAP / "siteops-bootstrap.ps1").read_text(encoding="utf-8")
     return "\n".join(
@@ -70,7 +79,8 @@ def parse_reference(tmp_path, shell, raw, *, preview=False):
         pytest.skip("Native Windows PowerShell is covered by the Windows lane.")
     wrapper = tmp_path / "reference.ps1"
     wrapper.write_text(
-        "$ErrorActionPreference='Stop'\nfunction Fail([string]$message) { throw $message }\n"
+        POWERSHELL_MODULES
+        + "$ErrorActionPreference='Stop'\nfunction Fail([string]$message) { throw $message }\n"
         + powershell_functions("Read-EngineReference")
         + "\n$r=Read-EngineReference $env:TEST_FILE 'v1.0.0b7' $env:TEST_COMMIT $env:TEST_REF $env:TEST_CALLER\n"
         + "@($r.Release,$r.Commit,$r.SourceRef,$r.Caller,$r.Version,$r.BundleSize,$r.BundleSha,$r.ProofSize,$r.ProofSha)\n",
@@ -237,14 +247,14 @@ def test_windows_content_install_uses_native_uv_and_rechecks_both_retained_proof
     overrides = r"""
 function Native([string]$Name) {
     switch ($Name) {
-        'curl.exe' { return 'Test-Download' }
         'uv.exe' { return $env:TEST_UV }
-        'siteops.exe' { return (Join-Path $env:UV_TOOL_BIN_DIR 'siteops.exe') }
         default { throw 'Unexpected native tool selection.' }
     }
 }
+function Select-Curl { 'Test-Download' }
 function Select-GitHubCli { 'Test-Verify' }
 function Test-Download {
+    if ($args[0] -cne '-q') { throw 'A curl configuration file must not change the download.' }
     $mapping = Get-Content -LiteralPath $env:TEST_DOWNLOADS -Raw | ConvertFrom-Json
     $source = $mapping.PSObject.Properties[$args[-1]].Value
     $index = [array]::IndexOf($args, '--output')
@@ -266,9 +276,9 @@ function Test-Verify {
 }
 """
     source = (BOOTSTRAP / "siteops-bootstrap.ps1").read_text(encoding="utf-8")
-    assert source.count("$curl = Native 'curl.exe'\n") == 1
+    assert source.count("$curl = Select-Curl\n") == 1
     wrapper = tmp_path / "bootstrap.ps1"
-    wrapper.write_text(source.replace("$curl = Native 'curl.exe'\n", overrides + "\n$curl = Native 'curl.exe'\n"),
+    wrapper.write_text(source.replace("$curl = Select-Curl\n", overrides + "\n$curl = Select-Curl\n"),
                        encoding="utf-8")
     environment = {
         **isolated_environment(tmp_path / "state"), "TEST_UV": uv, "TEST_DOWNLOADS": str(downloads_path),
@@ -315,7 +325,10 @@ function Test-Verify {
 @pytest.mark.skipif(sys.platform != "win32", reason="Native PowerShell source enrollment.")
 def test_windows_enrollment_delegates_to_siteops_and_refuses_other_builds(tmp_path):
     source = (BOOTSTRAP / "siteops-bootstrap.ps1").read_text(encoding="utf-8")
-    assert '    if ($EnrollSource) {\n        & $siteops source enroll $EnrollSource --source "github:$Repository"\n' in source
+    assert (
+        '    if ($EnrollSource) {\n'
+        '        Invoke-Tool { & $expectedCommand source enroll $EnrollSource --source "github:$Repository" }\n'
+    ) in source
     assert "--trust-policy" not in source and "trusted-root" not in source
     result = subprocess.run([
         shutil.which("powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",

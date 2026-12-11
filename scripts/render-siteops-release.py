@@ -80,7 +80,7 @@ def bootstrap_commands(
   download="$(mktemp -d)"
   script="$download/siteops-bootstrap.sh"
   trap 'rm -f -- "$script"; rmdir -- "$download"' EXIT
-  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \\
+  curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \\
     --tlsv1.2 --max-redirs 3 --max-time 120 --max-filesize {bash.size} \\
     --output "$script" '{downloads}{bash.name}'
   [[ "$(wc -c < "$script")" -eq {bash.size} &&
@@ -95,14 +95,15 @@ def bootstrap_commands(
 & {{
   $ErrorActionPreference = 'Stop'
   Import-Module (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1')
+  $system = [Environment]::SystemDirectory
   $download = Join-Path $env:TEMP ('siteops-bootstrap-' + [guid]::NewGuid())
   New-Item -ItemType Directory -Path $download | Out-Null
   $script = Join-Path $download 'siteops-bootstrap.ps1'
   try {{
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    icacls $download /inheritance:r /grant:r "*${{sid}}:(OI)(CI)F" | Out-Null
+    & "$system\\icacls.exe" $download /inheritance:r /grant:r "*${{sid}}:(OI)(CI)F" | Out-Null
     if ($LASTEXITCODE -ne 0) {{ throw 'The download directory could not be protected.' }}
-    & curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
+    & "$system\\curl.exe" -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
       --tlsv1.2 --max-redirs 3 --max-time 120 --max-filesize {powershell.size} `
       --output $script '{downloads}{powershell.name}'
     if ($LASTEXITCODE -ne 0) {{ throw 'The bootstrap script could not be downloaded.' }}
@@ -158,10 +159,10 @@ def verified_bootstrap_commands(
   download="$(mktemp -d)"
   script="$download/siteops-bootstrap.sh"
   trap 'rm -f -- "$script" "$script{proof}"; rmdir -- "$download"' EXIT
-  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \\
+  curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \\
     --tlsv1.2 --max-redirs 3 --max-time 120 --output "$script" \\
     '{downloads}siteops-bootstrap.sh'
-  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \\
+  curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \\
     --tlsv1.2 --max-redirs 3 --max-time 120 --output "$script{proof}" \\
     '{downloads}siteops-bootstrap.sh{proof}'
   query="length > 0 and all(.[]; .verificationResult.mediaType == \\"application/vnd.dev.sigstore.verificationresult+json;version=0.1\\" and (.verificationResult.signature.certificate | .buildConfigURI == \\"$builder\\" and .buildConfigDigest == \\"$sha\\" and .runnerEnvironment == \\"{runner}\\"))"
@@ -185,16 +186,17 @@ def verified_bootstrap_commands(
   $repository = '{repository}'; $sourceRef = '{source_ref}'
   $signer = "https://github.com/$repository/.github/workflows/_siteops-distribution.yaml@$sourceRef"
   $builder = "https://github.com/$repository/.github/workflows/{caller}@$sourceRef"
+  $system = [Environment]::SystemDirectory
   $download = Join-Path $env:TEMP ('siteops-bootstrap-' + [guid]::NewGuid())
   New-Item -ItemType Directory -Path $download | Out-Null
   $script = Join-Path $download 'siteops-bootstrap.ps1'
   $proof = $script + '{proof}'
   try {{
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    icacls $download /inheritance:r /grant:r "*${{sid}}:(OI)(CI)F" | Out-Null
+    & "$system\\icacls.exe" $download /inheritance:r /grant:r "*${{sid}}:(OI)(CI)F" | Out-Null
     if ($LASTEXITCODE -ne 0) {{ throw 'The download directory could not be protected.' }}
     foreach ($name in @('siteops-bootstrap.ps1', 'siteops-bootstrap.ps1{proof}')) {{
-      & curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
+      & "$system\\curl.exe" -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
         --tlsv1.2 --max-redirs 3 --max-time 120 `
         --output (Join-Path $download $name) ('{downloads}' + $name)
       if ($LASTEXITCODE -ne 0) {{ throw 'A bootstrap asset could not be downloaded.' }}
@@ -372,7 +374,7 @@ def render_notes(
             )
             bootstrap.append(
                 "Use this route when uv is not installed, or when you want the verified installation "
-                "archive. It needs `curl` and GitHub CLI 2.95 or newer, never uses administrator "
+                "archive. It requires `curl` and GitHub CLI 2.95 or newer, needs no administrator "
                 "rights, and asks before changing tools.",
             )
             bootstrap.extend(commands)

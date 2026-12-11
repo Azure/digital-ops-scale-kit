@@ -58,6 +58,15 @@ architecture and directory responsibilities.
   `subprocess.Popen` when a real process would cross the test boundary.
 - Keep live Azure tests opt-in. See [end-to-end testing](docs/e2e-testing.md)
   before running an integration scenario.
+- Run each test that skips on Linux in a Windows test step of
+  `.github/workflows/ci.yaml`. The Skipped Tests job compares the JUnit
+  results of the Linux and Windows jobs and fails for a test that Linux skips
+  and Windows does not run. A test that no CI job can run belongs in
+  `ALLOWED` in `scripts/check-skipped-tests.py`, with the reason. Mark an
+  expected failure with `@pytest.mark.xfail` rather than `pytest.xfail()`,
+  which the check would count as run. A test in `tests/test_ci_summary.py`
+  refuses any `xfail` attribute of the pytest module, under any import name,
+  and any import of `xfail` from pytest.
 
 Packaging tests require the development dependencies because they build a
 wheel with package-index access disabled.

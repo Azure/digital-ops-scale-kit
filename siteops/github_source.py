@@ -617,9 +617,10 @@ def _stop_process(process: subprocess.Popen[bytes]) -> None:
             logger.warning("GitHub CLI process cleanup could not be confirmed.")
 
 
-def _close_process_pipes(process: subprocess.Popen[bytes]) -> None:
+def _close_process_pipes(process: subprocess.Popen[bytes], owned: list[Any]) -> None:
+    """Close each pipe that no reader owns, on its own."""
     for stream in (process.stdout, process.stderr):
-        if stream is not None:
+        if stream is not None and all(stream is not taken for taken in owned):
             try:
                 stream.close()
             except OSError:
@@ -650,13 +651,20 @@ def _run_gh(argv: list[str], *, timeout: float = _CLI_TIMEOUT_SECONDS) -> tuple[
 
     stdout = _BoundedCapture.create(_MAX_RESPONSE_BYTES)
     stderr = _BoundedCapture.create(_MAX_STDERR_BYTES)
-    readers = [
-        threading.Thread(target=stdout.read, args=(process.stdout,), daemon=True),
-        threading.Thread(target=stderr.read, args=(process.stderr,), daemon=True),
-    ]
+    # Each reader with the stream it owns and closes.
+    owned: list[tuple[threading.Thread, Any]] = []
     try:
-        for reader in readers:
-            reader.start()
+        for capture, stream in ((stdout, process.stdout), (stderr, process.stderr)):
+            reader = threading.Thread(target=capture.read_then_close, args=(stream,), daemon=True)
+            # Tracked before it starts, since from then on it may own the stream.
+            owned.append((reader, stream))
+            try:
+                reader.start()
+            except RuntimeError:
+                # The cleanup below stops gh and closes the pipes no reader owns.
+                owned.pop()
+                raise _error("github.network", "GitHub CLI output could not be captured safely.") from None
+        readers = [reader for reader, _ in owned]
 
         deadline = time.monotonic() + timeout
         timed_out = False
@@ -691,9 +699,20 @@ def _run_gh(argv: list[str], *, timeout: float = _CLI_TIMEOUT_SECONDS) -> tuple[
             raise _error("github.timeout", "GitHub CLI read timed out.")
         return return_code, bytes(stdout.content), bytes(stderr.content)
     finally:
-        if process.poll() is None:
-            _stop_process(process)
-        _close_process_pipes(process)
+        try:
+            if process.poll() is None:
+                _stop_process(process)
+        finally:
+            # Even when the stop is interrupted. A reader still reading keeps its
+            # stream: closing it here could wait for a gh that survived its stop.
+            deadline = time.monotonic() + _PROCESS_STOP_SECONDS
+            for reader, _ in owned:
+                try:
+                    reader.join(timeout=max(0.0, deadline - time.monotonic()))
+                except RuntimeError:
+                    # An interrupt came before its start, so it never reads.
+                    pass
+            _close_process_pipes(process, [stream for _, stream in owned])
 
 
 class GitHubClient:

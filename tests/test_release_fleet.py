@@ -42,6 +42,11 @@ OWNERS = {"one": "siteops-fleet-" + "1" * 64, "two": "siteops-fleet-" + "2" * 64
 
 # The deployment state parity test runs one workflow step's shell, whose Azure CLI is a shell function.
 _POPEN = subprocess.Popen
+# That step belongs to the e2e job, which runs only on the Ubuntu runner its
+# workflow names. Git Bash on Windows cannot stand in for that shell.
+_E2E_RUNNER = yaml.safe_load(
+    (ROOT / ".github" / "workflows" / "e2e-test.yaml").read_text(encoding="utf-8")
+)["jobs"]["e2e"]["runs-on"]
 
 
 @pytest.fixture(autouse=True)
@@ -1105,6 +1110,10 @@ _SOURCE_AZ = """az() {
 }"""
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32" and str(_E2E_RUNNER).startswith("ubuntu"),
+    reason=f"The e2e job runs this step only on {_E2E_RUNNER} runners.",
+)
 @pytest.mark.parametrize("states", [
     ["Canceled"], ["canceled"], ["Running"], [None], ["Unknown"], [""], ["Succeeded", "FAILED"], [],
 ], ids=["canceled", "lower-case", "running", "null", "unknown", "empty", "terminal-mixed-case", "none"])

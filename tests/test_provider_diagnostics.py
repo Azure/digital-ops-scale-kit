@@ -24,6 +24,7 @@ from siteops.results import (
     RunResult,
     SiteResult,
 )
+from tests.process_doubles import supervised_process_doubles as supervised_process_doubles
 from tests.test_content_diagnostics import _adapter
 
 SENTINELS = ("FactoryBlue", "AuthorizationFailedPlant", "SubscriptionNotFoundFactory", "InvalidTemplateCustomer",
@@ -94,7 +95,8 @@ def test_arm_extraction_is_bounded_and_uses_builtin_shapes_only():
 def test_tool_exception_evidence_is_typed(tmp_workspace, tool, error, category):
     executor = AzCliExecutor(tmp_workspace)
     executor._az_path = executor._kubectl_path = "private-tool"
-    with patch("subprocess.run", side_effect=error):
+    with patch("subprocess.run", side_effect=error), \
+            patch("siteops.process_supervision.run_text", side_effect=error):
         result = getattr(executor, "_run_" + tool)(["version"])
     assert not result.success
     assert result.diagnostic.category == category
@@ -110,7 +112,7 @@ def test_tool_exception_evidence_is_typed(tmp_workspace, tool, error, category):
 def test_cli_category_never_synthesizes_an_azure_code(tmp_workspace, text, category):
     executor = AzCliExecutor(tmp_workspace)
     executor._az_path = "private-az"
-    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", text)):
+    with patch("siteops.process_supervision.run_text", return_value=subprocess.CompletedProcess([], 1, "", text)):
         result = executor._run_az(["deployment", "group", "create"])
     assert result.diagnostic.category == category
     assert result.diagnostic.azure_code is None
@@ -126,7 +128,7 @@ def test_cli_category_never_synthesizes_an_azure_code(tmp_workspace, text, categ
 def test_cli_structured_or_bounded_out_errors_never_fall_back_to_text(tmp_workspace, text):
     executor = AzCliExecutor(tmp_workspace)
     executor._az_path = "private-az"
-    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", text)):
+    with patch("siteops.process_supervision.run_text", return_value=subprocess.CompletedProcess([], 1, "", text)):
         result = executor._run_az(["deployment", "group", "create"])
     assert result.diagnostic == diagnostics.OTHER_FAILURE
 
@@ -281,7 +283,9 @@ def test_verbose_tool_logging_does_not_publish_commands_or_payloads(tmp_workspac
     executor = AzCliExecutor(tmp_workspace)
     executor._az_path = executor._kubectl_path = str(tmp_workspace / "FactoryBlue")
     caplog.set_level("DEBUG", logger="siteops.executor")
-    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "customerA", "FactoryBlue")):
+    completed = subprocess.CompletedProcess([], 0, "customerA", "FactoryBlue")
+    with patch("subprocess.run", return_value=completed), \
+            patch("siteops.process_supervision.run_text", return_value=completed):
         getattr(executor, "_run_" + tool)(["--file", "InvalidTemplateCustomer"])
     assert all(value not in caplog.text for value in SENTINELS)
 
@@ -449,7 +453,7 @@ def test_structured_cli_evidence_survives_wait_rejection(tmp_workspace, code, ca
     executor = AzCliExecutor(tmp_workspace)
     executor._az_path = "private-az"
     error = json.dumps({"error": {"code": code, "message": "FactoryBlue", "target": "customerA"}})
-    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", error)):
+    with patch("siteops.process_supervision.run_text", return_value=subprocess.CompletedProcess([], 1, "", error)):
         result = executor.wait_for_condition(_condition(), 1, 1, "subscription", "step", "site")
     assert not result.success and result.unconfirmed is None
     assert result.failure == diagnostics.ProviderFailure(category, code)
