@@ -1634,8 +1634,9 @@ def _install_termination_handler() -> Callable[[], None]:
     during the start of a call could exit and leave that call running. A
     signal whose handler raises while the handlers go in, such as a Ctrl+C
     that `signal.signal` runs first, propagates once the handlers set so far
-    are back and the thread has ended. Restoring puts every handler back and
-    ends the thread before such an error propagates.
+    are back and the thread is released. Restoring puts every handler back
+    and releases the thread before such an error propagates. A released
+    thread ends on its own, so it can outlive the call by a moment.
     """
     if threading.current_thread() is not threading.main_thread():
         return lambda: None
