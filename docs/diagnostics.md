@@ -424,7 +424,8 @@ enrolled names, or enroll one with `siteops source enroll NAME`.
 
 The approved source's enrollment has expired. Renew it with
 `siteops source enroll NAME`. For a custom policy, remove the name and enroll it
-again with reviewed trust files.
+again with reviewed trust files. On a machine that cannot renew online, follow
+[Renew on a restricted network](projects.md#renew-on-a-restricted-network).
 
 ## cache.missing
 ## cache.proof-missing

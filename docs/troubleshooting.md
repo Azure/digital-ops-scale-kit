@@ -154,7 +154,9 @@ that source, and redacted output shows `NAME` instead. The error code is
 
 **Solution**: Run `siteops source enroll NAME` again to renew it with the same
 publisher. For a custom policy, follow
-[renew a custom policy](projects.md#use-a-custom-policy).
+[renew a custom policy](projects.md#use-a-custom-policy). When renewal
+reports `The GitHub trusted-root snapshot could not be obtained.`, follow
+[renew on a restricted network](projects.md#renew-on-a-restricted-network).
 
 ### "Approved source '...' is not enrolled"
 

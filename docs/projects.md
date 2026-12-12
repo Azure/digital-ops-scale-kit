@@ -37,7 +37,9 @@ For a fleet, pin a release in the project once, as
 [Run `project pin`](#run-project-pin) shows, and run later commands with
 `--approved-source NAME --project DIRECTORY`. Every Site in the project then
 uses that release, and later runs make no source request while its package
-is cached. Use `--source SOURCE@RELEASE` for a single Site or a one-off run.
+is cached. Each run still needs a current approved source, and a standard
+enrollment lasts 30 days, so [renew it](#renew-an-enrollment) before it
+expires. Use `--source SOURCE@RELEASE` for a single Site or a one-off run.
 
 An explicit local `-w` leaves the workspace pin unchanged and retains project
 Sites. Omit package trust options in local authoring mode. This lets you
@@ -203,7 +205,20 @@ repository after the enrollment expires. It does not restore trust.
 
 ### Renew an enrollment
 
-Run the same enrollment again before or after it expires:
+A standard enrollment is valid for 30 days and renews only when you run the
+enrollment again. Every command that uses a pinned package with
+`--approved-source` checks the enrollment, including `--offline-content`
+runs whose package is already cached. After the deadline, those commands
+fail with
+`The approved source policy has expired.` (`source.profile-expired`) until
+you renew. To see the deadline, run this command and read its `Valid until:`
+line, which is in UTC:
+
+```text
+siteops source show official
+```
+
+Run the same enrollment again before or after the deadline:
 
 ```text
 siteops source enroll official
@@ -222,11 +237,96 @@ Valid until: <timestamp>.
 
 `Trusted root: updated.` means the current GitHub trusted root differs from
 the one recorded at the last enrollment. A name enrolled with a different
-publisher or a custom policy reports this error and is left as it was:
+publisher, or with a custom policy whose `id`, `version` or `provider` fields
+differ from the standard policy's, reports this error and is left as it was:
 
 ```text
 Error: The existing source approval differs. Remove it before enrolling changed trust.
 ```
+
+Renewal leaves workspace pins and cached packages in place. Later commands
+verify the cached package they use, and its proof, under the renewed
+enrollment without downloading them again.
+
+### Renew on a restricted network
+
+Online renewal reads the current trusted root through GitHub CLI. When GitHub
+CLI cannot read it, as on a restricted network, `siteops source enroll`
+reports `The GitHub trusted-root snapshot could not be obtained.`, or
+`The trusted-root snapshot could not be obtained within its limits.` if the
+read times out. Renew with a custom policy instead: fetch the trusted root on
+a connected machine, carry it in, check its digest, and enroll it with a
+policy for the official publisher. These steps use a Linux shell.
+
+On a connected machine with GitHub CLI 2.95 or newer, save the current
+trusted root and print its SHA-256. The block prints a digest only when
+GitHub CLI succeeds:
+
+```bash
+(
+  set -euo pipefail
+  gh attestation trusted-root > trusted-root.jsonl
+  sha256sum trusted-root.jsonl
+)
+```
+
+Keep the digest with your review, apart from the file, and carry
+`trusted-root.jsonl` into your network. The digest you check there is what
+ties the copied file to the one GitHub CLI fetched.
+
+Inside your network, put the trusted root in a private folder that only you
+can change, and save this policy there as `policy.json`. Replace
+`<root-sha256>` with the digest you recorded, in lowercase as `sha256sum`
+prints it, and `<valid-until>` with the deadline your organization approves,
+as a UTC time such as `2027-06-30T00:00:00Z`. The other values are the ones
+that `siteops source enroll official` writes:
+
+```json
+{
+  "apiVersion": "siteops/v1alpha1",
+  "kind": "ArtifactVerificationPolicy",
+  "id": "approved-source",
+  "version": 1,
+  "validUntil": "<valid-until>",
+  "trustedRootSha256": "<root-sha256>",
+  "provider": {
+    "kind": "github-attestation/v1",
+    "repository": "Azure/digital-ops-scale-kit",
+    "sourceRef": "refs/heads/main",
+    "signerWorkflow": ".github/workflows/_workspace-distribution.yaml",
+    "builderWorkflow": ".github/workflows/release.yaml",
+    "runnerEnvironment": "self-hosted"
+  }
+}
+```
+
+Then run this block in that folder. It stops unless the trusted root matches
+the digest you recorded, then replaces the enrollment and prints its new
+deadline:
+
+```bash
+(
+  set -euo pipefail
+  echo "<root-sha256>  trusted-root.jsonl" | sha256sum --check --strict
+  siteops source remove official
+  siteops --trust-policy policy.json --trusted-root trusted-root.jsonl source enroll official --source github:Azure/digital-ops-scale-kit
+)
+```
+
+If the enrollment fails after the removal, correct the files and run the
+`source enroll` command again. Until it succeeds, package use reports that
+the source is not enrolled.
+
+Workspace pins and cached packages stay in place, and later commands verify
+those packages under the new policy without a download. That verification
+uses the trusted root you carried in, with no check for key revocation or a
+newer trusted root, as [offline limits](artifact-verification.md#offline-limits)
+describes. Before the deadline you chose, repeat these steps with a newly
+fetched trusted root.
+
+When the machine can reach the network again, `siteops source enroll official`
+renews online. It replaces this enrollment with a standard one that expires
+30 days after that renewal, even when the deadline you chose is further away.
 
 ### Use a custom policy
 
@@ -277,7 +377,9 @@ This limits content acquisition, not Azure resource reads or deployment
 writes. Direct `--source` does not support it: release resolution must be
 online, even when cached bytes can be reused. Pinned offline use still
 requires valid local policy and roots. Expired policy, corrupt objects and
-invalid source expectations fail without automatic repair.
+invalid source expectations fail without automatic repair. To keep offline
+use working, [renew the approved source](#renew-an-enrollment) before its
+deadline.
 
 [Cache maintenance](cache.md) can remove a specific corrupt entry before its
 exact content is restored. This does not modify the workspace pin or Site
