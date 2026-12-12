@@ -4326,22 +4326,22 @@ signal.raise_signal(signal.SIGTERM)
 
     @staticmethod
     def _termination_workers():
-        return sum(thread.name == "siteops-termination" for thread in threading.enumerate())
+        return {thread for thread in threading.enumerate() if thread.name == "siteops-termination"}
 
     def _assert_nothing_left(self, before, previous):
         assert {signum: signal.getsignal(signum) for signum in previous} == previous
         assert cli_module._TERMINATION_WORKER is None
-        waited = time.monotonic() + 10
-        while self._termination_workers() > before and time.monotonic() < waited:
-            time.sleep(0.01)
-        assert self._termination_workers() == before
+        # Only workers started since `before`: one that an earlier test restored can still be ending.
+        for worker in self._termination_workers() - before:
+            worker.join(10)
+        assert not self._termination_workers() - before
 
     def test_restoring_the_termination_handlers_puts_each_back_when_ctrl_c_interrupts_it(self, monkeypatch):
         before = self._termination_workers()
         previous = {getattr(signal, name): signal.getsignal(getattr(signal, name)) for name in _TERMINATION_SIGNALS}
         restore = cli_module._install_termination_handler()
         try:
-            assert self._termination_workers() == before + 1
+            assert len(self._termination_workers() - before) == 1
             pending = [KeyboardInterrupt()]
 
             def arrived(signum, handler):
