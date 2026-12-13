@@ -11,6 +11,14 @@ Use [aio-upgrade](../aio-upgrade/README.md) to change versions in place.
 Reapplying installation can overwrite instance and child resource settings
 that operators manage.
 
+## Before you start
+
+The deployment identity needs Contributor and Role Based Access Control
+Administrator at the deployment scope, with a condition that allows only the
+roles the content assigns. Owner also works. See
+[Assign Azure roles](../../../../docs/ci-cd-setup.md#3-assign-azure-roles)
+and [schema registry role](#schema-registry-role).
+
 ## Configure the Site
 
 For guided inputs, supply only the existing Arc cluster ID and authorize
@@ -46,9 +54,9 @@ cluster before enabling Secret Sync across a fleet.
 
 ### Arc extension settings
 
-Three maps of string keys and string values set Arc extension configuration.
-Each key replaces the release or template value of that key. These settings
-are visible in Azure, so never put secrets in them.
+The maps of string keys and string values below set Arc extension
+configuration. Each key replaces the release or template value of that key.
+These settings are visible in Azure, so never put secrets in them.
 
 | Typed input | Site parameter | Arc extension |
 |---|---|---|
@@ -166,7 +174,7 @@ that file, then deploy with `-l name=<site>`.
 ## Review and deploy
 
 With a compatible published workspace and an `official` approved source that
-you enrolled independently, supply the existing Arc cluster ID:
+you enrolled, supply the existing Arc cluster ID:
 
 ```text
 siteops deploy aio-install --source "official@<release>" --input "cluster=<Arc-cluster-resource-ID>"
@@ -194,11 +202,7 @@ executing a saved copy of that preview.
 Installation can create or update Arc extensions, the AIO instance and
 children, a custom location, an ADR namespace, Schema Registry storage and
 role assignments. Optional capabilities add their own resources.
-Deployment can incur Azure charges. The deployment identity needs Contributor
-and Role Based Access Control Administrator at the deployment scope, with a
-condition that allows only the roles the content assigns. Owner also works.
-See [Assign Azure roles](../../../../docs/ci-cd-setup.md#3-assign-azure-roles)
-and [schema registry role](#schema-registry-role).
+Deployment can incur Azure charges.
 
 An executable plan establishes local preparation, not Azure authorization
 or cluster readiness. Deployment success reports provider operations.
@@ -219,7 +223,7 @@ already has Azure Device Registry Administrator, or an equivalent role, on the
 schema registry, such as when installation fails with `RoleAssignmentExists`.
 The content then assigns the AIO extension no role on the schema registry.
 The schema registry's own Storage Blob Data Contributor grant on its storage
-account is still assigned.
+container is still assigned.
 
 Installations from v1.0.0b7 and earlier gave the AIO extension Contributor
 on the schema registry instead, and `aio-upgrade` changes neither role. To

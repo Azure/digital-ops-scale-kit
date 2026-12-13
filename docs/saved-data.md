@@ -17,12 +17,12 @@ bootstrap keeps its own [installation storage](#installation-storage).
 | Cache marker | `<cache>/cache.json` | The exact bytes `{"apiVersion":"siteops/v1alpha1","kind":"WorkspaceCache"}` and a newline | First cache use | Every cache use |
 | Package | `<cache>/objects/sha256/<digest>/` | `package.zip` and its extracted `content/`, described by `siteops-package.json` (`siteops/v1alpha1` `WorkspacePackage`) | Package acquisition | Every use, after verification |
 | Package proof | `<cache>/proofs/sha256/<digest>/proof.bin` | Proof bytes, named by their SHA-256 | Package acquisition | Package verification |
-| Source metadata | `<cache>/metadata/records/<key digest>.json` | JSON `siteops/v1alpha1` `SourceMetadataRecord` | Release resolution | Release resolution, including `--offline-content` |
+| Source metadata | `<cache>/metadata/records/<key digest>.json` | JSON `siteops/v1alpha1` `SourceMetadataRecord` | `browse --source` | `browse --source`, including `--offline-content` |
 | Verification receipt | `<cache>/receipts/<digest>/<key>.json` | JSON `siteops/v1alpha1` `ArtifactVerification` | Every package use | No command. Verification decides trust at each use, and a receipt only records it. |
 | Cache locks and staging | `<cache>/locks/`, `<cache>/staging/` | Empty lock files and incomplete writes | Any cache use | Any cache use |
 | Answer file | The `inputs --example` path | YAML `siteops.inputs/v1` `SiteInputValues` | `inputs --example` | `--input-file` |
-| Saved Site | The `inputs --save-site` path | YAML `siteops/v1` `Site` | `inputs --save-site` | `--site-file`, or as a configured Site |
-| Content index | `<workspace>/siteops-index.json` and `siteops-index.inputs.json` | JSON `siteops/v1alpha1` `ContentIndex` and `ContentIndexBindings` | `index` | `browse`, and `index --check` |
+| Site file | The `inputs --save-site` path | YAML `siteops/v1` `Site` | `inputs --save-site` | `--site-file`, or `-l` when a workspace or project holds it as a configured Site |
+| Content index | `<workspace>/siteops-index.json` and `siteops-index.inputs.json` | JSON `siteops/v1alpha1` `ContentIndex` and `ContentIndexBindings` | `index` | `index`, `index --check`, and `browse --source` from the copy in the source repository |
 
 `<config>` is `%LOCALAPPDATA%` on Windows, and `$XDG_CONFIG_HOME` or
 `~/.config` elsewhere. [Cache maintenance](cache.md) describes `<cache>`.
@@ -62,7 +62,7 @@ keep files that v1.0.0b7 saved, under
 
 These tests cover the pin, approved source, cache marker, a package that
 v1.0.0b7 published in its cache with its extracted content, proof, source
-metadata, answer file, saved Site and content index. A filled in v1.0.0b7
+metadata, answer file, Site file and content index. A filled in v1.0.0b7
 answer file saves the same Site as the values given on the command line.
 No command reads verification receipts, so the tests leave them out. The
 bootstrap tests cover the release download selection.

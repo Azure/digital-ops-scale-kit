@@ -57,6 +57,7 @@ kind: Site
 name: catalog-composition
 subscription: "<subscription-id>"
 resourceGroup: "<resource-group>"
+location: "<target-location>"
 parameters:
   clusterName: "<arc-cluster-name>"
 ```

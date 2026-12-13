@@ -2186,7 +2186,7 @@ def test_installation_guides_name_the_rendered_release_note_labels(verified_note
         if label == "Already have uv":
             assert f"**{label}** section" in readme
         elif label == "Install Site Ops":
-            assert "### 1. Install Site Ops and approve the official source" in readme
+            assert "### 1. Install Site Ops and enroll the official source" in readme
         else:
             assert "### Bootstrap from HTTPS" in (ROOT / "docs" / "install-siteops.md").read_text(encoding="utf-8")
     assert 'bash siteops-bootstrap.sh --release "<release>" --enroll-source official' in readme

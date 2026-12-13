@@ -74,8 +74,9 @@ does not download the package.
 siteops browse aio-install --source "<source>@<release>"
 ```
 
-The card describes the outcome, prerequisites, effects and typed inputs, and
-ends with suggested commands. Summarize it for the user in plain language.
+The card describes the outcome, the authored input guidance, prerequisites
+and effects. With `--source`, it leaves typed inputs to step 4 and shows no
+suggested commands. Summarize it for the user in plain language.
 
 ## 4. See the inputs
 
@@ -114,6 +115,6 @@ siteops --approved-source <source> --project "<project>" inputs aio-install
 
 ## References
 
-- [Browse manifests](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/browse-content.md)
+- [Browse Manifests](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/browse-content.md)
 - [Remote content](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/remote-content.md)
 - [Plan output](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/plan-output.md)

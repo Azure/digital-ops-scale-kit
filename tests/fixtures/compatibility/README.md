@@ -13,7 +13,7 @@ under [Protect another release](#protect-another-release).
   `siteops-deploy.yaml` and `setup-siteops.yaml`.
 - `saved-data` holds files that the engine at the tag wrote: a workspace pin,
   an approved source, cache entries including a published package with its
-  extracted content, an answer file, a saved Site and a content index. It
+  extracted content, an answer file, a Site file and a content index. It
   also holds the authored inputs for those commands: the input contract
   `inputs/smoke.inputs.yaml`, the answer file with its values filled in
   `inputs/answers-filled.yaml`, and the workspace sources under `index/`.

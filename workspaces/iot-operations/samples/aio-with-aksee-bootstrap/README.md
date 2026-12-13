@@ -50,4 +50,4 @@ The wait step and worker both target the Arc machine resource named by
 
 - **Bootstrap only:** `siteops -w workspaces/iot-operations deploy manifests/aksee-bootstrap/manifest.yaml -l name=<site>` stops after the cluster is connected to Azure Arc and prepared for an AIO deployment. It does not install AIO.
 - **Bootstrap + AIO + sample workload:** add another `include:` to a sample partial (e.g., `../opc-ua-solution/_partial.yaml`) to land an OPC UA solution on top.
-- **Bootstrap + AIO + Secret Sync:** add `../../manifests/_partials/_resolve-aio.yaml` and `../../manifests/_partials/_secretsync.yaml` after the fundamentals step.
+- **Bootstrap + AIO + Secret Sync:** set `properties.deployOptions.enableWorkloadIdentity: true` on the Site, so the bootstrap enables the OIDC issuer and workload identity that Secret Sync requires, then add `../../manifests/_partials/_resolve-aio.yaml` and `../../manifests/_partials/_secretsync.yaml` after the fundamentals step.

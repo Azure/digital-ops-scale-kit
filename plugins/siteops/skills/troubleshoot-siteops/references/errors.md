@@ -31,10 +31,11 @@ Cause: `--source` named a source without `@` and a release tag.
 Fix: Add the release, for example
 `siteops inputs aio-install --source "<source>@<release>"`.
 
-### "This package requires a different Site Ops version"
+### "This package requires a different Site Ops version" or "This package requires unsupported Site Ops features"
 
 Cause: The installed Site Ops engine is outside the range the release's
-content supports.
+content supports, or lacks a feature the content requires, such as an engine
+from an earlier release reading newer content.
 
 Fix: Install the release's own engine with the install-siteops skill, or
 choose a release that matches the installed engine.
@@ -70,7 +71,7 @@ Cause: `plan`, `deploy` or `validate` used `--source` without `--input`,
 are not deployment targets.
 
 Fix: For one cluster, add `--input "cluster=<cluster-resource-ID>"` or a
-complete `--site-file`. For the user's saved Sites, run the command from
+complete `--site-file`. For the user's configured Sites, run the command from
 their pinned project instead, with `--approved-source <source> --project "<project>"`
 before the command and without `--source`.
 
@@ -79,18 +80,18 @@ before the command and without `--source`.
 Cause: The selected project has no `siteops.pin`, and the command named
 neither `--source` nor `-w`.
 
-Fix: For saved Sites, pin a release in the project after the user agrees,
+Fix: For configured Sites, pin a release in the project after the user agrees,
 with `siteops --approved-source <source> project pin "<project>" --release <release>`,
 then rerun the command with `--approved-source <source>` before it. For a
-one-off run, add `--source "<source>@<release>"` instead.
+single Site or a one-off run, add `--source "<source>@<release>"` instead.
 
 ### "GitHub CLI 2.95 or newer is required"
 
 Cause: Site Ops verifies published content with GitHub CLI, which is missing,
 too old or in a location other users can change.
 
-Fix: Install GitHub CLI 2.95 or newer from https://cli.github.com. No GitHub
-login is needed.
+Fix: Install GitHub CLI 2.95 or a later 2.x release from
+https://cli.github.com. No GitHub login is needed.
 
 ### "GitHub API rate limit was reached"
 

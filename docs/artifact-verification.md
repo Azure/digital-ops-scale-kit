@@ -15,7 +15,7 @@ use the receipt together with their own identity and access boundaries.
 
 ## GitHub policy
 
-The current adapter supports GitHub CLI 2.95 or newer in the 2.x release line
+The current adapter supports GitHub CLI 2.95 or a later 2.x release
 and reusable workflows in the same repository and commit.
 The policy identifies both the reusable signing workflow and the build
 workflow that calls it, plus one exact signing runner class.

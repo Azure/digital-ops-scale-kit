@@ -89,7 +89,7 @@ never silently repairs or merges content into an existing entry.
 
 ## Restore after removal
 
-For a package or proof, repeat `browse`, `validate`, `plan` or `deploy` for
+For a package or proof, repeat `browse`, `inputs`, `validate`, `plan` or `deploy` for
 the selected project without `--offline-content`. Site Ops restores only the exact
 selection recorded by the workspace pin under current consumer policy. If the
 release no longer matches or the bytes are unavailable, restoration fails
@@ -98,7 +98,8 @@ rather than choosing different content.
 For descriptive metadata, repeat the corresponding source browse without
 `--offline-content`. Removing a record does not change any workspace pin.
 
-Removal can make a previously usable offline project require source access.
+After a removal, an offline project can need source access to restore the
+entry.
 Keep needed entries when their source may be unavailable, and avoid removing
 retained evidence you need for independent auditing.
 

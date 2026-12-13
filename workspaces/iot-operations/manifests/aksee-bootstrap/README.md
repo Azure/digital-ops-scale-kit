@@ -16,7 +16,7 @@ administrator session on the VM.
 
 ## How it composes
 
-Three ways to run it:
+Ways to run it:
 
 | Manifest | Use |
 |---|---|
@@ -126,7 +126,7 @@ Phase progression to expect:
 
 | Phase | Status | What's happening |
 |---|---|---|
-| 0 | running | Preflight checks (administrator, OS, memory, disk, NuGet provider) |
+| 0 | running | Preflight checks (administrator, OS, memory, disk, nested virtualization, NuGet provider) |
 | 1 | running | MSI install, Hyper-V enable (may reboot) |
 | 2 | pending-reboot | Hyper-V reboot imminent or in progress |
 | 2 | running | Cluster deployment |
@@ -244,7 +244,7 @@ Remove-AksEdgeDeployment -Confirm:$false -ErrorAction SilentlyContinue
 
 | Phase | Action | May reboot? |
 |---|---|---|
-| 0  | Preflight: administrator, OS, memory, disk, nested virtualization | No |
+| 0  | Preflight: administrator, OS, memory, disk, nested virtualization, NuGet provider | No |
 | 1  | MSI install + `Install-AksEdgeHostFeatures` | Yes (Hyper-V enable) |
 | 2  | Render the cluster config (`AioDeploy` set, cluster only, no service principal) and create the K3s cluster on a single node | No |
 | 3  | Install Azure CLI if missing, authenticate with the Arc machine managed identity, connect the cluster to Azure Arc, enable `cluster-connect` and `custom-locations`, and (when `enableWorkloadIdentity` is requested) wire the OIDC issuer through the K3s apiserver | No |

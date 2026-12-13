@@ -36,8 +36,10 @@ ADO deployment pipelines.
 | `ci.yaml` | Push, pull request, manual | Lint Python, run unit tests, run the Linux (Ubuntu 26.04) bootstrap tests and the Windows bootstrap and engine tests, check that every unit test skipped on Linux runs on Windows, install Site Ops from the commit's Git URL with pip to validate and describe consumer content, run the [restricted networks](install-siteops.md#restricted-networks) commands with selected GitHub hosts blocked, and validate Bicep templates and manifests. Manual run modes add the [release checks](releasing.md#choose-the-right-workflow). |
 | `deploy.yaml` | Manual (`workflow_dispatch`) | Deploy infrastructure to Azure |
 | `_siteops-deploy.yaml` | Called by deploy.yaml | Reusable deployment logic |
-| `integration-test.yaml` | Manual (`workflow_dispatch`) | Run the integration pytest suite against an environment that was previously deployed via `deploy.yaml` |
+| `integration-test.yaml` | Manual (`workflow_dispatch`) | Run the integration pytest suite against an environment already deployed by `deploy.yaml` |
 | `e2e-test.yaml` | Manual (`workflow_dispatch`) | E2E for the full stack: k3s + Arc + AIO deploy + integration tests (see [E2E testing](e2e-testing.md)) |
+| `release.yaml` | Push to `main` that changes a release declaration or its notes, manual (`workflow_dispatch`) | Prepare, accept and publish a reviewed release after approval (see [Release guide](releasing.md)) |
+| `codeql.yaml` | Push and pull request to `main`, weekly schedule | CodeQL security analysis of the workflows and Python source |
 
 ### Azure OIDC Configuration
 
@@ -202,8 +204,11 @@ Each key names a Site file directly under `sites/` or an extra trusted Site
 directory, without its `.yaml` or `.yml` extension. For `sites/selected.yaml`,
 use `selected`, even when the Site's `name:` is `inventory-site`. Keys contain
 only letters, digits, `_` and `-`, so they cannot name a nested Site such as
-`sites/regions/selected.yaml`. A key such as `regions/selected` stops the
-pipeline with `Invalid site name`. To override a nested Site, write its overlay
+`sites/regions/selected.yaml`. The shipped pipelines redact output, so a key
+such as `regions/selected` stops them with
+`Site overrides are invalid. Run the generator locally with private output for details.`
+A local run with private output names the cause, `Invalid site name`. To
+override a nested Site, write its overlay
 to `sites.local/regions/selected.yaml` in a pipeline step before Site Ops runs.
 The pipeline warns about any key that matches no Site file in `sites/` or
 `SITEOPS_EXTRA_SITES_DIRS`, and reports only the number of such keys when
@@ -248,17 +253,18 @@ Override subscription, resource group, and parameters for each Site. Supports ne
 
 ### CI (automatic, both platforms)
 
-CI runs automatically on pushes to main and PRs that modify:
+On GitHub Actions, CI runs on every pull request to main. It also runs on
+pushes to main that change:
 
-- `siteops/**`
-- `workspaces/**`
-- `tests/**`
-- `scripts/**`
-- `pyproject.toml`
-- `.pipelines/**`
-- On GitHub Actions only: `.github/workflows/**`, `.github/actions/**`,
-  `.github/release-examples/**`, `releases/**/release.json` and
-  `releases/**/notes.md`
+- `siteops/**`, `workspaces/**`, `tests/**`, `scripts/**` or `pyproject.toml`
+- `.pipelines/**`, `.github/workflows/**`, `.github/actions/**`,
+  `.github/release-examples/**` or `.github/plugin/**`
+- `releases/**/release.json` or `releases/**/notes.md`
+- `plugins/**`, `docs/**` or `README.md`
+
+On Azure DevOps, CI runs on pushes and pull requests to main that change
+`siteops/**`, `workspaces/**`, `tests/**`, `scripts/**`, `pyproject.toml` or
+`.pipelines/**`.
 
 Can also be triggered manually from **Actions → CI → Run workflow** (GHA) or **Pipelines → CI → Run pipeline** (ADO).
 
@@ -400,7 +406,7 @@ does not submit Azure deployments or contact Kubernetes clusters. The workflow
 sets private file permissions, renders only a supported executable
 `publishable` JSON plan, and removes stdout and stderr files on the runner when
 the step finishes. The workflow's **Dry run** input stops here and publishes
-no deployment result. It does not call the removed CLI `deploy --dry-run`.
+no deployment result.
 
 The deploy step explicitly requests `--yes`, `--output json` and
 `--projection publishable`: noninteractive or JSON deployment without
@@ -815,10 +821,10 @@ under the agent's temporary directory, separate from any preinstalled
 Site Ops tool.
 
 Use a Linux x64 agent based on glibc, such as `ubuntu-24.04`. The bootstrap
-requires `curl` and GitHub CLI 2.95 or newer on PATH, and runs GitHub CLI
-with telemetry disabled. It does not use sudo or install operating system
-packages. Some distribution packages of GitHub CLI are older than 2.95, so
-check the version on self-hosted agents.
+requires `curl` and GitHub CLI 2.95 or a later 2.x release on PATH, and runs
+GitHub CLI with telemetry disabled. It does not use sudo or install operating
+system packages. Some distribution packages of GitHub CLI are older than 2.95,
+so check the version on self-hosted agents.
 
 The deployment identity can remain scoped to the existing resource groups
 of your Sites. Installation does not log in to Azure, grant permissions,

@@ -71,9 +71,9 @@ az account show --query "{subscription:name, user:user.name}" --output table
 If `siteops` is not found, check whether the install-siteops skill
 installed it in this conversation. If it did, run Site Ops by the full path
 that skill reported. If not, offer to install it with the install-siteops
-skill and continue after it succeeds. Site Ops needs GitHub CLI 2.95 or
-newer, without a login, to verify published content. If Azure CLI reports
-no account, ask the user to run `az login` themselves.
+skill and continue after it succeeds. Site Ops needs GitHub CLI 2.95 or a
+later 2.x release, without a login, to verify published content. If Azure CLI
+reports no account, ask the user to run `az login` themselves.
 
 Installing AIO creates role assignments. The deployment identity, here the
 identity signed in to Azure CLI, needs Contributor and Role Based Access

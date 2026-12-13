@@ -40,7 +40,7 @@ Operations behavior belongs under `workspaces/iot-operations/`.
 
 - Put reusable workspace loading, targeting, preparation, execution, and
   result behavior in the engine.
-- Put AIO release policy, templates, manifests, parameters, sites, and samples
+- Put AIO release policy, templates, manifests, parameters, Sites, and samples
   in the IoT Operations workspace.
 - Keep GitHub Actions and Azure Pipelines behavior aligned when a feature is
   shared by both delivery surfaces.
@@ -69,7 +69,7 @@ architecture and directory responsibilities.
   and any import of `xfail` from pytest.
 
 Packaging tests require the development dependencies because they build a
-wheel with package-index access disabled.
+wheel with package index access disabled.
 
 Native installation tests use uv in isolated temporary directories. On
 Windows, select a short owned `pytest --basetemp` path so generated executable
@@ -163,7 +163,7 @@ Update the nearest operator guide when a command, field, output, prerequisite,
 or side effect changes. Examples should state what must be edited before they
 run and distinguish:
 
-- compile-free validation
+- validation without compilation
 - executable planning without Azure or Kubernetes mutation
 - deployment that creates or updates provider resources
 - readiness or functional verification after deployment
@@ -210,7 +210,7 @@ Use conventional commit scopes that identify the changed layer:
 Follow [Prepare and publish a release](docs/releasing.md) for version updates,
 candidate review, and publication. Use
 [Install Site Ops from a release](docs/install-siteops.md) to verify the
-operator-facing installation path.
+installation path that operators use.
 
 ## Build local distribution artifacts
 
@@ -234,8 +234,8 @@ python scripts/build-siteops-bundle.py
   --download-dependencies
 ```
 
-Join the lines for your shell. `--download-dependencies` permits hash-pinned
-runtime wheel downloads from the configured feed. Use
+Join the lines for your shell. `--download-dependencies` permits downloads
+of runtime wheels pinned by hash from the configured feed. Use
 `--wheelhouse <directory>` instead when you already have the complete locked
 wheel set. Exactly one of these options is required.
 

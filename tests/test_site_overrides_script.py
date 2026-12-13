@@ -214,7 +214,11 @@ def test_ci_guide_names_the_nested_key_rejection(tmp_path):
     guide = " ".join((SCRIPT.parents[1] / "docs" / "ci-cd-setup.md").read_text(encoding="utf-8").split())
     with pytest.raises(ValueError, match="^Invalid site name: 'regions/selected'"):
         _load_override_script().generate_overlays({"regions/selected": {}}, tmp_path)
-    assert "A key such as `regions/selected` stops the pipeline with `Invalid site name`." in guide
+    assert (
+        "a key such as `regions/selected` stops them with "
+        "`Site overrides are invalid. Run the generator locally with private output for details.`"
+    ) in guide
+    assert "A local run with private output names the cause, `Invalid site name`." in guide
     assert "write its overlay to `sites.local/regions/selected.yaml`" in guide
 
 

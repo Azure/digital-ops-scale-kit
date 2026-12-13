@@ -76,7 +76,7 @@ Every `{{ ... }}` in a declaration resolves for each Site, so one committed file
 
 `sites/base-site.yaml` sits above both and holds the defaults for the whole fleet that every Site inherits.
 
-Interpolate into properties with string values, such as topic paths, host names, and client id prefixes. The workspace tests compile each committed declaration against every supported API version, and they read a declaration as written rather than as resolved, so an interpolation in a numeric property such as `instanceCount` is reported as a type error. State those values directly.
+Interpolate into properties with string values, such as topic paths, host names, and client id prefixes. The workspace tests compile each committed declaration against every supported API version that Bicep publishes types for, and they read a declaration as written rather than as resolved, so an interpolation in a numeric property such as `instanceCount` is reported as a type error. State those values directly.
 
 Preview the Site values a declaration reads before deploying:
 

@@ -50,5 +50,5 @@ applied declaration does not establish data movement. The
 separate MQTT canary procedure.
 
 Removing an item or deselecting a set stops applying it. It does not delete
-previously created resources. Delete those resources deliberately, accounting
+existing resources. Delete those resources deliberately, accounting
 for their dependencies and ownership.

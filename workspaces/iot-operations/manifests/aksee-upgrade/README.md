@@ -61,7 +61,7 @@ asynchronously:
 | 1 | Stage one hop: check whether the target minor is already met, then stage the next AKS EE update from Microsoft Update (a Windows Update scan, download, and install that extracts itself into the update cache) and install the cached MSI with `Start-AksEdgeUpdate -Force`. Goes to Phase 2 when staged, Phase 3 to verify and finalize when Microsoft Update offers nothing | No |
 | 2 | Apply: `Import-Module AksEdge -Force` then `Start-AksEdgeControlPlaneUpdate -firstControlPlane $true -Force` | Yes (node VM) |
 | 3 | Verify hop + decide: deployed Kubernetes version, `/readyz`, nodes Ready, `Test-AksEdgeArcConnection`. Decide: target reached -> Phase 99, patch mode -> Phase 99, max hops exceeded -> fail, else loop back to Phase 1 | No |
-| 99 | Finalize: set `AcceptUpgrade $false` again (best effort), write `siteops.aksee.upgrade.state=succeeded` (with `appliedVersion`, `fromVersion`, `runId`), remove the az token cache | No |
+| 99 | Finalize: set `AcceptUpgrade $false` again (best effort), write `siteops.aksee.upgrade.state=succeeded` (with `appliedVersion`, `fromVersion`, `runId`), remove the az token cache, unregister the Scheduled Task | No |
 
 The host does not reboot during the upgrade (only the inner node VM does), so
 the worker normally runs straight through. The Scheduled Task trigger at startup
@@ -109,7 +109,10 @@ The upgrade reuses the same `aksee` parameter section the bootstrap uses:
 
 ```yaml
 # sites/<site>.yaml
+apiVersion: siteops/v1
+kind: Site
 name: my-site
+inherits: base-site.yaml
 subscription: <subscription-id>
 resourceGroup: <rg-name>
 location: <region>
@@ -124,6 +127,10 @@ properties:
     allowKubernetesMinorUpgrade: true
 ```
 
+`inherits: base-site.yaml` supplies the defaults for both
+`allowKubernetesMinorUpgrade` and `targetKubernetesVersion`, so a Site can
+omit either one.
+
 ## Run
 
 ```bash
@@ -131,11 +138,15 @@ siteops -w workspaces/iot-operations deploy manifests/aksee-upgrade/manifest.yam
 ```
 
 The deploy blocks on the wait step until the state tag reaches a terminal
-value. A green deploy means the worker reported a verified applied upgrade or
-a verified run that changed nothing. A failed deploy can carry `failed-phase-N` or
-`failed-needs-remediation`. The wait checks only the state, not the current
-run identifier. Runs in minor mode with several hops use a 240-minute wait
-timeout.
+value. A green deploy means the worker reported a verified applied upgrade
+or a verified run that changed nothing. A failed deploy can carry
+`failed-phase-N`, `failed-needs-remediation` or `failed-node-agent-cert`.
+The wait checks only the state, not the current run identifier. Runs in
+minor mode with several hops use a wait timeout of 240 minutes.
+
+`failed-node-agent-cert` means that the AKS EE node agent rejected the
+worker's node commands over mTLS, commonly after a host shutdown and resume.
+The Kubernetes cluster is unaffected. Redeploy the host to recover.
 
 ## Monitor
 

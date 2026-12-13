@@ -14,7 +14,7 @@ Deploy AIO to my Arc cluster plant-one.
 |---|---|---|
 | `install-siteops` | Install, update or repair Site Ops from a verified release and enroll the official content source | "Install Site Ops." |
 | `deploy-aio` | Install AIO on one cluster or a fleet, with or without Secret Sync, or enable Secret Sync on an existing instance | "Install AIO with Secret Sync on plant-one." |
-| `upgrade-aio` | Upgrade saved Sites, or one existing instance from its resource ID, to a newer AIO release | "Upgrade plant-one and plant-two to AIO 2609." |
+| `upgrade-aio` | Upgrade configured Sites, or one existing instance from its resource ID, to a newer AIO release | "Upgrade plant-one and plant-two to AIO 2609." |
 | `explore-content` | See what a release can deploy, what a manifest needs and what its plan would change | "What can Site Ops deploy from the latest release?" |
 | `troubleshoot-siteops` | Diagnose a Site Ops error or a failed deployment | "Site Ops says the approved source policy has expired." |
 
@@ -67,8 +67,8 @@ does not roll back or delete resources after a failure.
   [that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles),
   because its `aio-install` also assigns Contributor on the schema registry.
 - Azure CLI 2.70 or newer, signed in with `az login`.
-- GitHub CLI 2.95 or newer, without a login. Site Ops uses it to verify
-  published content.
+- GitHub CLI 2.95 or a later 2.x release, without a login. Site Ops uses it
+  to verify published content.
 - Git, to list release tags.
 - Site Ops itself, which the `install-siteops` skill can install for you.
 

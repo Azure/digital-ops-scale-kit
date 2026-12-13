@@ -312,10 +312,9 @@ remains available for diagnosis but does not satisfy publication.
 
 ## Qualify the Azure Pipelines templates
 
-This harness qualifies the Azure Pipelines templates that customers use.
-Customers use the consumer pipelines and reusable templates in
-[CI/CD setup](ci-cd-setup.md#azure-devops), with their own content and
-deployment identity.
+This harness qualifies the consumer pipelines and reusable templates that
+operators use from [CI/CD setup](ci-cd-setup.md#azure-devops) with their own
+content and deployment identity.
 
 1. Register `.pipelines/validate-pipelines.yaml` once using **Existing Azure
    Pipelines YAML file** and the reviewed source branch. Save the definition
@@ -355,14 +354,16 @@ and never execute the deployment or integration jobs.
 
 The consumer stages run independently of the preview stage, so a preview
 failure does not suppress runtime evidence. Available agent capacity
-determines whether the lanes execute concurrently. The Site file case still
-follows a successful selector case.
+determines whether the lanes execute concurrently. The consumer stages run in
+order, each after the one before it succeeds.
 
-Both consumer stages use the ordinary setup and validation templates.
-Each installs the selected checkout with a noneditable pip installation
-and runs `validate`, which does not compile, against real fixtures under
-`tests/fixtures/ado-consumer`. One case selects a workspace Site by label.
-The other uses a standalone Site file outside the workspace inventory.
+The consumer stages use the ordinary setup and validation templates. Each
+installs the selected checkout with a noneditable pip installation and runs
+`validate`, which does not compile, against real fixtures under
+`tests/fixtures/ado-consumer` or the frozen v1.0.0b7 copy under
+`tests/fixtures/compatibility/v1.0.0b7/ado-consumer`. For each fixture, one
+case selects a workspace Site by label, and the other uses a standalone Site
+file outside the workspace inventory.
 The fixture includes its referenced ARM JSON and synthetic Site values.
 These stages have no Azure task, variable group or mapped preview token.
 
@@ -474,7 +475,7 @@ setting.
 
 The release title is `<tag>: <headline>`. For example, a declaration with
 `"tag": "v1.0.0b8"` and `"headline": "Native Site Ops installation"` produces
-`v1.0.0b8: Native Site Ops installation`. Use 1-120 printable characters for
+`v1.0.0b8: Native Site Ops installation`. Use 1 to 120 printable characters for
 the headline, with no line breaks or surrounding whitespace. Describe the main
 operator benefit rather than repeating the product name or version.
 
@@ -483,15 +484,15 @@ this release. Include `## Upgrading` when existing users must take action,
 linking to the applicable migration instructions. The GitHub release title
 already identifies the release, so the notes do not need another title.
 
-The [upgrade guide](migrating.md) has one section for each release, newest
-first. Its table lists only changes that need action, one row each, naming
-what the reader does and what to do. Each row links to an entry under the
-table that starts with the exact message, where one exists, then says what
-changed and what to do, without labels such as "breaking". Message text
-changes and rare cases go in the section's "Other changes" list. Add each
-message that stops a command to "If you see this message". Until
-publication, the section heading ends with "(not yet released)". Remove it
-in the release pull request.
+The [Scale Kit upgrade guide](migrating.md) has one section for each
+release, newest first. Its table lists only changes that need action, one
+row each, naming what the reader does and what to do. Each row links to an
+entry under the table that starts with the exact message, where one exists,
+then says what changed and what to do, without labels such as "breaking".
+Message text changes and rare cases go in the section's "Other changes"
+list. Add each message that stops a command to "If you see this message".
+Until publication, the section heading ends with "(not yet released)".
+Remove it in the release pull request.
 
 Write the changes and guidance specific to the release in `notes.md`. Write each
 paragraph and list item on one line, because GitHub shows each newline in a
@@ -853,7 +854,7 @@ A candidate has no release download location yet. Its installation script
 places the engine ZIP and its proof in the bootstrap's retained release
 cache, then runs the bootstrap from the candidate commit. The bootstrap
 verifies the cached files exactly as it verifies a downloaded release.
-Install GitHub CLI 2.95 or newer first, as the
+Install GitHub CLI 2.95 or a later 2.x release first, as the
 [installation guide](install-siteops.md#before-you-start) requires.
 These steps apply to a candidate that builds an engine.
 
@@ -953,8 +954,11 @@ After approval, the workflow:
    still has the same release identity and tag target.
 4. Creates a missing tag at the approved commit, or reuses a tag already
    pointing there. It never moves a conflicting tag.
-5. Reauthenticates the ZIP and standalone wheel, confirms their byte identity,
-   and reauthenticates each declared workspace package. It compares workspace
+5. For a release with an engine build, reauthenticates the ZIP, the
+   standalone wheel and both bootstrap scripts, and confirms that the ZIP
+   holds the same wheel bytes as the standalone wheel. For a release with
+   workspace packages, reauthenticates each declared package and
+   `siteops-engine.json`. It compares workspace
    routing, source, package identity and compatibility metadata with the approved
    declaration before creating the release with its unchanged payload.
 6. Confirms every uploaded asset digest, requires the published release to be
@@ -973,7 +977,7 @@ Titles and release notes remain editable through GitHub's normal controls.
 The workflow cannot enable immutability or read the setting, because the
 workflow token has no administration permission. When the published release
 is not immutable, the publish job deletes that release, keeps its tag at the
-approved commit and fails. Enable immutable releases, then re-run the publish
+approved commit and fails. Enable immutable releases, then rerun the publish
 job. It reuses the tag and creates the release again.
 
 ### Check the published install commands
@@ -982,11 +986,11 @@ Candidate qualification stages its assets, because a candidate has no release
 download location. After publication, run the README's short install command
 for the new tag on Linux, in Azure Cloud Shell or a Codespace, and on Windows.
 Each run must download the script and the engine from the release, report the
-discovered source commit, install and approve the `official` source. Record the
-tag, the discovered commit and the installed version in private notes. If a
-command fails, do not announce the release. Add a line to the editable
-release notes that directs operators to its pinned commands, then fix the
-README or bootstrap through the normal review process.
+discovered source commit, install Site Ops and enroll the `official` source.
+Record the tag, the discovered commit and the installed version in private
+notes. If a command fails, do not announce the release. Add a line to the
+editable release notes that directs operators to its pinned commands, then
+fix the README or bootstrap through the normal review process.
 
 When these checks pass, update the release page and README tag links in the
 README quickstart's first paragraph, in a documentation pull request, before

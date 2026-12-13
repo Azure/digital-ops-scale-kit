@@ -12,9 +12,10 @@ workflow: configure a Site, review a plan, then deploy Azure IoT Operations.
 The same manifest can later run across more Sites by changing the selector.
 
 This guide installs the AIO platform. For a cluster that already runs AIO,
-follow [the upgrade guide](aio-releases.md) instead. Reapplying the install
-manifest can overwrite instance settings and child resources that operators
-manage.
+follow the
+[AIO upgrade guide](../workspaces/iot-operations/manifests/aio-upgrade/README.md)
+instead. Reapplying the install manifest can overwrite instance settings and
+child resources that operators manage.
 
 ## Before you start
 

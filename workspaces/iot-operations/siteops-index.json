@@ -345,7 +345,8 @@
         "outcome": "Upgrade the AIO extensions and the resources that the selected AIO release explicitly requires.",
         "prerequisites": [
           "An existing AIO installation whose AIO version is in the target AIO release's supported upgrade list.",
-          "A configured or saved Site with the intended AIO release, or the existing instance ID with typed answers, and permission for the selected updates.",
+          "The target AIO release, in properties.aioRelease of a configured Site selected with -l or a standalone Site file passed with --site-file, or as a typed answer with the AIO instance resource ID.",
+          "Permission for the selected updates.",
           "A broker backend redundancy factor of 2 or more, the default, so the broker can upgrade."
         ],
         "removal": [

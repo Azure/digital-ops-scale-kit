@@ -53,7 +53,7 @@ siteops plan aio-install --source "<source>@<release>" --input "cluster=<cluster
 ```
 
 Show the lines after `Diagnostics:` or `Deployment plan is unavailable.`.
-For a saved Site, show its resolved values and where each came from:
+For a configured Site, show its resolved values and where each came from:
 
 ```text
 siteops --project "<project>" sites <site-name> --output yaml

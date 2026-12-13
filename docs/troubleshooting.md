@@ -103,9 +103,9 @@ Error: GitHub CLI 2.95 or newer is required for detached verification.
 GitHub CLI, and no `gh` executable is on `PATH`. Related errors report an
 unsupported version or a `gh` executable that other users can change.
 
-**Solution**: Install GitHub CLI 2.95 or newer from https://cli.github.com or
-your approved channel, in a location that only you or administrators can
-change. No GitHub login is needed.
+**Solution**: Install GitHub CLI 2.95 or a later 2.x release from
+https://cli.github.com or your approved channel, in a location that only you
+or administrators can change. No GitHub login is needed.
 
 ### "GitHub API rate limit was reached"
 
@@ -291,9 +291,10 @@ Error: Azure CLI (`az`) was not found on PATH. Install Azure CLI and retry. Step
 
 **Cause**: `siteops plan` or `siteops deploy` selected deployment, wait or
 `kubectl` steps, and no `az` executable is on `PATH`. For a `kubectl` step the
-message says the step needs Azure CLI and its connectedk8s extension. JSON
-plans report `capability.arm-control-plane.missing` or
-`capability.arc-proxy.missing` with the same fix.
+message says the step needs Azure CLI and its connectedk8s extension. Local
+JSON plans report `capability.arm-control-plane.missing` or
+`capability.arc-proxy.missing`, and publishable JSON plans report
+`plan.capability-unavailable`, with the same fix.
 
 **Solution**: Nothing ran. Install Azure CLI from
 https://aka.ms/installazurecli and open a new shell. For `kubectl` steps, also
@@ -479,7 +480,7 @@ Error: CLI selector `-l environment=prdo` matched no Sites. `environment=prdo` r
 
 **Cause**: A typo in `-l/--selector`, or the requested label value does not exist on any Site.
 
-**Solution**: The diagnostic lists the workspace's actual values for each requested key. Fix the typo or update the Site labels. See [targeting.md](targeting.md) for the no-match diagnostic and selector grammar.
+**Solution**: The diagnostic lists the workspace's actual values for each requested key. Fix the typo or update the Site labels. See [targeting.md](targeting.md) for the selector grammar and the diagnostic when nothing matches.
 
 ### "does not match -l"
 
@@ -539,7 +540,7 @@ newer release, install the engine that the release names.
 
 ### Site looks wrong after inheritance / overlay
 
-When a Site's resolved values disagree with what you expect (wrong location, missing label, an overlay in `sites.local/` or an extras dir not taking effect), preview the fully-resolved shape:
+When a Site's resolved values disagree with what you expect (wrong location, missing label, an overlay in `sites.local/` or an extras dir not taking effect), preview the fully resolved shape:
 
 ```
 siteops -w <workspace> sites <name> --output yaml
@@ -556,25 +557,33 @@ with the default plain output.
 
 **Cause**: Resource group doesn't exist yet.
 
-**Solution**: Either create the resource group first, or use a subscription-scoped step to create it.
+**Solution**: Either create the resource group first, or use a step at subscription scope to create it.
 
 ### "AuthorizationFailed"
 
-**Cause**: Service principal lacks permissions.
+**Cause**: The identity signed in to Azure CLI lacks a role the step needs,
+or a role assignment falls outside the condition on Role Based Access
+Control Administrator.
 
-**Solution**: Verify role assignments on the subscription/resource group.
+**Solution**: The deployment identity needs Contributor and Role Based Access
+Control Administrator at the deployment scope, with a condition that allows
+only the roles the content assigns. Owner also works.
+[Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists the roles
+and the condition. With v1.0.0b7, use the role setup in
+[that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles),
+because its `aio-install` also assigns Contributor on the schema registry.
 
 ### A `kubectl` step fails with "is forbidden"
 
 **Cause**: The identity has Azure permissions on the cluster resource but no Kubernetes RBAC inside
-the cluster. Arc cluster-connect authorizes the connection rather than the operations that travel
+the cluster. Arc cluster connect authorizes the connection rather than the operations that travel
 over it, so ARM steps succeed while a `kubectl` step is refused by the API server.
 
 **Solution**: Grant the identity named in the error the Kubernetes permissions its step needs, in
 the namespace the step writes to. Run the grant from a context that already holds cluster admin,
 since the Arc proxy is the connection being refused.
 
-For a development cluster, binding the built-in `admin` role to the target namespace is the quickest
+For a development cluster, binding the standard `admin` role to the target namespace is the quickest
 way to continue:
 
 ```bash
@@ -603,7 +612,7 @@ The final summary reports every prepared operation, so the steps that never
 started after the failure are listed as `not-run`. A new run executes a
 fresh plan rather than resuming only unfinished operations.
 
-### Ctrl-C does not return the prompt right away
+### Ctrl+C does not return the prompt right away
 
 **Cause**: During execution, a stop request reaches waiting code immediately,
 but a call already running in a child process is not interrupted. Site Ops
@@ -611,12 +620,12 @@ waits for it rather than abandoning scratch files and observed outcomes.
 
 **Solution**: Wait for the call in flight. The bounds are 60 seconds for one
 deployment state read, 5 minutes for a deployment submission, and 10 minutes
-for a kubectl operation. Pressing Ctrl-C again repeats the same expectation.
+for a kubectl operation. Pressing Ctrl+C again repeats the same expectation.
 An interrupted execution prints its final result and exits `130`. Stopping
 locally does not cancel accepted Azure work, so inspect unconfirmed effects
 before deciding to deploy again.
 
-During preparation or the confirmation prompt, Ctrl-C cancels the command
+During preparation or the confirmation prompt, Ctrl+C cancels the command
 before any operation is submitted and exits `130`. `deploy` reports
 `Deployment cancelled. No operations were submitted.` Local tool cleanup,
 such as stopping a template compilation, can delay the return.
@@ -662,13 +671,13 @@ resource that holds the templates, or copy the complete matching set. See
 
 ### "Failed to establish Arc proxy"
 
-**Cause**: Arc cluster unreachable or Cluster Connect not enabled.
+**Cause**: Arc cluster unreachable or cluster connect not enabled.
 An earlier log line names the cause, as described in the entries below.
 
 **Solution**:
 
 1. Verify cluster is connected: `az connectedk8s show -n <cluster> -g <rg>`
-2. Enable Cluster Connect: `az connectedk8s enable-features -n <cluster> -g <rg> --features cluster-connect`
+2. Enable cluster connect: `az connectedk8s enable-features -n <cluster> -g <rg> --features cluster-connect`
 
 ### "Arc proxy needs the Azure CLI connectedk8s extension"
 
@@ -717,9 +726,9 @@ cluster connect on the cluster, then retry.
 an external process occupied the slot.
 
 **Solution**: Site Ops allocates separate slots for concurrent proxies and
-retries explicit port-in-use failures. If the error persists, stop stale
-manual proxy sessions or wait for the process using the port to finish, then
-retry.
+retries explicit failures when a port is in use. If the error persists, stop
+stale manual proxy sessions or wait for the process using the port to finish,
+then retry.
 
 ## Debug commands
 

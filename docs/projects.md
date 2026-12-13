@@ -84,7 +84,7 @@ Prepare these inputs:
   and independently provisioned trusted root.
 - Your configured Sites in the project directory.
 
-Configured Sites are optional for manifests with typed inputs. You
+Configured Sites are optional for Manifests with typed inputs. You
 can inspect `siteops inputs`, then supply one explicit Site with
 `--input-file`, `--input`, or a complete `--site-file`.
 Resource ID answers on `plan` and `deploy` authorize bounded reads of the
@@ -122,7 +122,7 @@ siteops --project ./factory --trust-policy policy.json --trusted-root trusted-ro
 ```
 
 The workspace pin identifies the whole workspace. Each command still selects
-its manifest by the existing exact name/path rules.
+its Manifest by the existing exact name/path rules.
 
 If a release contains several workspaces, add
 `--release-workspace <path-from-the-release>` to `project pin`.

@@ -19,7 +19,7 @@ from tests.verification_helpers import verified_observation
 from tests.yaml_documents import cached_safe_load
 
 GUIDE = Path(__file__).resolve().parent.parent / "docs" / "install-siteops.md"
-INSTALL_HEADING = "### 1. Install Site Ops and approve the official source\n"
+INSTALL_HEADING = "### 1. Install Site Ops and enroll the official source\n"
 CURL_FLAGS = [
     "-q", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https",
     "--tlsv1.2",
@@ -43,8 +43,8 @@ def test_root_quickstart_connects_install_to_aio_without_hiding_fleet_use():
         "To verify the script before it runs, or to pin a reviewed source commit",
         "https://github.com/cli/cli#installation",
         "Ubuntu 24.04's, are older",
-        "only from a source you approve",
-        "approves the `official` content source for 30 days",
+        "only from a source you enroll",
+        "enrolls the `official` content source for 30 days",
         "can renew with `siteops source enroll official`",
         "signed by the publisher's release workflow from its main branch",
         "runs it before anything is authenticated",

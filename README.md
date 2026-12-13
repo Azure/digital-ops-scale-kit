@@ -46,20 +46,25 @@ logic separate from the configuration of each environment.
 ## Quick start
 
 Install Azure IoT Operations on one cluster connected to Azure Arc. You need
-no repository clone, saved Site or project pin.
+no repository clone, configured Site or project pin.
 
 Before you start, have:
 
 - A cluster connected to Azure Arc, and its full resource ID.
-- Azure CLI 2.70 or newer, signed in with permission to deploy to that
-  cluster's resource group.
-- GitHub CLI 2.95 or newer from its
+- Azure CLI 2.70 or newer, signed in to an account with Contributor and Role
+  Based Access Control Administrator on that cluster's resource group, or
+  Owner. [Assign Azure roles](docs/ci-cd-setup.md#3-assign-azure-roles) shows
+  the condition that limits the second role to the roles the content assigns.
+  With v1.0.0b7, use the role setup in
+  [that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles),
+  because its `aio-install` also assigns Contributor on the schema registry.
+- GitHub CLI 2.95 or a later 2.x release from its
   [installation page](https://github.com/cli/cli#installation). Some
   distribution packages, such as Ubuntu 24.04's, are older. Site Ops uses it
   without a login to verify published content.
 - `curl`, on Linux.
 
-### 1. Install Site Ops and approve the official source
+### 1. Install Site Ops and enroll the official source
 
 This quickstart uses the recommended release,
 [v1.0.0b7](https://github.com/Azure/digital-ops-scale-kit/releases/tag/v1.0.0b7),
@@ -100,9 +105,9 @@ if ($LASTEXITCODE -eq 0) {
 
 The installer checks prerequisites, verifies that the engine was built and
 signed by the publisher's release workflow from its main branch, installs
-with your consent and approves the `official` content source for 30 days.
-Site Ops deploys published content only from a source you approve, which you
-can renew with `siteops source enroll official`.
+with your consent and enrolls the `official` content source for 30 days.
+On this route, Site Ops deploys published content only from a source you
+enroll, which you can renew with `siteops source enroll official`.
 
 The short command downloads the script over HTTPS and runs it before anything
 is authenticated. It binds the requested tag through that release's download
@@ -130,7 +135,8 @@ plan and asks before it changes anything. Pass `--yes` for unattended runs
 such as CI. Deployment can incur charges. When it finishes,
 [check the result](docs/guided-inputs.md#check-the-result).
 
-To install Secret Sync as well, add `--input enableSecretSync=true`. To add
+To install Secret Sync as well, on a cluster with the OIDC issuer and
+workload identity enabled, add `--input enableSecretSync=true`. To add
 it to an instance that already runs AIO, use the
 [standalone Secret Sync route](docs/guided-inputs.md#enable-secret-sync-on-an-existing-instance).
 [Guided inputs](docs/guided-inputs.md) covers optional names, answer files
@@ -147,10 +153,12 @@ siteops --approved-source official --project ./factory plan aio-install -l name=
 ```
 
 Confirm that the selector excludes clusters that already run AIO, because
-reapplying `aio-install` can overwrite their settings. See
-[project Sites](docs/projects.md), [fleet targeting](docs/targeting.md) and
-the [local checkout guide](docs/getting-started.md) for fleet workflows and
-content beyond AIO.
+reapplying `aio-install` can overwrite their settings. To move an instance
+to a newer AIO release, follow the
+[AIO upgrade guide](workspaces/iot-operations/manifests/aio-upgrade/README.md).
+See [project Sites](docs/projects.md), [fleet targeting](docs/targeting.md)
+and the [local checkout guide](docs/getting-started.md) for fleet workflows
+and content beyond AIO.
 
 ## Use Site Ops from GitHub Copilot
 
@@ -186,7 +194,7 @@ siteops -w workspaces/iot-operations browse --tag mqtt
 
 Browsing reads descriptions and authored guidance without loading Site values
 or invoking deployment tools. Use the same name with `plan` and `deploy`,
-or select the explicit path shown on the card. See [browse manifests](docs/browse-content.md)
+or select the explicit path shown on the card. See [browse Manifests](docs/browse-content.md)
 for filters, private JSON and the journey from installation to workload.
 
 Use `browse --source` to inspect a source's published index without cloning.

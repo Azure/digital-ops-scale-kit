@@ -1,6 +1,6 @@
 # Browse a published source
 
-Browse a source's published manifest descriptions without cloning its
+Browse a source's published Manifest descriptions without cloning its
 repository. The source must contain a generated Site Ops index.
 Replace `<owner>` and `<repository>` in these examples:
 
@@ -27,7 +27,7 @@ The command resolves one exact commit, then reads that commit's tree and
 immutable index blobs. The source and revision remain visible in plain and
 JSON output. Documentation links point at that same revision.
 
-## Choose a workspace and manifest
+## Choose a workspace and Manifest
 
 A source with one index is selected automatically. If several workspaces
 publish indexes, the command lists their paths within the source and asks for
@@ -42,9 +42,9 @@ Names, paths, filters, category labels and partial visibility follow
 [local browsing](browse-content.md). The source owns categories such as
 `core` and `sample`. They do not establish trust or qualification.
 
-An index can serve a large collection without downloading every manifest.
+An index can serve a large collection without downloading every Manifest.
 Source validation uses a pinned tree and index blobs, not a separate content
-request for every manifest.
+request for every Manifest.
 
 ## Use cached metadata with `browse`
 
@@ -172,7 +172,7 @@ Oversized or truncated responses fail explicitly.
 
 ## Understand what the preview establishes
 
-A current index means its manifest/guidance input identities match the pinned
+A current index means its Manifest/guidance input identities match the pinned
 source. It does not establish package provenance, executable compatibility,
 effective Site inputs, deployment authorization or workload health.
 
@@ -218,7 +218,7 @@ The command writes two generated files:
 
 | File | Audience and purpose |
 |---|---|
-| `siteops-index.json` | Published manifest descriptions. Suitable as input to a separate gallery that only reads them |
+| `siteops-index.json` | Published Manifest descriptions. Suitable as input to a separate gallery that only reads them |
 | `siteops-index.inputs.json` | Input paths private to the source and freshness digests. Keep with the authorized source, not in the gallery |
 
 On POSIX, both generated files allow at most owner read/write access.
@@ -226,7 +226,7 @@ Refreshing preserves existing permissions only within that limit.
 On Windows, files inherit access controls from the workspace directory.
 Protect that directory according to the source's access requirements.
 
-The public index is built from an allowlist. It excludes the raw manifest
+The public index is built from an allowlist. It excludes the raw Manifest
 description, selectors, named Sites, absolute workspace paths, diagnostics
 and source pointers. It contains no effective input values. Unclassified
 candidates are omitted rather than silently promoted to published choices.
@@ -267,7 +267,7 @@ public index and separately reviewed presentation assets.
 
 ## Boundaries
 
-The GitHub adapter reads GitHub.com. The common index, manifest description
+The GitHub adapter reads GitHub.com. The common index, Manifest description
 model, filtering and rendering do not require GitHub fields, so another
 artifact source or Git host can supply the same model through its own
 identity and authorization boundary.
