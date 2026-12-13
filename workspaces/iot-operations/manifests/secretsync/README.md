@@ -49,17 +49,19 @@ instance's Secret Sync configuration. Review the
 [Secret Sync reference](../../../../docs/secret-sync.md) for settings that
 cover an existing vault, permissions and object preservation.
 
-Enablement deploys resources and writes the Key Vault role assignments
-(`Microsoft.Authorization/roleAssignments/write`), so the deployment identity
-needs Contributor and Role Based Access Control Administrator at the
-deployment scope, with a condition that allows only the roles the content
-assigns. Owner also works. With `skipRoleAssignments: true`, enablement
-writes no role assignments and Contributor is enough.
+The deployment identity needs Contributor at the deployment scope.
+Enablement also assigns Key Vault Secrets User and Key Vault Reader to its
+managed identity on the vault (`Microsoft.Authorization/roleAssignments/write`),
+so the identity needs Role Based Access Control Administrator with a
+condition that allows only those two roles: at the vault for an existing
+vault, or at the Site's resource group when enablement creates the vault.
+For an existing vault in another resource group, a nested deployment there
+writes the assignments, so the identity also needs permission to deploy in
+that resource group. With both roles already granted and
+`skipRoleAssignments: true`, enablement writes no role assignments and needs
+no role assignment rights.
 [Assign Azure roles](../../../../docs/ci-cd-setup.md#3-assign-azure-roles)
-lists the roles and the condition. Enablement assigns the Key Vault roles
-from the vault's resource group, so an existing vault in another resource
-group needs Contributor and the same constrained role there too. Otherwise
-assign the two Key Vault roles yourself and set `skipRoleAssignments: true`.
+shows the condition.
 Resource creation can incur Azure charges. Planning does not establish
 effective authorization or cluster readiness.
 

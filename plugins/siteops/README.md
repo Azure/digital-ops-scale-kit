@@ -58,14 +58,14 @@ does not roll back or delete resources after a failure.
 
 - An existing Kubernetes cluster connected to Azure Arc, with no AIO
   instance in its resource group yet.
-- Permission to deploy to that resource group. The deployment identity needs
-  Contributor and Role Based Access Control Administrator at the deployment
-  scope, with a condition that allows only the roles the content assigns.
-  Owner also works.
+- Permission to install AIO in that resource group. The deployment identity
+  needs Contributor there, and Role Based Access Control Administrator with a
+  condition that allows only the roles `aio-install` writes.
   [Assign Azure roles](../../docs/ci-cd-setup.md#3-assign-azure-roles) lists
-  the roles and the condition. With v1.0.0b7, use the role setup in
-  [that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles),
-  because its `aio-install` also assigns Contributor on the schema registry.
+  the roles and the condition. With v1.0.0b7, `aio-install` assigns
+  Contributor to the AIO extension on the schema registry instead of Azure
+  Device Registry Administrator, so the condition allows Contributor's ID in
+  its place.
 - Azure CLI 2.70 or newer, signed in with `az login`.
 - GitHub CLI 2.95 or a later 2.x release, without a login. Site Ops uses it
   to verify published content.

@@ -54,13 +54,12 @@ Before you start, have:
 - Azure CLI 2.70 or newer, signed in to an account that can install AIO in
   that cluster's resource group. `aio-install` deploys resources and writes
   role assignments (`Microsoft.Authorization/roleAssignments/write`), so the
-  account needs Contributor and Role Based Access Control Administrator
-  there, or Owner. [Assign Azure roles](docs/ci-cd-setup.md#3-assign-azure-roles)
-  shows the condition that limits the second role to the roles the content
-  assigns.
-  With v1.0.0b7, use the role setup in
-  [that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles),
-  because its `aio-install` also assigns Contributor on the schema registry.
+  account needs Contributor there, and Role Based Access Control
+  Administrator with a condition that allows only the roles it writes.
+  [Assign Azure roles](docs/ci-cd-setup.md#3-assign-azure-roles) shows the
+  condition. With v1.0.0b7, `aio-install` assigns Contributor to the AIO
+  extension on the schema registry instead of Azure Device Registry
+  Administrator, so the condition allows Contributor's ID in its place.
 - GitHub CLI 2.95 or a later 2.x release from its
   [installation page](https://github.com/cli/cli#installation). Some
   distribution packages, such as Ubuntu 24.04's, are older. Site Ops uses it

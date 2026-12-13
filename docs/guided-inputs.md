@@ -24,15 +24,16 @@ Azure or confirm deployment.
 
 The deployment identity needs Contributor at the deployment scope, usually
 the Site's resource group. `aio-upgrade` needs only that, because it creates
-no role assignments. Installing AIO with `aio-install` and enabling Secret
-Sync also write role assignments
-(`Microsoft.Authorization/roleAssignments/write`), so for those the identity
-also needs Role Based Access Control Administrator at that scope, with a
-condition that allows only the roles the content assigns, or Owner.
-[Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists the roles
-and the condition. With v1.0.0b7, use the role setup in
-[that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles),
-because its `aio-install` also assigns Contributor on the schema registry.
+no role assignments. Installing AIO with `aio-install` writes role
+assignments (`Microsoft.Authorization/roleAssignments/write`) on the schema
+registry, and enabling Secret Sync writes them on the Key Vault, so for
+those the identity also needs Role Based Access Control Administrator with a
+condition that allows only the roles that operation writes.
+[Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists the roles,
+where each is written, the condition and the settings that leave a grant to
+you. With v1.0.0b7, `aio-install` assigns Contributor to the AIO extension
+on the schema registry instead of Azure Device Registry Administrator, so the
+condition allows Contributor's ID in its place.
 
 Existing local `-w` workspaces and configured Sites remain supported. There
 is no required migration to a project pin or typed answers. Use
