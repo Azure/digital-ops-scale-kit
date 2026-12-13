@@ -13,9 +13,11 @@ that operators manage.
 
 ## Before you start
 
-The deployment identity needs Contributor and Role Based Access Control
-Administrator at the deployment scope, with a condition that allows only the
-roles the content assigns. Owner also works. See
+`aio-install` deploys resources and writes role assignments
+(`Microsoft.Authorization/roleAssignments/write`), so the deployment identity
+needs Contributor and Role Based Access Control Administrator at the
+deployment scope, with a condition that allows only the roles the content
+assigns. Owner also works. See
 [Assign Azure roles](../../../../docs/ci-cd-setup.md#3-assign-azure-roles)
 and [schema registry role](#schema-registry-role).
 

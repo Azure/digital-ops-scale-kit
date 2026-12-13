@@ -22,9 +22,13 @@ Independent `--trust-policy` and `--trusted-root` files can select a
 source repository directly instead. Enrolling a source does not sign in to
 Azure or confirm deployment.
 
-The deployment identity needs Contributor and Role Based Access Control
-Administrator at the deployment scope, with a condition that allows only the
-roles the content assigns. Owner also works.
+The deployment identity needs Contributor at the deployment scope, usually
+the Site's resource group. `aio-upgrade` needs only that, because it creates
+no role assignments. Installing AIO with `aio-install` and enabling Secret
+Sync also write role assignments
+(`Microsoft.Authorization/roleAssignments/write`), so for those the identity
+also needs Role Based Access Control Administrator at that scope, with a
+condition that allows only the roles the content assigns, or Owner.
 [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists the roles
 and the condition. With v1.0.0b7, use the role setup in
 [that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles),

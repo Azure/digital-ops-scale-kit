@@ -561,13 +561,21 @@ with the default plain output.
 
 ### "AuthorizationFailed"
 
-**Cause**: The identity signed in to Azure CLI lacks a role the step needs,
-or a role assignment falls outside the condition on Role Based Access
-Control Administrator.
+**Cause**: The identity signed in to Azure CLI may not perform the action
+that the error names at the scope it names. Local output and the Azure
+activity log show both.
 
-**Solution**: The deployment identity needs Contributor and Role Based Access
-Control Administrator at the deployment scope, with a condition that allows
-only the roles the content assigns. Owner also works.
+**Solution**: Grant the role that the denied action needs, at that scope:
+
+- `Microsoft.Authorization/roleAssignments/write`: the operation assigns
+  roles, as `aio-install`, Secret Sync enablement and the OPC UA solution
+  sample do. Grant Role Based Access Control Administrator with a condition
+  that allows only the roles the content assigns, or Owner. A role outside
+  the condition is denied the same way.
+- Another action, such as a resource write or read: grant Contributor.
+  `aio-upgrade` needs only Contributor, because it creates no role
+  assignments.
+
 [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists the roles
 and the condition. With v1.0.0b7, use the role setup in
 [that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles),

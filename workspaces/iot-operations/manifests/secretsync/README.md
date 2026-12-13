@@ -49,9 +49,12 @@ instance's Secret Sync configuration. Review the
 [Secret Sync reference](../../../../docs/secret-sync.md) for settings that
 cover an existing vault, permissions and object preservation.
 
-The deployment identity needs Contributor and Role Based Access Control
-Administrator at the deployment scope, with a condition that allows only the
-roles the content assigns. Owner also works.
+Enablement deploys resources and writes the Key Vault role assignments
+(`Microsoft.Authorization/roleAssignments/write`), so the deployment identity
+needs Contributor and Role Based Access Control Administrator at the
+deployment scope, with a condition that allows only the roles the content
+assigns. Owner also works. With `skipRoleAssignments: true`, enablement
+writes no role assignments and Contributor is enough.
 [Assign Azure roles](../../../../docs/ci-cd-setup.md#3-assign-azure-roles)
 lists the roles and the condition. Enablement assigns the Key Vault roles
 from the vault's resource group, so an existing vault in another resource

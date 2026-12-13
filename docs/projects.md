@@ -258,9 +258,9 @@ read times out. Renew with a custom policy instead: fetch the trusted root on
 a connected machine, carry it in, check its digest, and enroll it with a
 policy for the official publisher. These steps use a Linux shell.
 
-On a connected machine with GitHub CLI 2.95 or newer, save the current
-trusted root and print its SHA-256. The block prints a digest only when
-GitHub CLI succeeds:
+On a connected machine with GitHub CLI 2.95 or a later 2.x release, save the
+current trusted root and print its SHA-256. The block prints a digest only
+when GitHub CLI succeeds:
 
 ```bash
 (

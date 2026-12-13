@@ -51,10 +51,13 @@ no repository clone, configured Site or project pin.
 Before you start, have:
 
 - A cluster connected to Azure Arc, and its full resource ID.
-- Azure CLI 2.70 or newer, signed in to an account with Contributor and Role
-  Based Access Control Administrator on that cluster's resource group, or
-  Owner. [Assign Azure roles](docs/ci-cd-setup.md#3-assign-azure-roles) shows
-  the condition that limits the second role to the roles the content assigns.
+- Azure CLI 2.70 or newer, signed in to an account that can install AIO in
+  that cluster's resource group. `aio-install` deploys resources and writes
+  role assignments (`Microsoft.Authorization/roleAssignments/write`), so the
+  account needs Contributor and Role Based Access Control Administrator
+  there, or Owner. [Assign Azure roles](docs/ci-cd-setup.md#3-assign-azure-roles)
+  shows the condition that limits the second role to the roles the content
+  assigns.
   With v1.0.0b7, use the role setup in
   [that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles),
   because its `aio-install` also assigns Contributor on the schema registry.
