@@ -14,10 +14,13 @@ that operators manage.
 ## Before you start
 
 `aio-install` deploys resources and writes role assignments
-(`Microsoft.Authorization/roleAssignments/write`), so the deployment identity
-needs Contributor and Role Based Access Control Administrator at the
-deployment scope, with a condition that allows only the roles the content
-assigns. Owner also works. See
+(`Microsoft.Authorization/roleAssignments/write`) on the schema registry and
+its storage container, so the deployment identity needs Contributor at the
+deployment scope, and Role Based Access Control Administrator with a
+condition that allows only the roles `aio-install` writes. With
+`enableSecretSync`, it also writes the two Key Vault roles on the vault.
+Delegate those at the vault for an existing vault, which also needs
+permission to deploy in its resource group when that is another one. See
 [Assign Azure roles](../../../../docs/ci-cd-setup.md#3-assign-azure-roles)
 and [schema registry role](#schema-registry-role).
 

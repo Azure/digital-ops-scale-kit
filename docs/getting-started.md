@@ -25,11 +25,11 @@ You need:
 - Azure CLI available as `az`.
 - An existing resource group and a Kubernetes cluster connected to Azure Arc that meet
   [Azure IoT Operations requirements](https://learn.microsoft.com/azure/iot-operations/).
-- Permission to deploy. The deployment identity needs Contributor and Role
-  Based Access Control Administrator at the deployment scope, with a
-  condition that allows only the roles the content assigns. Owner also works.
-  [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists the roles
-  and the condition.
+- Permission to deploy: Contributor at the deployment scope. Content that
+  writes role assignments, such as `aio-install`, also needs Role Based
+  Access Control Administrator with a condition that allows only the roles
+  it writes. [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists
+  the roles and the condition.
 
 Deployment creates or updates resources and can incur Azure charges. Choose a
 subscription and cluster you are authorized to use and keep track of the resources you create

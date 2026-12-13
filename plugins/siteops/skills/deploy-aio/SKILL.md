@@ -75,10 +75,21 @@ skill and continue after it succeeds. Site Ops needs GitHub CLI 2.95 or a
 later 2.x release, without a login, to verify published content. If Azure CLI
 reports no account, ask the user to run `az login` themselves.
 
-Installing AIO creates role assignments. The deployment identity, here the
-identity signed in to Azure CLI, needs Contributor at the deployment scope,
-the cluster's resource group, and Role Based Access Control Administrator
-there with a condition that allows only the roles the content assigns.
+Installation and Secret Sync enablement create role assignments. The
+deployment identity, here the identity signed in to Azure CLI, needs
+Contributor at the deployment scope, the cluster's resource group, and Role
+Based Access Control Administrator with a condition that allows only the
+roles the chosen operation writes:
+
+- `aio-install` writes Storage Blob Data Contributor on the schema
+  registry's storage container and Azure Device Registry Administrator on
+  the schema registry. Delegate those at the cluster's resource group.
+- Secret Sync enablement, with `enableSecretSync=true` or in standalone
+  `secretsync`, writes Key Vault Secrets User and Key Vault Reader on the
+  vault. Delegate those two at the cluster's resource group when Secret Sync
+  creates the vault, or at the vault for `existingVault`. A vault in another
+  resource group also needs permission to deploy in that resource group.
+
 Mention this once, with a link to
 [Assign Azure roles](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/ci-cd-setup.md#3-assign-azure-roles),
 which lists the roles and the condition. With v1.0.0b7, also say that its
