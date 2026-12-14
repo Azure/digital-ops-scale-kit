@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from siteops import __version__, process_supervision
-from siteops.diagnostics import ProviderFailure
+from siteops.arm_resources import _ERROR_TEXT
+from siteops.diagnostics import REGISTRY, ProviderFailure
 from siteops.orchestrator import Orchestrator
 from siteops.planning import OperationIdentity, OperationKind, PlanProjection, TargetKind
 from siteops.reporting import render_plain_run, serialize_run_json
@@ -92,7 +93,52 @@ def test_the_diagnostic_guide_quotes_the_sigchld_refusal_as_a_deployment_step_re
     assert f"`{process_supervision._sigchld_refusal('Azure CLI')}`" in guide
 
 
-@pytest.mark.parametrize("name", ["run-output.md", "plan-output.md", "ci-cd-setup.md", "migrating.md"])
+_PROXY_GUIDE = "https://learn.microsoft.com/cli/azure/use-azure-cli-successfully-troubleshooting#work-behind-a-proxy"
+
+
+def _flat(text):
+    return " ".join(text.replace("`", "").split()).lower()
+
+
+def _guide_entry(code):
+    """The paragraph under `## inputs.resource.<code>` and any headings that share it."""
+    text = (DOCS / "diagnostics.md").read_text(encoding="utf-8")
+    after = text.split(f"\n## inputs.resource.{code}\n", 1)[1]
+    return re.sub(r"\A(?:## [^\n]*\n)*\n", "", after).split("\n## ", 1)[0]
+
+
+def _table_row(path, code):
+    rows = [line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith(f"| `{code}` |")]
+    assert len(rows) == 1, f"{path.name} needs one `{code}` row"
+    return rows[0]
+
+
+@pytest.mark.parametrize(("code", "remedies"), [
+    ("timeout", ["If Azure is throttling reads, wait a few minutes before you retry"]),
+    ("throttled", ["Wait a few minutes, then run the command again"]),
+    ("server-error", ["Run the command again later"]),
+    ("tls-verification-disabled", [
+        "for any nonempty value, including 0 and false",
+        "a CA bundle that also holds the proxy's certificate",
+        _PROXY_GUIDE,
+    ]),
+])
+def test_a_read_failure_gives_one_remedy_on_every_surface(code, remedies):
+    surfaces = {
+        "the read's message": _ERROR_TEXT[code.upper().replace("-", "_")],
+        "the registry guidance": REGISTRY[f"inputs.resource.{code}"].guidance,
+        "the diagnostic guide": _guide_entry(code),
+        "the troubleshooting table": _table_row(DOCS / "troubleshooting.md", code),
+        "the plugin table": _table_row(
+            ROOT / "plugins" / "siteops" / "skills" / "troubleshoot-siteops" / "references" / "errors.md", code,
+        ),
+    }
+    for remedy in remedies:
+        missing = [name for name, text in surfaces.items() if _flat(remedy) not in _flat(text)]
+        assert not missing, f"{remedy!r} is missing from {missing}"
+
+
+@pytest.mark.parametrize("name", ["run-output.md", "plan-output.md", "ci-cd-setup.md", "migrating.md", "guided-inputs.md"])
 def test_diagnostic_guide_links_resolve_to_permanent_entries(name):
     text = (DOCS / name).read_text(encoding="utf-8")
     links = re.findall(r"\[[^\]]+\]\((diagnostics\.md(?:#[^\)]+)?)\)", text)

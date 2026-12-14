@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from siteops.azure_cli_errors import SERVER_ERROR_CODES, THROTTLING_CODES
 from siteops.executor import (
     DEFAULT_WAIT_POLL_AZ_TIMEOUT_SECONDS,
     WAIT_MAX_CONSECUTIVE_ERRORS,
@@ -255,6 +256,10 @@ class TestClassifyAzError:
     )
     def test_classification(self, stderr, expected):
         assert _classify_az_error(stderr) == expected
+
+    @pytest.mark.parametrize("code", [*THROTTLING_CODES, *SERVER_ERROR_CODES])
+    def test_every_code_a_read_reports_as_throttling_or_a_server_fault_is_transient(self, code):
+        assert _classify_az_error(f"ERROR: ({code}) Synthetic message.") == "transient"
 
 
 # ---------------------------------------------------------------------------

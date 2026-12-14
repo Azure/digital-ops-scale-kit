@@ -395,7 +395,10 @@ after `inputs.resource.` names the reason, and the message ends with its fix.
 | `subscription-missing` | Run `az account list`, or sign in with an account that can access the subscription. |
 | `forbidden` | Ask for a role that grants read access to the resource, such as Reader. |
 | `not-found` | Check the resource ID. |
-| `timeout` | Azure CLI did not answer within one minute. Check network access to Azure. |
+| `timeout` | Azure CLI did not answer within one minute. Check network access to Azure, then retry. If Azure is throttling reads, wait a few minutes before you retry. |
+| `throttled` | Azure throttled the read. Wait a few minutes, then run the command again. |
+| `server-error` | Azure reported a server error. Run the command again later. |
+| `tls-verification-disabled` | Unset `AZURE_CLI_DISABLE_CONNECTION_VERIFICATION`, which turns off TLS certificate verification for any nonempty value, including `0` and `false`. Behind a proxy that inspects TLS, set `REQUESTS_CA_BUNDLE` to a CA bundle that also holds the proxy's certificate, as [Work behind a proxy](https://learn.microsoft.com/cli/azure/use-azure-cli-successfully-troubleshooting#work-behind-a-proxy) describes. |
 
 **Solution**: Nothing was planned or deployed. Apply the fix, then rerun the
 same command.

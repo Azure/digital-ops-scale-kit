@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from siteops import process_supervision
+from siteops.azure_cli_errors import SERVER_ERROR_CODES, THROTTLING_CODES
 from siteops.diagnostics import (
     ARC_PROXY_EXIT_UNCONFIRMED,
     ARC_PROXY_STOP_FORCED,
@@ -252,9 +253,10 @@ _WAIT_TRANSIENT_ERROR_PATTERN = re.compile(
     r"timed out|\btimeouts?\b|TooManyRequests|status code:\s*429|status code:\s*5\d\d|"
     r"ServerTimeout|ServiceUnavailable|connection (?:reset|aborted|refused)|"
     r"temporarily unavailable|Gateway Time-?out|"
-    # ARM codes for a temporary server fault, a 408 or 5xx response, or throttling.
-    # Each is bounded as a whole word, so an identifier that contains one is not read as it.
-    r"\b(?:InternalServerError|BadGateway|GatewayTimeout|RequestTimeout|SubscriptionRequestsThrottled)\b",
+    # ARM codes for a temporary server fault, a 408 or 5xx response, or throttling, the
+    # same codes a resource read reports. Each is bounded as a whole word, so an
+    # identifier that contains one is not read as it.
+    r"\b(?:" + "|".join((*THROTTLING_CODES, *SERVER_ERROR_CODES, "RequestTimeout")) + r")\b",
     re.IGNORECASE,
 )
 

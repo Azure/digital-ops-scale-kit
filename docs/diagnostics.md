@@ -350,7 +350,6 @@ local codes retain their spelling and fixed recovery guidance.
 ## inputs.resource.unsupported-reference
 ## inputs.resource.unsupported-provider
 ## inputs.resource.tool-missing
-## inputs.resource.timeout
 ## inputs.resource.response-limit
 ## inputs.resource.not-found
 ## inputs.resource.forbidden
@@ -373,6 +372,32 @@ the options that chose the content and Sites and without `--yes`, to repeat the
 read. Validation does not read Azure resources, so
 `inputs.resource.read-required` names that command, or
 `siteops inputs <manifest> --read-resources` to preview the Site.
+
+## inputs.resource.timeout
+
+Azure CLI did not finish the resource read within its time limit. The read
+changed nothing. Check network access to Azure, then retry. If Azure is
+throttling reads, wait a few minutes before you retry, since Azure CLI retries
+a throttled read itself until the time limit.
+
+## inputs.resource.throttled
+## inputs.resource.server-error
+
+Azure throttled the resource read, or reported a server error for it. The read
+changed nothing. For `throttled`, wait a few minutes, then run the command
+again. For `server-error`, run the command again later. Azure CLI retries such
+a read itself, so when the condition persists the read can end as
+`inputs.resource.timeout` instead.
+
+## inputs.resource.tls-verification-disabled
+
+A resource read needs Azure CLI's TLS certificate verification, which
+`AZURE_CLI_DISABLE_CONNECTION_VERIFICATION` turns off for any nonempty value,
+including `0` and `false`, so the read did not start. Unset the variable.
+Behind a proxy that inspects TLS, set `REQUESTS_CA_BUNDLE` to a CA bundle that
+also holds the proxy's certificate, as
+[Work behind a proxy](https://learn.microsoft.com/cli/azure/use-azure-cli-successfully-troubleshooting#work-behind-a-proxy)
+describes.
 
 ## Content source diagnostics
 

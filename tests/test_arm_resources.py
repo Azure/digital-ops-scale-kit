@@ -3,8 +3,11 @@
 import ctypes
 import io
 import json
+import math
 import os
+import random
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -13,7 +16,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from siteops import __version__, arm_resources, arm_resources_azure_cli, process_supervision
+from siteops import (
+    __version__,
+    arm_resources,
+    arm_resources_azure_cli,
+    azure_cli_errors,
+    diagnostics,
+    process_supervision,
+)
 from siteops.arm_resources import (
     ArmResourceError,
     ArmResourceObservation,
@@ -250,6 +260,7 @@ class _ProductionOptions:
 
 class FakeProcess:
     def __init__(self, stdout=b"", stderr=b"", returncode=0, running=False):
+        self.stdin = None
         self.stdout = io.BytesIO(stdout)
         self.stderr = io.BytesIO(stderr)
         self.returncode = returncode
@@ -921,6 +932,7 @@ def test_interrupted_read_stops_child_tree_and_returns_safe_cancelled(
 
 def test_windows_job_stops_suspended_launcher_if_assignment_fails():
     job = object.__new__(process_supervision.WindowsJob)
+    job._members = []
 
     class EmptyJob:
         def WaitForSingleObject(self, _handle, _timeout):
@@ -941,8 +953,19 @@ def _set_fake_active_process_count(buffer, size, count):
     ctypes.cast(buffer, ctypes.POINTER(ctypes.c_uint32))[10] = count
 
 
+def _answer_fake_job_query(info_class, buffer, size, active):
+    """Answer a stop's job queries: the accounting with `active` processes, or an empty process list."""
+    if info_class == 3:
+        ctypes.memset(buffer, 0, size)
+        return True
+    assert info_class == 1
+    _set_fake_active_process_count(buffer, size, active)
+    return True
+
+
 def test_windows_job_accounting_waits_for_children_after_launcher_exits():
     job = object.__new__(process_supervision.WindowsJob)
+    job._members = []
     process = FakeProcess(returncode=0)
 
     class AccountingKernel:
@@ -966,6 +989,7 @@ def test_windows_job_accounting_waits_for_children_after_launcher_exits():
 
 def test_windows_job_accounting_failure_cannot_claim_completion():
     job = object.__new__(process_supervision.WindowsJob)
+    job._members = []
 
     class FailingKernel:
         def QueryInformationJobObject(self, _handle, _info_class, _buffer, _size, _returned):
@@ -979,6 +1003,7 @@ def test_windows_job_accounting_failure_cannot_claim_completion():
 
 def test_windows_job_terminates_assigned_tree_before_failure_returns():
     job = object.__new__(process_supervision.WindowsJob)
+    job._members = []
     process = FakeProcess(running=True)
 
     class RunningJob:
@@ -986,9 +1011,7 @@ def test_windows_job_terminates_assigned_tree_before_failure_returns():
             self.terminated = False
 
         def QueryInformationJobObject(self, _handle, info_class, buffer, size, _returned):
-            assert info_class == 1
-            _set_fake_active_process_count(buffer, size, 0 if self.terminated else 2)
-            return True
+            return _answer_fake_job_query(info_class, buffer, size, 0 if self.terminated else 2)
 
         def WaitForSingleObject(self, _handle, _timeout):
             raise AssertionError("A job handle does not signal on normal exit.")
@@ -1007,18 +1030,17 @@ def test_windows_job_terminates_assigned_tree_before_failure_returns():
 
 def test_windows_job_waits_even_if_termination_call_reports_failure():
     job = object.__new__(process_supervision.WindowsJob)
+    job._members = []
     process = FakeProcess(running=True)
 
     class UncertainJob:
         queries = 0
 
         def QueryInformationJobObject(self, _handle, info_class, buffer, size, _returned):
-            assert info_class == 1
-            self.queries += 1
+            self.queries += info_class == 1
             if self.queries >= 2:
                 process.kill()
-            _set_fake_active_process_count(buffer, size, 0 if process.stopped else 1)
-            return True
+            return _answer_fake_job_query(info_class, buffer, size, 0 if process.stopped else 1)
 
         def WaitForSingleObject(self, _handle, _timeout):
             raise AssertionError("A job handle does not signal on normal exit.")
@@ -1037,6 +1059,7 @@ def test_windows_job_waits_even_if_termination_call_reports_failure():
 def test_windows_job_failed_termination_is_bounded_and_explicit(monkeypatch):
     monkeypatch.setattr(process_supervision, "STOP_SECONDS", 0)
     job = object.__new__(process_supervision.WindowsJob)
+    job._members = []
     process = FakeProcess(running=True)
 
     class UnstoppableJob:
@@ -1044,10 +1067,8 @@ def test_windows_job_failed_termination_is_bounded_and_explicit(monkeypatch):
         termination_attempted = False
 
         def QueryInformationJobObject(self, _handle, info_class, buffer, size, _returned):
-            assert info_class == 1
             self.queried = True
-            _set_fake_active_process_count(buffer, size, 2)
-            return True
+            return _answer_fake_job_query(info_class, buffer, size, 2)
 
         def TerminateJobObject(self, _handle, _exit_code):
             self.termination_attempted = True
@@ -1062,6 +1083,187 @@ def test_windows_job_failed_termination_is_bounded_and_explicit(monkeypatch):
     with pytest.raises(process_supervision.ProcessSupervisionError):
         job.stop(process)
     assert job._kernel.queried and job._kernel.termination_attempted
+
+
+class _MemberJob:
+    """A job kernel that lists `ids`, each of which opens to a handle that has ended unless in `running`.
+
+    `totals` gives the job's count of processes so far for each accounting query, repeating the last.
+    `after` gives the active and total counts for each accounting query once the job is ended, repeating
+    the last. `gone` IDs name no process, `others` name a process outside the job, and `denied` refuse
+    to open.
+    """
+
+    def __init__(
+        self, process, ids, *, totals=(1,), running=(), gone=(), others=(), denied=(), listing=None, after=None,
+    ):
+        self.process, self.ids, self.totals, self.after = process, ids, totals, list(after or ())
+        self.running, self.gone, self.others, self.denied = set(running), set(gone), set(others), set(denied)
+        self.listing = listing or (lambda: None)
+        self.queries = self.lists = 0
+        self.terminated = False
+        self.waited, self.closed, self.timeouts = [], [], []
+
+    def QueryInformationJobObject(self, _handle, info_class, buffer, size, _returned):
+        if info_class == 3:
+            self.lists += 1
+            self.listing()
+            listed = ctypes.cast(buffer, ctypes.POINTER(process_supervision._ProcessIds)).contents
+            listed.assigned = listed.listed = len(self.ids)
+            for index, pid in enumerate(self.ids):
+                listed.ids[index] = pid
+            return True
+        active, total = 0 if self.terminated else 1, self.totals[min(self.queries, len(self.totals) - 1)]
+        if self.terminated and self.after:
+            active, total = self.after.pop(0) if len(self.after) > 1 else self.after[0]
+        _set_fake_active_process_count(buffer, size, active)
+        assert process_supervision.JobAccounting.total_processes.offset == 36
+        ctypes.cast(buffer, ctypes.POINTER(ctypes.c_uint32))[9] = total
+        self.queries += 1
+        return True
+
+    def TerminateJobObject(self, _handle, _exit_code):
+        self.terminated = True
+        self.process.kill()
+        return True
+
+    def OpenProcess(self, _access, _inherit, pid):
+        if pid in self.gone | self.denied:
+            ctypes.set_last_error(87 if pid in self.gone else 5)
+            return 0
+        return 1000 + pid
+
+    def IsProcessInJob(self, handle, _job, member):
+        member._obj.value = handle - 1000 not in self.others
+        return True
+
+    def WaitForSingleObject(self, handle, milliseconds):
+        self.waited.append(handle - 1000)
+        self.timeouts.append(milliseconds)
+        return 0x102 if handle - 1000 in self.running else 0
+
+    def CloseHandle(self, handle):
+        self.closed.append(handle - 1000)
+        return True
+
+
+def _stop_member_job(kernel, process):
+    job = object.__new__(process_supervision.WindowsJob)
+    job._members = []
+    job._kernel, job._handle, job._assigned = kernel, 1, True
+    job.stop(process)
+
+
+def test_windows_stop_waits_for_each_process_its_job_listed():
+    process = FakeProcess(running=True)
+    kernel = _MemberJob(process, [101, 102])
+    _stop_member_job(kernel, process)
+    assert kernel.terminated and kernel.waited == [101, 102] and sorted(kernel.closed) == [101, 102]
+
+
+def test_windows_stop_cannot_confirm_a_listed_process_that_does_not_end(monkeypatch):
+    monkeypatch.setattr(process_supervision, "STOP_SECONDS", 0)
+    process = FakeProcess(running=True)
+    kernel = _MemberJob(process, [101], running={101})
+    with pytest.raises(process_supervision.ProcessSupervisionError):
+        _stop_member_job(kernel, process)
+    assert kernel.waited == [101] and kernel.closed == [101]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows error codes")
+def test_windows_stop_passes_over_a_listed_process_that_ended():
+    process = FakeProcess(running=True)
+    # 101's ID names no process now, and 102's names one outside the job.
+    kernel = _MemberJob(process, [101, 102, 103], gone={101}, others={102})
+    _stop_member_job(kernel, process)
+    assert kernel.waited == [103] and sorted(kernel.closed) == [102, 103]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows error codes")
+def test_windows_stop_cannot_confirm_a_listed_process_it_cannot_open():
+    process = FakeProcess(running=True)
+    kernel = _MemberJob(process, [101, 102], denied={102})
+    with pytest.raises(process_supervision.ProcessSupervisionError):
+        _stop_member_job(kernel, process)
+    assert kernel.terminated and kernel.waited == [] and kernel.closed == [101]
+
+
+def test_windows_stop_lists_again_when_a_process_joins_while_it_lists():
+    process = FakeProcess(running=True)
+    # The count moves from 2 to 3 during the first list, then holds.
+    kernel = _MemberJob(process, [101], totals=(2, 2, 3, 3))
+    _stop_member_job(kernel, process)
+    assert kernel.lists == 2 and kernel.waited == [101] and kernel.closed == [101, 101]
+
+
+@pytest.mark.parametrize("ends", [True, False], ids=["ended", "still-running"])
+def test_windows_stop_charges_its_list_to_its_one_deadline(monkeypatch, ends):
+    clock = SimpleNamespace(now=100.0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda seconds: setattr(clock, "now", clock.now + seconds)
+    monkeypatch.setattr(process_supervision, "time", clock)
+    process = FakeProcess(running=True)
+
+    def slow_list():
+        # The list alone takes longer than the whole stop may.
+        clock.now += process_supervision.STOP_SECONDS + 0.25
+
+    kernel = _MemberJob(process, [101], running=() if ends else {101}, listing=slow_list)
+    if ends:
+        _stop_member_job(kernel, process)
+    else:
+        with pytest.raises(process_supervision.ProcessSupervisionError):
+            _stop_member_job(kernel, process)
+    # The job was still ended, then checked once without waiting.
+    assert kernel.terminated and kernel.timeouts == [0]
+    assert clock.now == pytest.approx(100.0 + process_supervision.STOP_SECONDS + 0.25)
+
+
+def test_windows_stop_cannot_confirm_a_process_that_joined_while_the_job_ended():
+    process = FakeProcess(running=True)
+    # After the termination, one process is still ending, and one more joins and ends before the job is done.
+    kernel = _MemberJob(process, [101], totals=(2,), after=[(1, 2), (0, 3)])
+    with pytest.raises(process_supervision.ProcessSupervisionError):
+        _stop_member_job(kernel, process)
+    assert kernel.waited == [101] and kernel.closed == [101]
+
+
+def test_windows_stop_closes_what_it_opened_when_interrupted_after_its_list():
+    process = FakeProcess(running=True)
+    kernel = _MemberJob(process, [101])
+    stop = process_supervision.WindowsJob.stop.__code__
+
+    def interrupt(frame, event, _arg):
+        # An interrupt at the stop's first line once it holds the handles it opened.
+        if event == "line" and frame.f_locals.get("members"):
+            raise KeyboardInterrupt
+        return interrupt
+
+    previous = sys.gettrace()
+    sys.settrace(lambda frame, _event, _arg: interrupt if frame.f_code is stop else None)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _stop_member_job(kernel, process)
+    finally:
+        sys.settrace(previous)
+    assert kernel.closed == [101]
+
+
+def test_windows_stop_waits_for_its_list_before_it_reports_a_failed_query():
+    process = FakeProcess(running=True)
+    kernel = _MemberJob(process, [101], totals=(2,), after=[(0, 3)])
+    with pytest.raises(process_supervision.ProcessSupervisionError):
+        _stop_member_job(kernel, process)
+    assert kernel.waited == [101]
+
+
+def test_windows_stop_cannot_confirm_a_process_that_joined_after_its_list():
+    process = FakeProcess(running=True)
+    # The count holds during the list and moves before the termination is checked.
+    kernel = _MemberJob(process, [101], totals=(2, 2, 2, 3))
+    with pytest.raises(process_supervision.ProcessSupervisionError):
+        _stop_member_job(kernel, process)
+    assert kernel.terminated and kernel.closed == [101]
 
 
 def test_posix_group_stops_only_the_selected_process_group(monkeypatch):
@@ -1149,6 +1351,9 @@ class FakeFutureArmReader:
         )
         validate_arm_observation(ref, observation)
         return observation
+
+    def list_children(self, request, *, deadline, stop_requested=None, verified_parent=None):
+        raise ArmResourceError("UNSUPPORTED_PROVIDER")
 
 
 def test_cli_and_future_provider_use_identical_reference_projection(controlled_process):
@@ -1487,6 +1692,9 @@ def test_selected_provider_is_explicit_and_fake_reader_is_interchangeable(monkey
                 {fact: False for fact in facts},
             )
 
+        def list_children(self, request, *, deadline, stop_requested=None, verified_parent=None):
+            raise ArmResourceError("UNSUPPORTED_PROVIDER")
+
     monkeypatch.setitem(arm_resources._READERS, "fake", FakeReader)
     fake = new_arm_reader("fake")
     assert isinstance(fake, ArmResourceReader)
@@ -1501,3 +1709,1120 @@ def test_selected_provider_is_explicit_and_fake_reader_is_interchangeable(monkey
         observed = fake.read(ref, facts=frozenset({"connectedClusters.oidcIssuerAvailable"}))
         validate_arm_observation(ref, observed)
         assert not observed.facts["connectedClusters.oidcIssuerAvailable"]
+
+
+# Lists of a parent's children through `az rest`.
+
+CLUSTER_API = "2026-05-01"
+EXTENSION_TYPE = "Microsoft.KubernetesConfiguration/extensions"
+EXTENSIONS = f"{RESOURCE_ID}/providers/{EXTENSION_TYPE}"
+ORIGIN = "https://management.azure.com"
+CLUSTER_PAYLOAD = f"{RESOURCE_ID}?api-version={CLUSTER_API}".encode()
+FIRST_PAGE = f"{EXTENSIONS}?api-version=2023-05-01".encode()
+REST = ["rest", "--method", "get", "--url", "@-", "--output", "json", "--only-show-errors"]
+CLOUD = ["cloud", "show", "--output", "json", "--only-show-errors"]
+_ABSENT = object()
+
+
+def cluster_request(resource_id=RESOURCE_ID):
+    return arm_resources.ListRequest(
+        arm_resources.ARC_CLUSTER_EXTENSIONS,
+        parse_arm_resource_id(resource_id, expected_type=TYPE, api_version=CLUSTER_API),
+    )
+
+
+def cluster(**changes):
+    return {"id": RESOURCE_ID, "type": TYPE, "name": "cluster-1", "location": "eastus", **changes}
+
+
+def extension(child_name, extension_type="microsoft.iotoperations", **changes):
+    child = {
+        "id": f"{EXTENSIONS}/{child_name}",
+        "name": child_name,
+        "type": EXTENSION_TYPE,
+        "properties": {
+            "extensionType": extension_type,
+            "version": None,
+            "currentVersion": "1.4.112",
+            "releaseTrain": "stable",
+            "provisioningState": "Succeeded",
+            "configurationSettings": {"private": ISSUER},
+        },
+    }
+    child.update(changes)
+    return child
+
+
+def page(*children, next_link=_ABSENT):
+    document = {"value": list(children)}
+    if next_link is not _ABSENT:
+        document["nextLink"] = next_link
+    return document
+
+
+def next_link(token, *, origin=ORIGIN, path=EXTENSIONS, query=None):
+    return f"{origin}{path}?" + (query or f"api-version=2023-05-01&$skiptoken={token}")
+
+
+def link_payload(link):
+    return link[len(ORIGIN):].encode()
+
+
+def cloud(resource_manager=ORIGIN + "/"):
+    return {"name": "AzureCloud", "endpoints": {"resourceManager": resource_manager}}
+
+
+class ScriptedAzureCli:
+    """Answers each `az` call by its request: `cloud` for the cloud lookup, else its stdin payload.
+
+    Each answer is a JSON document, a `(returncode, stdout, stderr)` tuple, an
+    exception to raise or a callable run at the call. The fake clock moves
+    `elapsed` seconds per call.
+    """
+
+    def __init__(self, monkeypatch, tmp_path):
+        self.tool = str(tmp_path / ("az.cmd" if os.name == "nt" else "az"))
+        self.routes, self.calls = {}, []
+        self.now, self.elapsed = 1000.0, 0.5
+        self.environment = {"PATH": "unchanged"}
+        self._lock = threading.Lock()
+        monkeypatch.setattr(
+            arm_resources_azure_cli, "resolve_tool_from_path", lambda name: self.tool if name == "az" else None,
+        )
+        monkeypatch.setattr(arm_resources_azure_cli, "_run_az", self.run)
+        monkeypatch.setattr(arm_resources_azure_cli, "azure_cli_environment", lambda: dict(self.environment))
+        monkeypatch.setattr(arm_resources_azure_cli, "time", self)
+
+    def monotonic(self):
+        return self.now
+
+    def answer(self, key, *answers):
+        self.routes.setdefault(key, []).extend(answers)
+        return self
+
+    def run(self, argv, *, timeout=None, input=None, stdout_limit=None, environment=None):
+        key = "cloud" if argv[1:] == CLOUD else input
+        with self._lock:
+            self.calls.append(SimpleNamespace(
+                argv=argv, key=key, timeout=timeout, input=input, stdout_limit=stdout_limit,
+                environment=environment, at=self.now,
+            ))
+            answer = self.routes[key].pop(0)
+            self.now += self.elapsed
+        if callable(answer):
+            answer = answer()
+        if isinstance(answer, BaseException):
+            raise answer
+        if isinstance(answer, tuple):
+            return answer
+        return 0, json.dumps(answer).encode(), b""
+
+    def keys(self):
+        return [call.key for call in self.calls]
+
+
+@pytest.fixture
+def azure_cli(monkeypatch, tmp_path):
+    return ScriptedAzureCli(monkeypatch, tmp_path)
+
+
+def list_extensions(reader=None, request=None, **options):
+    reader = reader or arm_resources_azure_cli.AzureCliArmReader()
+    return reader.list_children(request or cluster_request(), deadline=options.pop("deadline", None), **options)
+
+
+def test_a_list_reads_the_cluster_then_follows_every_page_on_stdin(azure_cli):
+    second = next_link("page-2")
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster(id=RESOURCE_ID.upper().replace("/SUBSCRIPTIONS", "/subscriptions")))
+    azure_cli.answer(FIRST_PAGE, page(extension("zeta", "Microsoft.Arc.Other"), extension("alpha"), next_link=second))
+    azure_cli.answer("cloud", cloud())
+    azure_cli.answer(link_payload(second), page(extension("Beta", "microsoft.secretsynccontroller"), next_link=None))
+
+    result = list_extensions()
+
+    assert azure_cli.keys() == [CLUSTER_PAYLOAD, FIRST_PAGE, "cloud", link_payload(second)]
+    assert [call.argv for call in azure_cli.calls] == [
+        [azure_cli.tool, *REST], [azure_cli.tool, *REST], [azure_cli.tool, *CLOUD], [azure_cli.tool, *REST],
+    ]
+    # One environment, checked once, reaches every call.
+    assert all(call.environment == azure_cli.environment for call in azure_cli.calls)
+    assert result.parent_id == RESOURCE_ID.upper().replace("/SUBSCRIPTIONS", "/subscriptions")
+    assert [item["name"] for item in result.items] == ["alpha", "Beta", "zeta"]
+    assert dict(result.items[0]) == {
+        "id": f"{EXTENSIONS}/alpha", "name": "alpha", "extensionType": "microsoft.iotoperations",
+        "version": None, "currentVersion": "1.4.112", "releaseTrain": "stable", "provisioningState": "Succeeded",
+    }
+    assert (result.calls, result.pages) == (3, 2)
+    assert result.output_bytes == sum(
+        len(json.dumps(document).encode()) for document in (
+            cluster(id=RESOURCE_ID.upper().replace("/SUBSCRIPTIONS", "/subscriptions")),
+            page(extension("zeta", "Microsoft.Arc.Other"), extension("alpha"), next_link=second),
+            cloud(),
+            page(extension("Beta", "microsoft.secretsynccontroller"), next_link=None),
+        )
+    )
+    assert ISSUER not in repr(result) and RESOURCE_ID not in repr(result)
+
+
+@pytest.mark.parametrize("last", [_ABSENT, None, ""], ids=["absent", "null", "empty"])
+def test_a_single_page_ends_the_list_without_a_cloud_lookup(azure_cli, last):
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page(next_link=last))
+    result = list_extensions()
+    assert azure_cli.keys() == [CLUSTER_PAYLOAD, FIRST_PAGE]
+    assert result.items == () and (result.calls, result.pages) == (2, 1)
+
+
+def test_a_continuation_matches_its_names_ignoring_case_and_goes_on_as_the_server_spelled_it(azure_cli):
+    spelled = next_link(None, path=EXTENSIONS.lower(), query="$SkipToken=Opaque%2BToken&API-Version=2023-05-01")
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page(extension("a"), next_link=spelled))
+    azure_cli.answer("cloud", cloud("https://MANAGEMENT.azure.com:443"))
+    azure_cli.answer(link_payload(spelled), page(extension("b")))
+    result = list_extensions()
+    assert azure_cli.calls[-1].input == link_payload(spelled)
+    assert [item["name"] for item in result.items] == ["a", "b"]
+
+
+def test_the_cloud_origin_is_read_once_per_reader(azure_cli):
+    reader = arm_resources_azure_cli.AzureCliArmReader()
+    for token in ("first", "second"):
+        link = next_link(token)
+        azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page(next_link=link))
+        azure_cli.answer(link_payload(link), page())
+    azure_cli.answer("cloud", cloud())
+    list_extensions(reader)
+    list_extensions(reader)
+    assert azure_cli.keys().count("cloud") == 1
+    # Another reader reads it again.
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page(next_link=next_link("third")))
+    azure_cli.answer(link_payload(next_link("third")), page()).answer("cloud", cloud())
+    list_extensions()
+    assert azure_cli.keys().count("cloud") == 2
+
+
+def test_lists_on_parallel_site_threads_share_one_reader(azure_cli):
+    reader = arm_resources_azure_cli.AzureCliArmReader()
+    started = threading.Barrier(2)
+    for token in ("site-a", "site-b"):
+        azure_cli.answer(link_payload(next_link(token)), page(extension(token)))
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster(), cluster())
+    azure_cli.answer(FIRST_PAGE, page(next_link=next_link("site-a")), page(next_link=next_link("site-b")))
+    azure_cli.answer("cloud", cloud(), cloud())
+    results, errors = [], []
+
+    def site():
+        started.wait(10)
+        try:
+            results.append(list_extensions(reader))
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=site) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert errors == []
+    assert sorted(result.items[0]["name"] for result in results) == ["site-a", "site-b"]
+    assert 1 <= azure_cli.keys().count("cloud") <= 2
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        pytest.param(next_link("t", origin="https://elsewhere.example.invalid"), id="other-host"),
+        pytest.param(next_link("t", origin="http://management.azure.com"), id="http"),
+        pytest.param(next_link("t", origin="https://user@management.azure.com"), id="user-information"),
+        pytest.param(next_link("t", origin="https://management.azure.com:444"), id="other-port"),
+        pytest.param(next_link("t") + "#fragment", id="fragment"),
+        pytest.param(next_link("t", path=EXTENSIONS + "/other"), id="other-path"),
+        pytest.param(next_link("t", path=RESOURCE_ID), id="parent-path"),
+        pytest.param(next_link(None, query="api-version=2023-05-01"), id="no-continuation"),
+        pytest.param(next_link(None, query="api-version=2023-05-01&$skiptoken="), id="empty-continuation"),
+        pytest.param(next_link(None, query="$skiptoken=t"), id="no-api-version"),
+        pytest.param(next_link(None, query="api-version=2024-01-01&$skiptoken=t"), id="other-api-version"),
+        pytest.param(next_link(None, query="api-version=2023-05-01&$skiptoken=t&x=1"), id="extra-key"),
+        pytest.param(next_link(None, query="api-version=2023-05-01&$top=1"), id="other-continuation"),
+        pytest.param(next_link(None, query="$skiptoken=a&$SkipToken=b"), id="key-twice-in-other-case"),
+        pytest.param(next_link(None, query="api-version=2023-05-01&&$skiptoken=t"), id="malformed-query"),
+        pytest.param(next_link("t\n"), id="line-break"),
+        pytest.param(next_link("t\tu"), id="tab"),
+        pytest.param(next_link("t u"), id="space"),
+        pytest.param(next_link("{subscriptionId}"), id="placeholder"),
+        pytest.param(next_link("x://y"), id="absolute-url-inside"),
+        pytest.param(next_link("t", origin="https://management.azure.com:0"), id="port-zero"),
+        pytest.param(next_link("t", origin="https://[management.azure.com"), id="unclosed-bracket"),
+        pytest.param(next_link("t\u00e9"), id="not-ascii"),
+        pytest.param(next_link("t" * 8 * 1024), id="over-the-input-limit"),
+        pytest.param(" \t", id="only-white-space"),
+        pytest.param(" " + next_link("t"), id="leading-space"),
+        pytest.param(EXTENSIONS + "?api-version=2023-05-01&$skiptoken=t", id="relative"),
+    ],
+)
+def test_a_next_link_outside_its_rules_fails_the_list(azure_cli, link):
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page(extension("a"), next_link=link))
+    azure_cli.answer("cloud", cloud())
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions()
+    assert error.value.code == "INVALID_OBSERVATION" and error.value.attempts == 2
+    assert [key for key in azure_cli.keys() if key != "cloud"] == [CLUSTER_PAYLOAD, FIRST_PAGE]
+    assert_safe(error, RESOURCE_ID, link)
+
+
+# Azure CLI sends a URL that holds `://` anywhere as it is, without the cloud's ARM origin.
+@pytest.mark.parametrize("path", [
+    pytest.param("//elsewhere.example.invalid/x", id="protocol-relative"),
+    pytest.param("/x?next=https://elsewhere.example.invalid/x", id="absolute-url-inside"),
+])
+def test_a_request_path_azure_cli_would_send_elsewhere_is_refused(path):
+    with pytest.raises(ArmResourceError) as error:
+        arm_resources_azure_cli._payload(path)
+    assert error.value.code == "INVALID_OBSERVATION"
+
+
+@pytest.mark.parametrize(("url", "origin"), [
+    pytest.param("https://management.azure.com/", ("management.azure.com", 443), id="default-port"),
+    pytest.param("https://management.azure.com:8443/", ("management.azure.com", 8443), id="own-port"),
+    pytest.param("https://management.azure.com:0/", None, id="port-zero"),
+    pytest.param("https://[::1/", None, id="unclosed-bracket"),
+])
+def test_an_origin_keeps_its_port_and_port_zero_is_none(url, origin):
+    if origin is None:
+        with pytest.raises(ArmResourceError) as error:
+            arm_resources_azure_cli._https_origin(url)
+        assert error.value.code == "INVALID_OBSERVATION"
+    else:
+        assert arm_resources_azure_cli._https_origin(url) == origin
+
+
+def test_a_repeated_continuation_fails_the_list(azure_cli):
+    link = next_link("same")
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page(extension("a"), next_link=link))
+    azure_cli.answer("cloud", cloud())
+    azure_cli.answer(link_payload(link), page(extension("b"), next_link=next_link("same", path=EXTENSIONS.upper())))
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions()
+    assert error.value.code == "INVALID_OBSERVATION" and error.value.attempts == 3
+
+
+@pytest.mark.parametrize(
+    ("answer", "code"),
+    [
+        pytest.param((1, b"", b"ERROR: (AuthorizationFailed) denied"), "FORBIDDEN", id="denied"),
+        pytest.param({"endpoints": {}}, "INVALID_OBSERVATION", id="no-endpoint"),
+        pytest.param(cloud("http://management.azure.com"), "INVALID_OBSERVATION", id="http-endpoint"),
+        pytest.param(cloud("https://management.azure.com:0/"), "INVALID_OBSERVATION", id="port-zero-endpoint"),
+        pytest.param(cloud("https://[management.azure.com/"), "INVALID_OBSERVATION", id="unclosed-bracket-endpoint"),
+        pytest.param((0, b"not json", b""), "INVALID_OBSERVATION", id="not-json"),
+    ],
+)
+def test_a_failed_cloud_lookup_fails_the_list_and_is_not_kept(azure_cli, answer, code):
+    reader = arm_resources_azure_cli.AzureCliArmReader()
+    link = next_link("t")
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster(), cluster()).answer(FIRST_PAGE, page(next_link=link), page(next_link=link))
+    azure_cli.answer("cloud", answer, cloud()).answer(link_payload(link), page())
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions(reader)
+    assert error.value.code == code
+    assert list_extensions(reader).pages == 2
+    assert azure_cli.keys().count("cloud") == 2
+
+
+@pytest.mark.parametrize(
+    ("answer", "code"),
+    [
+        pytest.param(cluster(type="Microsoft.HybridCompute/machines"), "INVALID_OBSERVATION", id="other-type"),
+        pytest.param(cluster(id=RESOURCE_ID.replace("cluster-1", "cluster-2")), "INVALID_OBSERVATION",
+                     id="other-cluster"),
+        pytest.param(cluster(id=RESOURCE_ID.replace("group-1", "group-2")), "INVALID_OBSERVATION", id="other-group"),
+        pytest.param(cluster(id=RESOURCE_ID + "/extra/segment"), "INVALID_OBSERVATION", id="extra-segments"),
+        pytest.param(
+            cluster(id=RESOURCE_ID.replace("Microsoft.Kubernetes/connectedClusters", "Microsoft.Other/things")),
+            "INVALID_OBSERVATION", id="id-of-other-type",
+        ),
+        pytest.param(cluster(name="cluster-2"), "INVALID_OBSERVATION", id="other-name"),
+        pytest.param(cluster(id=None), "INVALID_OBSERVATION", id="no-id"),
+        pytest.param([cluster()], "INVALID_OBSERVATION", id="not-an-object"),
+        pytest.param((0, b"", b""), "INVALID_OBSERVATION", id="empty"),
+        pytest.param((0, b"<html>", b""), "INVALID_OBSERVATION", id="not-json"),
+        pytest.param((1, b"", b"ERROR: (ResourceNotFound) not found"), "NOT_FOUND", id="absent"),
+    ],
+)
+def test_the_cluster_read_must_return_the_requested_cluster(azure_cli, answer, code):
+    azure_cli.answer(CLUSTER_PAYLOAD, answer)
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions()
+    assert error.value.code == code and error.value.attempts == 1
+    assert azure_cli.keys() == [CLUSTER_PAYLOAD]
+    assert_safe(error, RESOURCE_ID)
+
+
+def test_success_depends_on_the_exit_code_and_stdout_never_on_stderr(azure_cli):
+    noise = b"WARNING: something about ERROR: (AuthorizationFailed) and status code: 429"
+    azure_cli.answer(CLUSTER_PAYLOAD, (0, json.dumps(cluster()).encode(), noise))
+    azure_cli.answer(FIRST_PAGE, (0, json.dumps(page(extension("a"))).encode(), noise))
+    assert [item["name"] for item in list_extensions().items] == ["a"]
+
+
+def test_a_verified_parent_skips_the_cluster_read_but_not_the_page_bound(azure_cli):
+    verified = ArmResourceObservation(RESOURCE_ID.upper(), TYPE.lower(), "eastus", "CLUSTER-1", {})
+    links = [next_link(f"t{index}") for index in range(5)]
+    azure_cli.answer(FIRST_PAGE, page(extension("a"), next_link=links[0])).answer("cloud", cloud())
+    for index in range(4):
+        azure_cli.answer(link_payload(links[index]), page(extension(f"p{index}"), next_link=links[index + 1]))
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions(verified_parent=verified)
+    assert error.value.code == "READ_INCOMPLETE"
+    # Four pages, as when the parent's own call runs.
+    assert [key for key in azure_cli.keys() if key != "cloud"] == [FIRST_PAGE, *map(link_payload, links[:3])]
+
+    azure_cli.calls.clear()
+    azure_cli.answer(FIRST_PAGE, page(extension("a")))
+    result = list_extensions(verified_parent=verified)
+    assert azure_cli.keys() == [FIRST_PAGE] and result.parent_id == RESOURCE_ID.upper() and result.calls == 1
+
+
+@pytest.mark.parametrize("verified", [
+    pytest.param(ArmResourceObservation(RESOURCE_ID.replace("cluster-1", "cluster-2"), TYPE, "eastus", "cluster-2", {}),
+                 id="other-cluster"),
+    pytest.param(ArmResourceObservation(
+        RESOURCE_ID.replace("Microsoft.Kubernetes/connectedClusters", "Microsoft.HybridCompute/machines"),
+        "Microsoft.HybridCompute/machines", "eastus", "cluster-1", {}), id="other-type"),
+    pytest.param(ArmResourceObservation(RESOURCE_ID, "Microsoft.HybridCompute/machines", "eastus", "cluster-1", {}),
+                 id="same-id-other-type"),
+    pytest.param(ArmResourceObservation(None, TYPE, "eastus", "cluster-1", {}), id="id-not-text"),
+    pytest.param(ArmResourceObservation(RESOURCE_ID, None, "eastus", "cluster-1", {}), id="type-not-text"),
+])
+def test_a_verified_parent_of_another_resource_does_not_replace_the_cluster_read(azure_cli, verified):
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page())
+    assert list_extensions(verified_parent=verified).parent_id == RESOURCE_ID
+    assert azure_cli.keys() == [CLUSTER_PAYLOAD, FIRST_PAGE]
+
+
+def _child(**changes):
+    return extension("a", **changes)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param({"nextLink": None}, id="no-value"),
+        pytest.param({"value": {"a": 1}}, id="value-not-a-list"),
+        pytest.param(page(next_link=7), id="next-link-not-a-string"),
+        pytest.param([extension("a")], id="not-an-object"),
+        pytest.param(page("a"), id="child-not-an-object"),
+        pytest.param(page(_child(id=f"{RESOURCE_ID.replace('cluster-1', 'cluster-2')}/providers/{EXTENSION_TYPE}/a")),
+                     id="child-of-another-cluster"),
+        pytest.param(page(_child(id=f"{EXTENSIONS}/a/nested/b")), id="child-id-deeper"),
+        pytest.param(page(_child(type="Microsoft.KubernetesConfiguration/fluxConfigurations")), id="other-type"),
+        pytest.param(page(_child(name="b")), id="name-not-its-id"),
+        pytest.param(page(_child(name="a/b", id=f"{EXTENSIONS}/a/b")), id="name-with-a-slash"),
+        pytest.param(page(_child(id=f"{EXTENSIONS}/\u212aelvin", name="kelvin")), id="unicode-case-fold"),
+        pytest.param(page(_child(properties={})), id="no-extension-type"),
+        pytest.param(page(_child(properties={"extensionType": "  "})), id="blank-extension-type"),
+        pytest.param(page(_child(properties={"extensionType": 7})), id="extension-type-not-a-string"),
+        pytest.param(page(_child(properties={"extensionType": "x", "version": 1})), id="version-not-a-string"),
+        pytest.param(page(_child(properties=None)), id="no-properties"),
+        pytest.param(page(extension("a"), extension("A")), id="duplicate-in-other-case"),
+    ],
+)
+def test_a_malformed_page_or_child_fails_the_list(azure_cli, document):
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, document)
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions()
+    assert error.value.code == "INVALID_OBSERVATION"
+    assert_safe(error, RESOURCE_ID, ISSUER)
+
+
+def test_a_child_listed_on_two_pages_fails_the_list(azure_cli):
+    link = next_link("t")
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page(extension("a"), next_link=link))
+    azure_cli.answer("cloud", cloud()).answer(link_payload(link), page(extension("A")))
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions()
+    assert error.value.code == "INVALID_OBSERVATION"
+
+
+@pytest.mark.parametrize(("count", "code"), [(64, None), (65, "READ_INCOMPLETE")])
+def test_a_list_holds_at_most_64_children_across_pages(azure_cli, count, code):
+    link = next_link("t")
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster())
+    azure_cli.answer(FIRST_PAGE, page(*(extension(f"a{index}") for index in range(40)), next_link=link))
+    azure_cli.answer("cloud", cloud())
+    azure_cli.answer(link_payload(link), page(*(extension(f"b{index}") for index in range(count - 40))))
+    if code is None:
+        assert len(list_extensions().items) == 64
+    else:
+        with pytest.raises(ArmResourceError) as error:
+            list_extensions()
+        assert error.value.code == code
+
+
+@pytest.mark.parametrize("end", [None, ""], ids=["null-end", "empty-end"])
+@pytest.mark.parametrize(("pages", "code"), [(4, None), (5, "READ_INCOMPLETE")])
+def test_a_list_makes_at_most_five_calls(azure_cli, pages, code, end):
+    links = [next_link(f"t{index}") for index in range(pages)]
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer("cloud", cloud())
+    azure_cli.answer(FIRST_PAGE, page(extension("p0"), next_link=links[1] if pages > 1 else end))
+    for index in range(1, pages):
+        azure_cli.answer(
+            link_payload(links[index]),
+            page(extension(f"p{index}"), next_link=links[index + 1] if index + 1 < pages else end),
+        )
+    if code is None:
+        result = list_extensions()
+        assert (result.calls, result.pages, len(result.items)) == (5, 4, 4)
+    else:
+        with pytest.raises(ArmResourceError) as error:
+            list_extensions()
+        assert error.value.code == code and error.value.attempts == 5
+    assert len([key for key in azure_cli.keys() if key != "cloud"]) == 5
+
+
+def test_each_call_reads_at_most_the_output_the_list_has_left(azure_cli):
+    link = next_link("t")
+    first, lookup = page(extension("a"), next_link=link), cloud()
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, first).answer("cloud", lookup)
+    azure_cli.answer(link_payload(link), ArmResourceError("READ_INCOMPLETE"))
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions()
+    assert error.value.code == "READ_INCOMPLETE"
+    budget = 2 * 1024 * 1024
+    spent = [len(json.dumps(document).encode()) for document in (cluster(), first, lookup)]
+    assert [call.stdout_limit for call in azure_cli.calls] == [
+        budget, budget - spent[0], budget - spent[0] - spent[1], budget - sum(spent),
+    ]
+
+
+def test_a_list_that_spent_its_output_bytes_starts_no_further_call(azure_cli):
+    link = next_link("t")
+    first, lookup = page(extension("a"), next_link=link), cloud()
+    spent = sum(len(json.dumps(document).encode()) for document in (cluster(), first, lookup))
+    budget = replace(arm_resources.ARC_CLUSTER_EXTENSIONS.budget, output_bytes=spent)
+    request = arm_resources.ListRequest(
+        replace(arm_resources.ARC_CLUSTER_EXTENSIONS, budget=budget), cluster_request().parent,
+    )
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, first).answer("cloud", lookup)
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions(request=request)
+    assert error.value.code == "READ_INCOMPLETE" and error.value.attempts == 2
+    assert azure_cli.keys() == [CLUSTER_PAYLOAD, FIRST_PAGE, "cloud"]
+
+
+def test_deadlines_cap_each_call_and_start_none_with_under_a_second_left(azure_cli):
+    links = [next_link(f"t{index}") for index in range(3)]
+    azure_cli.elapsed = 50.0
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page(next_link=links[0]))
+    azure_cli.answer("cloud", cloud()).answer(link_payload(links[0]), page(next_link=links[1]))
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions()
+    assert error.value.code == "TIMEOUT" and error.value.attempts == 2
+    # 120 seconds from the start: 60, 60, then 20 for the lookup, and nothing with 0 left.
+    assert [(call.at - 1000.0, call.timeout) for call in azure_cli.calls] == [
+        (0.0, 60.0), (50.0, 60.0), (100.0, 20.0),
+    ]
+
+
+def test_a_caller_deadline_before_the_list_bound_wins(azure_cli):
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page())
+    azure_cli.elapsed = 9.2
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions(deadline=1010.0)
+    assert error.value.code == "TIMEOUT"
+    assert [(call.at - 1000.0, call.timeout) for call in azure_cli.calls] == [(0.0, 10.0)]
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions(deadline=1000.9 + 9.2)
+    assert error.value.code == "TIMEOUT" and len(azure_cli.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "deadline", [math.nan, math.inf, -math.inf, 10**400, True, "1010"],
+    ids=["nan", "inf", "minus-inf", "too-large", "bool", "text"],
+)
+def test_a_deadline_that_is_not_a_time_starts_no_call(azure_cli, deadline):
+    with pytest.raises(ValueError) as error:
+        list_extensions(deadline=deadline)
+    # A caller's error, not a read's, which would be an ArmResourceError.
+    assert type(error.value) is ValueError and azure_cli.calls == []
+
+
+def test_a_deadline_past_the_list_bound_leaves_the_list_bound(azure_cli):
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page())
+    assert list_extensions(deadline=10**18).pages == 1
+    assert [call.timeout for call in azure_cli.calls] == [60, 60]
+
+
+def test_a_stop_request_starts_no_further_call(azure_cli):
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions(stop_requested=stop)
+    assert error.value.code == "CANCELLED" and azure_cli.calls == []
+
+    stop.clear()
+
+    def first_page_then_stop():
+        stop.set()
+        return page(next_link=next_link("t"))
+
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, first_page_then_stop)
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions(stop_requested=stop)
+    assert error.value.code == "CANCELLED" and error.value.attempts == 2
+    assert azure_cli.keys() == [CLUSTER_PAYLOAD, FIRST_PAGE]
+
+
+def test_an_interrupt_during_a_call_cancels_the_list(azure_cli):
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, KeyboardInterrupt())
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions()
+    assert error.value.code == "CANCELLED" and error.value.attempts == 2
+
+
+@pytest.mark.parametrize(("value", "refused"), [
+    ("1", True), ("0", True), ("false", True), (" ", True), ("", False), (None, False),
+])
+def test_a_list_refuses_before_any_call_while_tls_verification_is_off(azure_cli, value, refused):
+    if value is not None:
+        azure_cli.environment["AZURE_CLI_DISABLE_CONNECTION_VERIFICATION"] = value
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page())
+    if refused:
+        with pytest.raises(ArmResourceError) as error:
+            list_extensions()
+        assert error.value.code == "TLS_VERIFICATION_DISABLED" and error.value.attempts == 0
+        assert "REQUESTS_CA_BUNDLE" in str(error.value)
+        assert azure_cli.calls == []
+    else:
+        assert list_extensions().pages == 1
+
+
+@pytest.mark.parametrize(("platform", "refused"), [("nt", True), ("posix", False)])
+def test_tls_variable_names_ignore_case_only_on_windows(azure_cli, monkeypatch, platform, refused):
+    monkeypatch.setattr(arm_resources_azure_cli, "os", SimpleNamespace(**{**vars(os), "name": platform}))
+    azure_cli.environment["azure_cli_disable_connection_verification"] = "1"
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page())
+    if refused:
+        with pytest.raises(ArmResourceError) as error:
+            list_extensions()
+        assert error.value.code == "TLS_VERIFICATION_DISABLED"
+    else:
+        assert list_extensions().pages == 1
+
+
+def test_a_bound_azure_cli_runs_without_a_path_lookup(azure_cli, monkeypatch, tmp_path):
+    bound = str(tmp_path / "bound" / "az")
+    monkeypatch.setattr(
+        arm_resources_azure_cli, "resolve_tool_from_path", lambda name: pytest.fail("PATH was searched"),
+    )
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page())
+    list_extensions(arm_resources_azure_cli.AzureCliArmReader(az_path=bound))
+    assert {call.argv[0] for call in azure_cli.calls} == {bound}
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions(arm_resources_azure_cli.AzureCliArmReader(az_path="az"))
+    assert error.value.code == "TOOL_MISSING" and len(azure_cli.calls) == 2
+
+
+def test_a_list_definition_beside_the_step_lists_reuses_the_engine(azure_cli):
+    """A child collection of the parent's own provider, as capture would list one."""
+    instance_type = "Microsoft.IoTOperations/instances"
+    instance = RESOURCE_ID.replace("Microsoft.Kubernetes/connectedClusters/cluster-1", f"{instance_type}/instance-1")
+    endpoints = f"{instance}/dataflowEndpoints"
+    definition = arm_resources.ListDefinition(
+        parent_type=instance_type,
+        parent_api_version="2026-07-01",
+        collection_path="dataflowEndpoints",
+        child_type=f"{instance_type}/dataflowEndpoints",
+        child_api_version="2026-07-01",
+        project=lambda child: {"name": child["name"]},
+        budget=arm_resources.ListBudget(calls=3, children=200, output_bytes=8 * 1024 * 1024, seconds=300, call_seconds=60),
+        continuation="$skipToken",
+    )
+    request = arm_resources.ListRequest(
+        definition, parse_arm_resource_id(instance, expected_type=instance_type, api_version="2026-07-01"),
+    )
+    link = f"{ORIGIN}{endpoints}?api-version=2026-07-01&$skipToken=x"
+
+    def endpoint(name):
+        return {"id": f"{endpoints}/{name}", "name": name, "type": f"{instance_type}/dataflowEndpoints", "properties": {}}
+
+    azure_cli.answer(f"{instance}?api-version=2026-07-01".encode(), {"id": instance, "type": instance_type, "name": "instance-1"})
+    azure_cli.answer(f"{endpoints}?api-version=2026-07-01".encode(), page(endpoint("default"), next_link=link))
+    azure_cli.answer("cloud", cloud()).answer(link_payload(link), page(endpoint("mqtt")))
+    result = list_extensions(request=request)
+    assert [dict(item) for item in result.items] == [{"name": "default"}, {"name": "mqtt"}]
+
+
+@pytest.mark.parametrize(("call_seconds", "refused"), [(60.0, False), (60.5, True), (90, True)])
+def test_a_list_refuses_a_per_call_bound_its_reader_cannot_give(azure_cli, call_seconds, refused):
+    budget = replace(arm_resources.ARC_CLUSTER_EXTENSIONS.budget, call_seconds=call_seconds)
+    definition = replace(arm_resources.ARC_CLUSTER_EXTENSIONS, budget=budget)
+    request = arm_resources.ListRequest(definition, cluster_request().parent)
+    # Answers for a list that runs, so a refusal is told from a list that never found its answers.
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page(extension("alpha"), next_link=None))
+    if refused:
+        with pytest.raises(ValueError, match="one minute"):
+            list_extensions(request=request)
+        assert azure_cli.calls == []
+        return
+    list_extensions(request=request)
+    assert [call.timeout for call in azure_cli.calls] == [60.0, 60.0]
+
+
+@pytest.mark.parametrize(("request_id", "api", "code"), [
+    (RESOURCE_ID.replace("Microsoft.Kubernetes/connectedClusters", "Microsoft.HybridCompute/machines"), CLUSTER_API,
+     "TYPE_MISMATCH"),
+    (RESOURCE_ID, "2024-01-01", "INVALID_API_VERSION"),
+])
+def test_a_request_must_name_the_definitions_parent(request_id, api, code):
+    resource_type = request_id.split("/providers/")[1].rsplit("/", 1)[0]
+    with pytest.raises(ArmResourceError) as error:
+        arm_resources.ListRequest(
+            arm_resources.ARC_CLUSTER_EXTENSIONS,
+            parse_arm_resource_id(request_id, expected_type=resource_type, api_version=api),
+        )
+    assert error.value.code == code
+
+
+@pytest.mark.parametrize("changes", [
+    {"collection_path": "/providers/x"}, {"collection_path": "../x"}, {"collection_path": "x?y=1"},
+    {"child_type": "extensions"}, {"parent_type": "Microsoft.Kubernetes/connectedClusters/x"},
+    {"child_api_version": "latest"}, {"continuation": "skip&token"},
+    {"budget": SimpleNamespace(calls=5)},
+])
+def test_a_list_definition_is_closed(changes):
+    with pytest.raises((ValueError, ArmResourceError)):
+        replace(arm_resources.ARC_CLUSTER_EXTENSIONS, **changes)
+    with pytest.raises(ValueError):
+        arm_resources.ListBudget(calls=1, children=64, output_bytes=1, seconds=1, call_seconds=1)
+
+
+@pytest.mark.parametrize("bound", ["seconds", "call_seconds"])
+@pytest.mark.parametrize(
+    "value", [True, math.inf, math.nan, 10**400, 0, "60"], ids=["bool", "inf", "nan", "too-large", "zero", "text"],
+)
+def test_a_list_budget_needs_a_finite_positive_number_of_seconds(bound, value):
+    bounds = {"calls": 5, "children": 64, "output_bytes": 1, "seconds": 120, "call_seconds": 60.5}
+    arm_resources.ListBudget(**bounds)
+    with pytest.raises(ValueError):
+        arm_resources.ListBudget(**{**bounds, bound: value})
+
+
+def test_list_calls_send_each_request_on_stdin_through_the_supervised_runner(controlled_process, monkeypatch):
+    _, calls, _, tool = controlled_process
+    written = []
+
+    class Stdin:
+        def write(self, data):
+            written.append(bytes(data))
+            return len(data)
+
+        def close(self):
+            pass
+
+    answers = [FakeProcess(json.dumps(cluster()).encode()), FakeProcess(json.dumps(page(extension("a"))).encode())]
+
+    def launch(argv, **kwargs):
+        calls.append((argv, kwargs))
+        process = answers.pop(0)
+        process.stdin = Stdin() if kwargs["stdin"] is subprocess.PIPE else None
+        return process
+
+    monkeypatch.setattr(arm_resources_azure_cli.subprocess, "Popen", launch)
+    result = list_extensions()
+    assert [item["name"] for item in result.items] == ["a"]
+    assert [argv for argv, _ in calls] == [prepare_process_args([str(tool), *REST])] * 2
+    assert all(options["stdin"] is subprocess.PIPE for _, options in calls)
+    assert written == [CLUSTER_PAYLOAD, FIRST_PAGE]
+
+
+@pytest.mark.parametrize(("stream", "code"), [("stdout", "READ_INCOMPLETE"), ("stderr", "FAILED")])
+def test_list_output_past_its_bound_names_the_stream(controlled_process, monkeypatch, stream, code):
+    run, _, _, _ = controlled_process
+    monkeypatch.setattr(arm_resources_azure_cli, "_MAX_STDERR_BYTES", 16)
+    process = run(FakeProcess(**{stream: b"x" * 4 * 1024 * 1024}, running=True))
+    process.stdin = io.BytesIO()
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions()
+    assert error.value.code == code and process.stopped
+
+
+def test_filters_match_every_field_ignoring_ascii_case_only():
+    items = tuple({"name": name, "extensionType": kind} for name, kind in (
+        ("aio", "Microsoft.IoTOperations"), ("kelvin", "\u212aelvin.type"), ("other", "microsoft.other"),
+    ))
+    assert arm_resources.filter_items(items, None) == items
+    assert arm_resources.filter_items(items, {"extensionType": "microsoft.iotoperations"}) == items[:1]
+    assert arm_resources.filter_items(items, {"extensionType": "MICROSOFT.IOTOPERATIONS", "name": "AIO"}) == items[:1]
+    assert arm_resources.filter_items(items, {"extensionType": "microsoft.iotoperations", "name": "other"}) == ()
+    # Only ASCII letters fold: the Kelvin sign is not a K.
+    assert arm_resources.filter_items(items, {"extensionType": "kelvin.type"}) == ()
+    for invalid in ({}, {"name": 1}):
+        with pytest.raises(ValueError):
+            arm_resources.filter_items(items, invalid)
+
+
+# Azure CLI 2.70.0 and 2.94.1 wrote these, byte for byte, for a failed `az rest`
+# call against a loopback server answering each status, with an ARM error body
+# unless noted.
+def rest_form(reason, code=None, body=None):
+    text = body if body is not None else json.dumps({"error": {"code": code, "message": "Synthetic message."}})
+    return f"ERROR: {reason}({text})\n".encode() if text else f"ERROR: {reason}\n".encode()
+
+
+REST_FORMS = [
+    pytest.param(rest_form("Bad Request", "InvalidParameter"), "FAILED", id="400"),
+    pytest.param(rest_form("Unauthorized", "AuthenticationFailed"), "FAILED", id="401"),
+    pytest.param(
+        rest_form("Unauthorized", "InvalidAuthenticationToken")
+        + b"Interactive authentication is needed. Please run:\naz logout\naz login\n",
+        "NOT_LOGGED_IN", id="401-with-challenge",
+    ),
+    pytest.param(rest_form("Forbidden", "AuthorizationFailed"), "FORBIDDEN", id="403"),
+    pytest.param(rest_form("Not Found", "ResourceNotFound"), "NOT_FOUND", id="404"),
+    pytest.param(rest_form("Not Found", "ResourceGroupNotFound"), "NOT_FOUND", id="404-group"),
+    pytest.param(rest_form("Conflict", "Conflict"), "FAILED", id="409"),
+    pytest.param(rest_form("Too Many Requests", "TooManyRequests"), "THROTTLED", id="429"),
+    pytest.param(rest_form("Too Many Requests", "SubscriptionRequestsThrottled"), "THROTTLED", id="429-subscription"),
+    pytest.param(rest_form("Internal Server Error", "InternalServerError"), "SERVER_ERROR", id="500"),
+    pytest.param(
+        rest_form("Internal Server Error", body=json.dumps(
+            {"error": {"code": "InternalServerError", "message": "The resource was not found in a cache."}},
+        )),
+        "SERVER_ERROR", id="500-saying-not-found",
+    ),
+    pytest.param(rest_form("Bad Gateway", "BadGateway"), "SERVER_ERROR", id="502"),
+    pytest.param(rest_form("Service Unavailable", "ServiceUnavailable"), "SERVER_ERROR", id="503"),
+    pytest.param(rest_form("Gateway Timeout", "GatewayTimeout"), "SERVER_ERROR", id="504"),
+    pytest.param(rest_form("Internal Server Error", body="<html>Synthetic failure.</html>"), "SERVER_ERROR",
+                 id="500-not-json"),
+    pytest.param(rest_form("", "ServiceUnavailable"), "SERVER_ERROR", id="503-without-reason"),
+    pytest.param(rest_form("Bad Gateway", body=""), "SERVER_ERROR", id="502-without-body"),
+    pytest.param(
+        b"ERROR: The command failed with an unexpected error. Here is the traceback:\n"
+        b"ERROR: HTTPConnectionPool(host='127.0.0.1', port=<port>): Max retries exceeded with url: /x "
+        b"(Caused by NewConnectionError(\"Failed to establish a new connection\"))\nTraceback (most recent call last):\n",
+        "FAILED", id="connection-refused",
+    ),
+    pytest.param(
+        b"ERROR: HTTPSConnectionPool(host='127.0.0.1', port=<port>): Max retries exceeded with url: /x "
+        b"(Caused by SSLError(SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify "
+        b"failed: self-signed certificate (_ssl.c:1085)')))\nCertificate verification failed. This typically "
+        b"happens when using Azure CLI behind a proxy that intercepts traffic with a self-signed certificate.\n",
+        "FAILED", id="untrusted-certificate",
+    ),
+]
+
+
+# What both versions wrote for `az resource show`, through the handler that reports an Azure SDK error.
+def sdk_form(code, message="Synthetic message."):
+    return f"ERROR: ({code}) {message}\nCode: {code}\nMessage: {message}\n".encode()
+
+
+SDK_FORMS = [
+    pytest.param(sdk_form("AuthorizationFailed"), "FORBIDDEN", id="403"),
+    pytest.param(sdk_form("ResourceNotFound"), "NOT_FOUND", id="404"),
+    pytest.param(sdk_form("ResourceGroupNotFound"), "NOT_FOUND", id="404-group"),
+    pytest.param(sdk_form("TooManyRequests"), "THROTTLED", id="429"),
+    pytest.param(sdk_form("SubscriptionRequestsThrottled"), "THROTTLED", id="429-subscription"),
+    pytest.param(sdk_form("InternalServerError"), "SERVER_ERROR", id="500"),
+    pytest.param(sdk_form("InternalServerError", "The resource was not found in a cache."), "SERVER_ERROR",
+                 id="500-saying-not-found"),
+    pytest.param(sdk_form("BadGateway"), "SERVER_ERROR", id="502"),
+    pytest.param(sdk_form("ServiceUnavailable"), "SERVER_ERROR", id="503"),
+    pytest.param(sdk_form("GatewayTimeout"), "SERVER_ERROR", id="504"),
+    pytest.param(b"ERROR: Operation returned an invalid status 'Internal Server Error'\n", "SERVER_ERROR",
+                 id="500-not-json"),
+]
+
+
+@pytest.mark.parametrize(("stderr", "code"), [*REST_FORMS, *SDK_FORMS])
+def test_each_recorded_azure_cli_failure_has_one_category(stderr, code):
+    assert azure_cli_errors.classify(stderr) == code
+
+
+# The first `ERROR: ` line decides. A body is the server's text, so a line in it that looks like
+# another form decides nothing. Without an `ERROR: ` line, either Azure SDK form still decides.
+@pytest.mark.parametrize(("stderr", "code"), [
+    pytest.param(rest_form("Internal Server Error", body="<html>\n(ResourceNotFound) Synthetic.</html>"),
+                 "SERVER_ERROR", id="code-line-in-a-body"),
+    pytest.param(rest_form("Internal Server Error", body="ResourceNotFound) Synthetic."), "SERVER_ERROR",
+                 id="body-that-reads-as-a-code"),
+    pytest.param(rest_form("Conflict", body="<html>\n(TooManyRequests) Synthetic.</html>"), "FAILED",
+                 id="code-line-in-a-body-of-another-status"),
+    pytest.param(rest_form("Conflict", body="<html>\nOperation returned an invalid status 'Service Unavailable'"),
+                 "FAILED", id="status-line-in-a-body-of-another-status"),
+    pytest.param(rest_form("Not Found", body=' {"error": {"code": "SubscriptionNotFound"}}'), "SUBSCRIPTION_MISSING",
+                 id="body-after-a-space"),
+    pytest.param(rest_form("", body='\r\n\t{"error": {"code": "ServiceUnavailable"}}'), "SERVER_ERROR",
+                 id="body-after-white-space-without-a-reason"),
+    pytest.param(b"(TooManyRequests) Synthetic.\n", "THROTTLED", id="code-without-an-error-line"),
+    pytest.param(b"Operation returned an invalid status 'Bad Gateway'\n", "SERVER_ERROR",
+                 id="status-without-an-error-line"),
+])
+def test_the_first_error_line_names_the_failure_and_not_the_text_after_it(stderr, code):
+    assert azure_cli_errors.classify(stderr) == code
+
+
+def json_body(code, message):
+    return json.dumps({"error": {"code": code, "message": message}})
+
+
+# Azure CLI's own messages name a local failure, but an `az rest` body is the server's text however it reads.
+@pytest.mark.parametrize(("stderr", "code"), [
+    pytest.param(rest_form("Conflict", body="<html>\n(ResourceNotFound) Synthetic.</html>"), "FAILED",
+                 id="not-found-code-in-a-body"),
+    pytest.param(rest_form("Unauthorized", body="<html>\n(AuthorizationFailed) Synthetic.</html>"), "FAILED",
+                 id="401-with-a-forbidden-code-in-its-body"),
+    pytest.param(rest_form("Unauthorized", body=json_body("InvalidAuthenticationToken", "Run az login.")), "FAILED",
+                 id="401-whose-body-mentions-az-login"),
+    pytest.param(rest_form("Unauthorized", body="Please run 'az login' to setup account."), "FAILED",
+                 id="401-whose-text-body-mentions-az-login"),
+    pytest.param(rest_form("Conflict", body=json_body("Conflict", "Subscription 'x' not found.")), "FAILED",
+                 id="subscription-message-in-a-body"),
+    pytest.param(rest_form("", body=json_body("Conflict", "Please run 'az login'.")), "FAILED",
+                 id="az-login-in-a-body-without-a-reason"),
+    pytest.param(
+        rest_form("Unauthorized", body=json_body("InvalidAuthenticationToken", "Synthetic message."))
+        + b"Interactive authentication is needed. Please run:\naz logout\naz login\n",
+        "NOT_LOGGED_IN", id="advice-after-a-json-body",
+    ),
+    pytest.param(b"ERROR: Please run 'az login' to setup account.\n", "NOT_LOGGED_IN", id="advice-without-a-body"),
+    pytest.param(sdk_form("LinkedAuthorizationFailed", "The client does not have authorization to perform action."),
+                 "FORBIDDEN", id="sdk-message-keeps-its-text"),
+    pytest.param(rest_form("", body="<html>\n(ResourceNotFound) Synthetic.</html>"), "FAILED",
+                 id="not-found-code-in-a-body-without-a-reason"),
+    pytest.param(rest_form("", body="<html>\n(AuthorizationFailed) Synthetic.</html>"), "FAILED",
+                 id="forbidden-code-in-a-body-without-a-reason"),
+    pytest.param(rest_form("", body="Please run 'az login' to setup account."), "FAILED",
+                 id="az-login-in-a-text-body-without-a-reason"),
+    pytest.param(rest_form("", body="ResourceNotFound)Synthetic."), "FAILED",
+                 id="code-then-text-in-a-body-without-a-reason"),
+    pytest.param(b"ERROR: Conflict(1) (ResourceNotFound))\n", "FAILED", id="json-number-then-a-parenthesis"),
+    pytest.param(b'ERROR: Unauthorized("err") AuthorizationFailed)\n', "FAILED", id="json-text-then-a-parenthesis"),
+    pytest.param(
+        b'ERROR: Unauthorized({"error": {"code": "InvalidAuthenticationToken"}})\nPlease run az login)\n', "FAILED",
+        id="json-object-then-a-line-the-body-closes",
+    ),
+    pytest.param(
+        b'ERROR: Unauthorized({"error": {"code": "InvalidAuthenticationToken"}}) Please run az login\n', "FAILED",
+        id="json-object-then-text-on-its-line",
+    ),
+    pytest.param(
+        rest_form("Unauthorized", body='"Synthetic message."') + b"Please run 'az login' to setup account.\n",
+        "FAILED", id="text-after-a-json-body-that-is-not-an-object",
+    ),
+])
+def test_only_azure_cli_text_outside_a_body_names_a_local_failure(stderr, code):
+    assert azure_cli_errors.classify(stderr) == code
+
+
+# Azure CLI's own message can hold a parenthesis without being a response body.
+@pytest.mark.parametrize(("stderr", "code"), [
+    pytest.param(
+        b"ERROR: AADSTS50173: The provided grant has expired. TokensValidFrom date (before which tokens are not "
+        b"valid) is '2026-01-01'.\nInteractive authentication is needed. Please run:\naz login\n",
+        "NOT_LOGGED_IN", id="expired-grant",
+    ),
+    pytest.param(
+        b"ERROR: AADSTS50079: You must enroll in MFA to access '00000000' (Azure Resource Manager).\n"
+        b"Interactive authentication is needed. Please run:\naz login\n",
+        "NOT_LOGGED_IN", id="sign-in-needs-mfa",
+    ),
+    pytest.param(b"ERROR: Subscription '00000000-0000-0000-0000-000000000001' not found (check tenant).\n",
+                 "SUBSCRIPTION_MISSING", id="subscription-not-found"),
+    pytest.param(b"ERROR: Failed to authenticate (token expired). Please run 'az login' to setup account.\n",
+                 "NOT_LOGGED_IN", id="token-expired"),
+    pytest.param(b"ERROR: Sign in failed (1). Please run 'az login' to setup account.\n",
+                 "NOT_LOGGED_IN", id="number-in-parentheses"),
+])
+def test_azure_cli_s_own_message_with_a_parenthesis_names_its_local_failure(stderr, code):
+    assert azure_cli_errors.classify(stderr) == code
+
+
+# A server can word or space its reason phrase another way. The response keeps its body apart from Azure
+# CLI's text all the same: by the phrase's words, or by the JSON object only a response body holds.
+@pytest.mark.parametrize(("stderr", "code"), [
+    pytest.param(rest_form("Service  Unavailable", "ServiceUnavailable"), "SERVER_ERROR", id="two-spaces"),
+    pytest.param(rest_form("Service  Unavailable", body=""), "SERVER_ERROR", id="two-spaces-without-a-body"),
+    pytest.param(rest_form("Service\tUnavailable", "ServiceUnavailable"), "SERVER_ERROR", id="tab"),
+    pytest.param(rest_form("Error 503", "ServiceUnavailable"), "SERVER_ERROR", id="digits"),
+    pytest.param(rest_form("Conflict ", body=json_body("Conflict", "Please run 'az login'.")), "FAILED",
+                 id="space-before-the-body"),
+    pytest.param(rest_form("Conflict: retry", body=json_body("Conflict", "Subscription 'x' not found.")), "FAILED",
+                 id="punctuation"),
+    pytest.param(rest_form("Service Unavailable (maintenance)", "ServiceUnavailable"), "SERVER_ERROR",
+                 id="parenthesis-in-the-reason"),
+    pytest.param(rest_form("Conflict (retry)", body=json_body("Conflict", "Please run 'az login'.")), "FAILED",
+                 id="parenthesis-in-the-reason-before-a-body-that-mentions-az-login"),
+    pytest.param(rest_form("Conflict(retry)", "ServiceUnavailable"), "SERVER_ERROR",
+                 id="parenthesis-without-a-space-in-the-reason"),
+    pytest.param(rest_form("(retry)", "ServiceUnavailable"), "SERVER_ERROR", id="reason-that-starts-with-a-parenthesis"),
+])
+def test_a_response_worded_another_way_keeps_its_body_apart(stderr, code):
+    assert azure_cli_errors.classify(stderr) == code
+
+
+# An Azure SDK client's code can hold dots, underscores and hyphens. Its message is Azure CLI's text.
+@pytest.mark.parametrize(("stderr", "code"), [
+    pytest.param(sdk_form("Authorization_RequestDenied", "The client does not have authorization to perform action."),
+                 "FORBIDDEN", id="underscore"),
+    pytest.param(sdk_form("Auth.Denied", "The client does not have authorization to perform action."),
+                 "FORBIDDEN", id="dot"),
+    pytest.param(sdk_form("Token-Expired", "Please run 'az login' to setup account."), "NOT_LOGGED_IN", id="hyphen"),
+    pytest.param(b"ERROR: (Token-Expired)\nPlease run 'az login' to setup account.\n", "NOT_LOGGED_IN",
+                 id="code-at-the-line-end"),
+])
+def test_an_sdk_code_with_punctuation_keeps_its_message(stderr, code):
+    assert azure_cli_errors.classify(stderr) == code
+
+
+# Pieces of the forms Azure CLI writes, and of what a server or a broken pipe can put in them.
+_STDERR_PIECES = (
+    "ERROR: ", "ERROR: ", "(", ")", "({", "})", "{", "}", "[", "]", '"', "'", ":", ",", " ", "  ", "\t", "\r", "\n",
+    "\r\n", '{"error": {"code": "ServiceUnavailable"}}', '{"error": {"code": 1}}', '"error"', '"code"',
+    "Service Unavailable", "Conflict", "Unauthorized", "Not Found", "(ResourceNotFound)", "(Auth.Denied)",
+    "Code: ", "Message: ", "Operation returned an invalid status '", "Please run 'az login'", "az login",
+    "Subscription 'x' not found", "does not have authorization", "status code: 429", "503", "-", ".", "_",
+    "\u00e9", "\u0130", "\ufffd", "\x00", "\\", "null", "true", "1e999", "[" * 64,
+)
+
+
+def _adversarial_stderr(rng):
+    def pieces(most):
+        return "".join(rng.choice(_STDERR_PIECES) for _ in range(rng.randrange(most)))
+
+    shape = rng.random()
+    if shape < 0.1:
+        return bytes(rng.randrange(256) for _ in range(rng.randrange(1, 200)))
+    if shape < 0.6:
+        # The `az rest` layout, with anything in its reason, body and the text around them.
+        body = rng.choice(('{"error": {"code": "ServiceUnavailable"}}', '{"error": {"code": "TooManyRequests"}}', ""))
+        return f"{pieces(3)}ERROR: {pieces(6)}({pieces(2)}{body}{pieces(2)}){pieces(6)}".encode()
+    return pieces(40).encode("utf-8")
+
+
+@pytest.mark.parametrize("stderr", [
+    pytest.param(b'ERROR: Conflict\r(x)({"error": {"code": "ServiceUnavailable"}})\n', id="interior-cr"),
+    pytest.param(b'ERROR: Conflict\r\n({"error": {"code": "ServiceUnavailable"}})\n', id="crlf-before-the-body"),
+    pytest.param(b"ERROR: (" + b"[" * 100000 + b"\n", id="deep-nesting"),
+    pytest.param(b"ERROR: (" + b"(" * 5000 + b"{" * 5000 + b"\n", id="many-parentheses"),
+    pytest.param(b"\xff\xfe\x00ERROR: \x80(\x81)\n", id="not-utf-8"),
+    pytest.param(b"", id="empty"),
+])
+def test_the_classifier_names_a_category_for_any_stderr(stderr):
+    assert azure_cli_errors.classify(stderr) in arm_resources._ERROR_TEXT
+
+
+def test_the_classifier_names_a_category_for_random_stderr():
+    rng = random.Random(20261212)
+    for _ in range(3000):
+        stderr = _adversarial_stderr(rng)
+        try:
+            code = azure_cli_errors.classify(stderr)
+        except Exception as error:  # noqa: BLE001 - any exception is the failure under test
+            pytest.fail(f"classify raised {type(error).__name__} for {stderr!r}")
+        assert code in arm_resources._ERROR_TEXT, stderr
+
+
+@pytest.mark.parametrize("message", [
+    process_supervision._unconfirmed("Azure CLI"),
+    process_supervision._sigpipe_refusal("Azure CLI"),
+    process_supervision._input_failed("Azure CLI"),
+], ids=["unconfirmed-stop", "sigpipe-refusal", "input-failed"])
+@pytest.mark.parametrize("method", ["read", "list"])
+def test_a_failed_read_keeps_the_reason_site_ops_gave_for_its_call(monkeypatch, tmp_path, message, method):
+    tool = tmp_path / ("az.cmd" if os.name == "nt" else "az")
+    monkeypatch.setattr(arm_resources_azure_cli, "resolve_tool_from_path", lambda _name: str(tool))
+    monkeypatch.setattr(arm_resources_azure_cli, "azure_cli_environment", lambda: {"PATH": "unchanged"})
+
+    def refused(*_args, **_kwargs):
+        raise process_supervision.ProcessSupervisionError(message)
+
+    monkeypatch.setattr(process_supervision, "run", refused)
+    reader = arm_resources_azure_cli.AzureCliArmReader()
+    with pytest.raises(ArmResourceError) as error:
+        reader.read(reference()) if method == "read" else list_extensions(reader)
+    assert error.value.code == "FAILED"
+    assert str(error.value) == f"The ARM resource read failed. {message}"
+    # A list counts the parent read it started.
+    assert error.value.attempts == (1 if method == "list" else 0)
+
+
+def test_every_reader_error_has_a_guided_code():
+    # Only a list can stop before its last page, and no guided read lists.
+    list_only = {"READ_INCOMPLETE"}
+    guided = {code for code in diagnostics.REGISTRY if code.startswith("inputs.resource.")}
+    unregistered = {
+        code for code in arm_resources._ERROR_TEXT
+        if f"inputs.resource.{code.lower().replace('_', '-')}" not in guided
+    }
+    assert unregistered == list_only
+
+
+@pytest.mark.parametrize(("stderr", "code"), SDK_FORMS)
+def test_a_failed_read_reports_its_category(controlled_process, stderr, code):
+    run, _, _, _ = controlled_process
+    run(FakeProcess(stderr=stderr, returncode=3 if code == "NOT_FOUND" else 1))
+    with pytest.raises(ArmResourceError) as error:
+        arm_resources_azure_cli.AzureCliArmReader().read(reference())
+    assert error.value.code == code
+    assert_safe(error, "Synthetic message.")
+
+
+@pytest.mark.parametrize(("stderr", "code"), REST_FORMS)
+def test_a_failed_list_call_reports_its_category(azure_cli, stderr, code):
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, (1, b"", stderr))
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions()
+    assert error.value.code == code and error.value.attempts == 2
+
+
+@pytest.mark.parametrize(("stderr", "code"), [
+    pytest.param(
+        b"ERROR: Too Many Requests(" + json.dumps({"error": {"code": "TooManyRequests"}}).encode() + b")\n",
+        "THROTTLED", id="429",
+    ),
+    pytest.param(b"ERROR: Service Unavailable\n", "SERVER_ERROR", id="503"),
+])
+def test_an_error_written_before_a_list_call_deadline_names_its_cause(controlled_process, monkeypatch, stderr, code):
+    run, _, _, _ = controlled_process
+    budget = replace(arm_resources.ARC_CLUSTER_EXTENSIONS.budget, call_seconds=0.25)
+    request = arm_resources.ListRequest(
+        replace(arm_resources.ARC_CLUSTER_EXTENSIONS, budget=budget), cluster_request().parent,
+    )
+    process = run(FakeProcess(stderr=stderr, running=True))
+    process.stdin = io.BytesIO()
+    # The error is read before the clock can reach the deadline.
+    monkeypatch.setattr(process_supervision, "time", StepClock(lambda: process.stderr.closed))
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions(request=request)
+    assert error.value.code == code and process.stopped
+
+
+@pytest.mark.parametrize(("value", "refused"), [
+    ("1", True), ("0", True), ("false", True), (" ", True), ("", False), (None, False),
+])
+def test_a_read_refuses_before_any_process_while_tls_verification_is_off(
+    controlled_process, monkeypatch, value, refused,
+):
+    run, calls, _, _ = controlled_process
+    monkeypatch.delenv("AZURE_CLI_DISABLE_CONNECTION_VERIFICATION", raising=False)
+    environment = {"PATH": "unchanged"}
+    if value is not None:
+        environment["AZURE_CLI_DISABLE_CONNECTION_VERIFICATION"] = value
+    built = []
+
+    def build():
+        built.append({**environment, "BUILT": str(len(built))})
+        return built[-1]
+
+    monkeypatch.setattr(arm_resources_azure_cli, "azure_cli_environment", build)
+    run(FakeProcess(response()))
+    if refused:
+        with pytest.raises(ArmResourceError) as error:
+            arm_resources_azure_cli.AzureCliArmReader().read(reference())
+        assert error.value.code == "TLS_VERIFICATION_DISABLED"
+        assert calls == []
+    else:
+        arm_resources_azure_cli.AzureCliArmReader().read(reference())
+        # The environment that was checked is the one Azure CLI gets.
+        assert len(built) == 1 and calls[0][1]["env"] == built[0]

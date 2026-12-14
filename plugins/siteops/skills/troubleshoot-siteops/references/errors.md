@@ -186,7 +186,10 @@ Fix, by code:
 | `not-found` | Check the resource ID with the user. |
 | `subscription-missing` | Run `az account list`, or sign in with an account that can use the subscription. |
 | `tool-missing` | Install Azure CLI. |
-| `timeout` | Check network access to Azure, then retry. |
+| `timeout` | Check network access to Azure, then retry. If Azure is throttling reads, wait a few minutes before you retry. |
+| `throttled` | Azure throttled the read, which changed nothing. Wait a few minutes, then run the command again. |
+| `server-error` | Azure reported a server error, and the read changed nothing. Run the command again later. |
+| `tls-verification-disabled` | The user unsets `AZURE_CLI_DISABLE_CONNECTION_VERIFICATION`, which turns off TLS certificate verification for any nonempty value, including `0` and `false`. Behind a proxy that inspects TLS, the user sets `REQUESTS_CA_BUNDLE` to a CA bundle that also holds the proxy's certificate, as [Work behind a proxy](https://learn.microsoft.com/cli/azure/use-azure-cli-successfully-troubleshooting#work-behind-a-proxy) describes. |
 
 ## Typed inputs
 
