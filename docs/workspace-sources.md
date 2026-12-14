@@ -169,7 +169,7 @@ acquired example Sites.
 `lease` accepts an already resolved selection. It checks the retained proof,
 current local policy and roots, package bytes and materialized content without
 contacting the source. Keep the lease open through inspection, planning and
-execution. The returned `CachedWorkspace` uses the existing manifest resolver,
+execution. The returned `CachedWorkspace` uses the existing Manifest resolver,
 planner and executor with separate operator Sites.
 
 | Operation | Source access | Package and proof transfer |

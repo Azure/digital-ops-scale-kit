@@ -26,7 +26,7 @@ path.
 
 The bootstrap scripts support Windows x64 and x64 Linux distributions based
 on glibc, such as Ubuntu 24.04, Ubuntu 26.04 and Azure Cloud Shell. Install
-`curl` and GitHub CLI 2.95 or newer first. The scripts need no
+`curl` and GitHub CLI 2.95 or a later 2.x release first. The scripts need no
 administrator rights and install no OS packages. Run them as your own
 user: the Linux script refuses to run as root through `sudo`, and the
 Windows script reports an elevated terminal. Run the PowerShell script with
@@ -49,8 +49,8 @@ login and deployment are separate.
 | Route | Choose it when | Requirements |
 |---|---|---|
 | [You have uv](#install-the-release-wheel) | uv and a package feed that serves the runtime dependencies are already configured. | uv from an approved channel and a configured package feed. |
-| [One command](#bootstrap-from-https) | uv is not installed, or you want the verified installation archive. | Supported shell, `curl` and GitHub CLI 2.95 or newer. No administrator rights. |
-| [Checks the script's GitHub attestation before it runs](#verify-the-bootstrap-script) | Your policy requires publisher provenance before any installer code runs. | The same as one command, with GitHub CLI 2.95 or newer in version 2 from an approved channel. No GitHub login. |
+| [One command](#bootstrap-from-https) | uv is not installed, or you want the verified installation archive. | Supported shell, `curl` and GitHub CLI 2.95 or a later 2.x release. No administrator rights. |
+| [Checks the script's GitHub attestation before it runs](#verify-the-bootstrap-script) | Your policy requires publisher provenance before any installer code runs. | The same as one command, with GitHub CLI 2.95 or a later 2.x release from an approved channel. No GitHub login. |
 | [Restricted networks](#restricted-networks) | Your network blocks GitHub. | A connected machine to verify the release. Inside your network, Python 3.10 or newer, and Azure CLI and Bicep from approved channels. |
 
 Managed environments can [provision approved tools first](#before-you-start),
@@ -235,7 +235,7 @@ Expand `Verify the script before it runs` in their `Install Site Ops`
 section and copy it from there. The placeholders below explain the checks
 and let you build the command without the notes.
 
-Install GitHub CLI 2.95 or newer in version 2 through an approved channel
+Install GitHub CLI 2.95 or a later 2.x release through an approved channel
 before any route. Some distribution packages, such as Ubuntu 24.04's, are
 older than the qualified verifier. Download the versioned script and its proof without
 executing either one. Neither public asset requires GitHub authentication.
@@ -416,7 +416,8 @@ An otherwise private data root does not make an existing writable
 child directory or executable safe. On Windows, the fixed
 `ROOT_PATH`, `ROOT_ANCESTOR_*` and `ROOT_DATA_*` error categories
 distinguish a path, ancestor or data directory rejection. `TOOL_*`
-identifies a selected executable or its parent. Neither prints the
+identifies a selected executable or its parent, and `RUNTIME_*` a selected
+Python runtime. None of them prints the
 directory or account identity. Inspect the affected directory and
 its ACL locally. Select private user storage beneath trusted
 ancestors rather than relaxing permissions on shared storage.
@@ -514,7 +515,7 @@ centrally managed.
 | Native manager | uv 0.12.20 from an approved channel. The bootstrap acquires a copy pinned by checksum when no qualified uv is on `PATH`. | Release wheel |
 | Python | CPython managed by uv, without a system Python installation. A new installation uses 3.14.7, and uv downloads it when it is absent. The bootstrap keeps the runtime of an existing Site Ops installation when you rerun it or replace the installation. | Both routes, with no separate installation |
 | Package feed | An approved index that serves the required runtime wheels. Configure it in uv. | Online release wheel |
-| GitHub CLI | Version 2.95.0 or newer in the 2.x release line | Bootstrap, and Site Ops verification of published workspace content. No login. |
+| GitHub CLI | 2.95 or a later 2.x release | Bootstrap, and Site Ops verification of published workspace content. No login. |
 
 Obtain these tools through your organization's managed software channel or their
 official instructions:
@@ -736,6 +737,12 @@ siteops-env/bin/siteops -w "<workspace>" validate aio-install
 siteops-env/bin/siteops -w "<workspace>" plan aio-install --describe
 siteops-env/bin/siteops -w "<workspace>" plan aio-install
 ```
+
+These commands use a local workspace, which needs no approved source. A
+project pinned to a published release and run with `--approved-source`
+checks that source on every use, including `--offline-content` runs, and a
+standard enrollment lasts 30 days. To renew it inside your network, follow
+[Renew on a restricted network](projects.md#renew-on-a-restricted-network).
 
 In Azure Pipelines, reference the imported repository as a `git` resource
 and set `siteopsSource` on `siteops-validate.yaml` and `siteops-deploy.yaml`.

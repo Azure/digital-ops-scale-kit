@@ -64,16 +64,16 @@ source preparation rather than automatic downloads.
 Source contents come from raw committed Git blobs. Archive substitutions and
 checkout line ending settings do not rewrite the authored package files.
 
-The producer starts with the conventional manifests and declared partials in the
+The producer starts with the conventional Manifests and declared partials in the
 browse inventory. It then uses the engine parser to recognize additional
-parseable manifests throughout the workspace, including manifests available
-only by explicit path, extensionless manifests and valid manifests without a
+parseable Manifests throughout the workspace, including Manifests available
+only by explicit path, extensionless Manifests and valid Manifests without a
 `kind`. Browse discovery by name keeps its existing inventory rules.
 
 The producer expands includes and compiles distinct deployment template paths,
 not every Bicep module. It does not construct Sites, apply overlays or resolve
 runtime parameter values. Supplemental kindless parameter data that cannot
-form a manifest is ignored. Incomplete manifest discovery blocks production.
+form a Manifest is ignored. Incomplete Manifest discovery blocks production.
 Optional guidance remains advisory, so its errors do not independently
 prevent template discovery or compilation.
 
@@ -241,7 +241,7 @@ For each declared Windows or Linux platform and Python version, a new applicatio
 environment consumes the engine's authenticated `pylock.toml` through stock
 pip. The probe runs with isolated Python imports, confirms the exact installed
 version and module location, then checks package compatibility, protected
-cache publication and reuse, and guarded loading of catalog manifests. Source
+cache publication and reuse, and guarded loading of catalog Manifests. Source
 checkout imports cannot satisfy this gate.
 
 The matrix also creates an operator project for the first declared workspace
@@ -304,7 +304,8 @@ workspace affect the archive identity, not the workspace tree identity.
 The metadata file is excluded from its own payload inventory.
 
 Supported required features are `manifest/v1`, `composition/v1`,
-`manifest-selection/v1`, `typed-input-maps/v1` and `step-reports/v1`. Package
+`manifest-selection/v1`, `compiled-templates/v1`, `typed-input-maps/v1` and
+`step-reports/v1`. Package
 production records the requested features, `compiled-templates/v1`, and each
 feature that a packaged Manifest declares or needs by its syntax or that an
 input contract needs, such as `typed-input-maps/v1` for a `stringMap` input.
@@ -316,7 +317,7 @@ workload qualification.
 
 `templates.artifactRoot` is `.siteops/compiled/v1`. Each mapping uses
 paths relative to the workspace, so `source.path` is the same canonical path stored in
-the manifest.
+the Manifest.
 
 ```json
 {
@@ -434,12 +435,12 @@ and `--offline-content`.
 Producer compilation is limited to the selected source snapshot, but Bicep
 does not expose a switch for allowed roots or a complete file read graph. The
 mapping therefore does not claim complete dependency coverage. The engine's
-confinement of manifest and parameter paths remains part of the acquired
+confinement of Manifest and parameter paths remains part of the acquired
 execution boundary.
 
 `MaterializedPackageBinding.bind(inspection, package_root, manifest)` provides
 the internal execution binding. It revalidates the complete materialization,
-resolves the manifest through the shared exact name and path rules, binds every
+resolves the Manifest through the shared exact name and path rules, binds every
 authored template to its mapped ARM JSON, and verifies package inputs before
 engine parsers or providers consume them. Missing mappings or changed source
 or artifact bytes fail. The consumer does not compile packaged Bicep as a
@@ -488,7 +489,7 @@ in place.
 `lease` checks the retained archive, materialized inventory, source revision,
 compatibility with the current engine and consumer verification policy before returning
 a `CachedWorkspace`. Keep that shared lease open through browsing, planning
-and execution. Its `bind` method uses the same manifest resolver and
+and execution. Its `bind` method uses the same Manifest resolver and
 `MaterializedPackageBinding` as other acquired execution callers.
 
 | Platform | Default cache root |

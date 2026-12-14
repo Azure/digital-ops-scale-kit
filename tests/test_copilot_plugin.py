@@ -265,13 +265,13 @@ AZURE = {
 
 
 def _saved_site_route_from_an_instance():
-    """Follow the saved Site route with only an instance ID, through the skill's own lookups.
+    """Follow the route that saves a Site with only an instance ID, through the skill's own lookups.
 
     Each lookup's unknown placeholder is what the lookup before it printed,
-    so the cluster in the saved Site comes from Azure, not from the test.
+    so the cluster in the Site it saves comes from Azure, not from the test.
     """
     text = UPGRADE_SKILL.read_text(encoding="utf-8")
-    route = text.split("### Saved Site route", 1)[1].split("## 3.", 1)[0]
+    route = text.split("### Route that saves a Site", 1)[1].split("## 3.", 1)[0]
     lookups = [
         line.strip() for block in re.findall(r"```text\n(.*?)```", route, re.DOTALL)
         for line in block.splitlines() if line.strip().startswith("az ")
@@ -314,7 +314,7 @@ def test_upgrade_skill_chooses_its_route_from_the_selected_release(tmp_path, mon
         # v1.0.0b7 has no typed upgrade inputs, so the skill saves a Site with that release,
         # starting from nothing but the instance ID the operator supplied.
         assert finished.value.code == 1 and "This manifest has no typed input contract." in output.err
-        assert "has no typed input contract and the release is v1.0.0b7, use the saved Site route" in skill
+        assert "has no typed input contract and the release is v1.0.0b7, use the route that saves a Site" in skill
         lookups, command = _saved_site_route_from_an_instance()
         answers = [command[index + 1] for index, token in enumerate(command) if token == "--input"]
         contract = load_contract(workspace / "manifests" / "aio-install" / "manifest.yaml")
@@ -336,7 +336,7 @@ def test_upgrade_skill_chooses_its_route_from_the_selected_release(tmp_path, mon
 def test_upgrade_skill_offers_its_saved_site_route_only_for_the_release_it_was_checked_against():
     skill = " ".join(UPGRADE_SKILL.read_text(encoding="utf-8").split())
     assert "For any other release without an `instance` input, stop and explain" in skill
-    assert "releases up to v1.0.0b7 do, use the saved Site route" not in skill
+    assert "releases up to v1.0.0b7 do, use the route that saves a Site" not in skill
     top = subprocess.run(
         ["git", "-C", str(ROOT), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True, timeout=30,
     ).stdout.strip()

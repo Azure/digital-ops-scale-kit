@@ -18,22 +18,25 @@ deployment.
 | Ask GitHub Copilot to install Site Ops and deploy AIO | [Site Ops plugin](../plugins/siteops/README.md) |
 | Install AIO and enable Secret Sync together | [Combined installation](guided-inputs.md#install-aio-with-secret-sync) |
 | Enable Secret Sync on an existing AIO instance | [Inputs for an existing instance](guided-inputs.md#enable-secret-sync-on-an-existing-instance) |
+| Upgrade AIO on an existing instance | [Upgrade with typed inputs](guided-inputs.md#upgrade-an-existing-instance) or the [AIO upgrade guide](../workspaces/iot-operations/manifests/aio-upgrade/README.md) |
 | Deploy AIO with a configured example Site | [Local checkout guide](getting-started.md) |
 | Configure and inspect a Site | [Site configuration](site-configuration.md) |
 | Understand the included AIO content | [IoT Operations workspace](../workspaces/iot-operations/README.md) |
-| Find and inspect deployment choices | [Browse manifests](browse-content.md) |
+| Find and inspect deployment choices | [Browse Manifests](browse-content.md) |
 | Browse a published source without cloning | [Remote content indexes](remote-content.md) |
-| Use typed answers or a complete Site file | [Guided inputs](guided-inputs.md) |
+| Keep typed answers in a file, or keep a Site for later | [Answer files](guided-inputs.md#use-an-answer-file-instead) and [Keep a Site for later](guided-inputs.md#keep-a-site-for-later) |
 | Use configured Sites with packaged or local content | [Operator projects](projects.md) |
 | Inspect storage or remove a cached entry safely | [Cache maintenance](cache.md) |
 | See which files Site Ops saves and which releases read them | [Saved data](saved-data.md) |
 | See the usage data Site Ops adds to Azure requests, or turn it off | [Usage data](install-siteops.md#usage-data) |
 | Diagnose a failed command or provider operation | [Troubleshooting](troubleshooting.md) |
+| Look up a diagnostic code | [Diagnostic codes](diagnostics.md) |
 | Fix an installation problem | [Installation problems](install-siteops.md#common-problems) |
 
-Installing the CLI does not acquire a workspace or enroll a source. Follow
-the selected release's installation and source instructions. With a compatible
-published workspace and an approved source that you enrolled independently,
+Installing the CLI enrolls a source only when you pass `--enroll-source` or
+`-EnrollSource` to the bootstrap, and it never acquires a workspace. Follow
+the selected release's installation and source instructions. With a
+compatible published workspace and an approved source that you enrolled,
 begin without pinning a project or writing an answer file:
 
 ```text
@@ -55,7 +58,7 @@ you need. These are not prerequisites for the direct deployment above:
    overlays.
 2. Use [Site targeting](targeting.md) to select one Site or a fleet.
 3. Use the [manifest reference](manifest-reference.md) to understand the
-   ordered operations.
+   ordered steps.
 4. Use [deployment plan output](plan-output.md) for a separate optional
    executable preview without deployment writes.
 5. Use [deployment run output](run-output.md) to interpret results,
@@ -104,7 +107,7 @@ for production.
 
 | Task | Guide |
 |---|---|
-| Upgrade from an earlier Scale Kit release | [Upgrade guide](migrating.md) |
+| Upgrade from an earlier Scale Kit release | [Scale Kit upgrade guide](migrating.md) |
 | Prepare and publish a Scale Kit or Site Ops release | [Release guide](releasing.md) |
 | Build a complete workspace package | [Workspace packages](workspace-packages.md) |
 | Identify workspace packages within a release | [Workspace release sources](workspace-sources.md) |
@@ -120,15 +123,15 @@ for production.
 | **Scale Kit** | The content component: manifests, templates, parameters, Sites and samples |
 | **Package** | The signed form in which a publisher distributes workspace content |
 | **Approved source** | A publisher you enrolled with `siteops source enroll`, selected by name |
-| **Workspace** | A directory containing Sites, manifests, parameters, and templates, with optional contracts, samples, and local overlays |
+| **Workspace** | A directory containing Sites, manifests, parameters, and templates, with optional resource sets, contracts, samples, and local overlays |
 | **Site** | One deployment target with subscription, optional resource group, location, labels, parameters, and properties |
 | **Project** | An operator directory containing Site configuration and an optional workspace pin |
 | **SiteTemplate** | A reusable Site base referenced through `inherits:` and not deployed directly |
-| **Manifest** | An ordered set of operations with Site targeting and parameter sources |
+| **Manifest** | An ordered set of steps with Site targeting and parameter sources |
 | **Partial** | A manifest intended for `include:` composition, conventionally named with a leading underscore |
 | **Plan** | The prepared operation set produced without Azure or Kubernetes mutation |
 | **Run result** | The final account of attempted, skipped, incomplete, and unconfirmed operations |
-| **Resource set** | An ordered workspace selection of reusable AIO resource definitions |
+| **Resource set** | A file of reusable AIO resource definitions, such as devices, assets or dataflows, that a Site selects by name in an ordered list |
 
 For the directory responsibilities and the boundary between generic engine
 behavior and AIO content, see the

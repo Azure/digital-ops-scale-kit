@@ -41,9 +41,9 @@ git --version
 
 Site Ops needs:
 
-- GitHub CLI 2.95 or newer, without a login, to verify published content.
-  Some distribution packages, such as Ubuntu 24.04's, are older. Point the
-  user to https://github.com/cli/cli#installation.
+- GitHub CLI 2.95 or a later 2.x release, without a login, to verify
+  published content. Some distribution packages, such as Ubuntu 24.04's, are
+  older. Point the user to https://github.com/cli/cli#installation.
 - Azure CLI 2.70 or newer to deploy. The bootstrap reports a missing Azure
   CLI but does not install it. Point the user to https://aka.ms/installazurecli.
 - Git, to list release tags. Point the user to https://git-scm.com/downloads.
@@ -135,6 +135,10 @@ if ($LASTEXITCODE -eq 0) {
 }
 ```
 
+If the tag contains `/`, such as an engine release, use `%2F` in place of
+`/` in the download URL, and keep the original tag in `--release` or
+`-Release`.
+
 If the download returns 404, the release has no bootstrap, for example
 because it contains only content. Stop and point the user to the engine
 release that its release page links.
@@ -144,9 +148,9 @@ the PowerShell command. Older bootstraps ignore it and never change the
 saved PATH.
 
 The installer ends with `Installed Site Ops <version>`. Remember that
-version for step 5. If it reports "Another Site Ops selection is installed.
-Use --replace after review.", tell the user, end your reply with "Reply
-replace to reinstall Site Ops <release>." in plain text and end your turn.
+version for step 5. If it reports "Another Site Ops selection is
+installed.", tell the user, end your reply with "Reply replace to reinstall
+Site Ops <release>." in plain text and end your turn.
 When the user's next message agrees, run the same last command again with
 `--replace` or `-Replace`. With that option, the installer reinstalls Site
 Ops even when the release matches, which also repairs it.

@@ -29,6 +29,10 @@ name when reusing older Site configuration. See
 [guided inputs](../../../../docs/guided-inputs.md#enable-secret-sync-on-an-existing-instance)
 for answer files and the route with an existing vault.
 
+For an existing AIO 2610 instance, use the [route with configured
+Sites](#review-and-deploy) with `properties.aioRelease: "2610"` and the
+instance's actual name in `parameters.aioInstanceName`.
+
 ## Prerequisites and configuration
 
 The existing connected cluster must already have OIDC issuer and workload
@@ -45,7 +49,19 @@ instance's Secret Sync configuration. Review the
 [Secret Sync reference](../../../../docs/secret-sync.md) for settings that
 cover an existing vault, permissions and object preservation.
 
-Use an identity authorized for the selected resources and role assignments.
+The deployment identity needs Contributor at the deployment scope.
+Enablement also assigns Key Vault Secrets User and Key Vault Reader to its
+managed identity on the vault (`Microsoft.Authorization/roleAssignments/write`),
+so the identity needs Role Based Access Control Administrator with a
+condition that allows only those two roles: at the vault for an existing
+vault, or at the Site's resource group when enablement creates the vault.
+For an existing vault in another resource group, a nested deployment there
+writes the assignments, so the identity also needs permission to deploy in
+that resource group. With both roles already granted and
+`skipRoleAssignments: true`, enablement writes no role assignments and needs
+no role assignment rights.
+[Assign Azure roles](../../../../docs/ci-cd-setup.md#3-assign-azure-roles)
+shows the condition.
 Resource creation can incur Azure charges. Planning does not establish
 effective authorization or cluster readiness.
 

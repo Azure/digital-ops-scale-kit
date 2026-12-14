@@ -61,7 +61,7 @@ evidence of deployment readiness.
 | Goal | Manifest | Read first |
 |---|---|---|
 | Install AIO on a prepared cluster | `manifests/aio-install/manifest.yaml` | [Install guide](manifests/aio-install/README.md) |
-| Upgrade an existing AIO installation | `manifests/aio-upgrade/manifest.yaml` | [Upgrade guide](manifests/aio-upgrade/README.md) |
+| Upgrade an existing AIO installation | `manifests/aio-upgrade/manifest.yaml` | [AIO upgrade guide](manifests/aio-upgrade/README.md) |
 | Apply selected devices, assets, and dataflows | `manifests/aio-resources/manifest.yaml` | [Resource set guide](manifests/aio-resources/README.md) |
 | Enable Secret Sync on an existing instance | `manifests/secretsync/manifest.yaml` | [Enablement guide](manifests/secretsync/README.md) |
 | Bootstrap or upgrade an AKS Edge Essentials host | `manifests/aksee-bootstrap/manifest.yaml` or `manifests/aksee-upgrade/manifest.yaml` | [Host bootstrap](manifests/aksee-bootstrap/README.md) or [host upgrade](manifests/aksee-upgrade/README.md) |

@@ -1,4 +1,4 @@
-# Browse manifests
+# Browse Manifests
 
 Find an operation, understand its requirements and effects, then use the
 ordinary Site Ops planner and deployer against your configured Sites.
@@ -12,14 +12,14 @@ siteops -w workspaces/iot-operations browse --tag mqtt
 siteops -w workspaces/iot-operations browse --category sample --search "resource set"
 ```
 
-`browse` reads manifest headers and optional authored guidance. For one
-selected manifest, it also reads the typed input contract beside it,
+`browse` reads Manifest headers and optional authored guidance. For one
+selected Manifest, it also reads the typed input contract beside it,
 if there is one. It does not load Sites or overlays, expand includes, read
 parameter values, compile templates, probe deployment tools, contact
 services or perform deployment.
 It works with an explicitly selected workspace that has no configured Sites.
 The card's authored Site input guidance is descriptive. Its `Typed inputs`
-line reports whether the manifest declares an executable typed input contract
+line reports whether the Manifest declares an executable typed input contract
 and how many inputs it declares. When it does, run
 `siteops -w workspaces/iot-operations inputs aio-install` after browsing
 to see the required answers. [Guided inputs](guided-inputs.md) describes
@@ -44,7 +44,7 @@ enrollment steps.
 
 ## Find the right choice
 
-The default inventory lists declared standalone manifests and visibly
+The default inventory lists declared standalone Manifests and visibly
 unclassified candidates. Declared partials require `--include-partials`.
 A standalone role describes author intent, not readiness or certification.
 
@@ -64,7 +64,7 @@ matches are returned by default, including for large collections. Use:
 | `--tag TAG` | Required tag (repeatable). Each tag must match an authored tag exactly |
 | `--category CATEGORY` | Exact authored category |
 | `--limit LIMIT` | Maximum inventory rows (positive integer). The output still reports the full match count and says when rows were left out |
-| `--include-partials` | Include partials, the manifests written to be included by other manifests |
+| `--include-partials` | Include partials, the Manifests written to be included by other Manifests |
 | `--output json` | Emit one complete private inspection document |
 
 Select an exact visible name or an explicit manifest path:
@@ -82,7 +82,7 @@ A bare token can identify a manifest name or a file at the workspace root,
 including extensionless filenames and names ending in `.yaml`. If the name
 and filename identify different files, the command reports the available
 paths. Use `./file.yaml` to select a root filename explicitly, or use the
-displayed `manifests/...` or `samples/...` path to select another manifest.
+displayed `manifests/...` or `samples/...` path to select another Manifest.
 
 An incomplete inventory of manifest names cannot establish uniqueness, so use
 an explicit path. Broken optional guidance in `entry.yaml` retains the known
@@ -118,13 +118,13 @@ It reads associated infrastructure during deployment, not during browsing
 or planning.
 
 Always review the actual plan before deploying. A CLI selector replaces
-manifest targeting. `deploy` prepares again, rather than consuming the
+Manifest targeting. `deploy` prepares again, rather than consuming the
 previous preview as a saved plan. A successful deployment means the
 deployment operations completed. Check the AIO services and the sample's
 MQTT canary as their guides describe.
 
 The card ends with suggested commands. They use the manifest name when it is
-unique, and the explicit path otherwise. When the manifest declares a typed
+unique, and the explicit path otherwise. When the Manifest declares a typed
 input contract, the suggestions start with `inputs` and the shortest typed
 route, such as `--input 'cluster=<Arc-cluster-resource-ID>'` for `aio-install`.
 The route for a configured Site, with `-l 'name=<site>'`, follows. Add the `-w`,
@@ -145,14 +145,14 @@ schema and actual selected operations.
 
 Missing input or permission guidance means undocumented, not "none required".
 The coverage statement identifies the scope the author describes.
-Source references and the full manifest description are retained in JSON.
+Source references and the full Manifest description are retained in JSON.
 Sensitivity is authored guidance, not permission to publish configuration.
 No effective input values are included.
 
 ## Author browse guidance
 
 For `manifest.yaml` or `manifest.yml`, place optional guidance in `entry.yaml`
-beside it. Other manifest filenames use `<stem>.entry.yaml`.
+beside it. Other Manifest filenames use `<stem>.entry.yaml`.
 Core operations and samples share this convention.
 
 ```yaml
@@ -179,7 +179,7 @@ coverage: Covers this operation, not every provider constraint or effective perm
 ```
 
 Supported roles are `standalone`, `partial` and `unclassified`. Categories and
-tags are opaque workspace vocabulary. A manifest owns its name, description,
+tags are opaque workspace vocabulary. A Manifest owns its name, description,
 targeting and steps. Guidance must not duplicate those fields.
 
 Input rows accept `field`, `type`, `requirement`, `description`, optional
@@ -198,15 +198,15 @@ source references are relative to the workspace. Both may include a `#`
 anchor and must remain inside the workspace. They are references, not files opened by
 the inspector.
 
-Conventional discovery covers YAML manifests beneath `manifests` and
+Conventional discovery covers YAML Manifests beneath `manifests` and
 `manifest.yaml`, `manifest.yml` and underscore partials beneath `samples`.
-In a nested `manifests/` directory, `inputs.yaml` is a discoverable manifest
+In a nested `manifests/` directory, `inputs.yaml` is a discoverable Manifest
 unless the same directory has `manifest.yaml` or `manifest.yml`. Alongside
-either of those names, it is reserved for that manifest's typed input
-contract. To browse an actual manifest named `inputs.yaml` in that ambiguous
+either of those names, it is reserved for that Manifest's typed input
+contract. To browse an actual Manifest named `inputs.yaml` in that ambiguous
 layout, list its path explicitly in `content.yaml`.
 Metadata files are excluded. The engine does not crawl arbitrary template or
-script trees. To list additional manifests, optionally name them in the
+script trees. To list additional Manifests, optionally name them in the
 workspace's `content.yaml`:
 
 ```yaml
@@ -222,8 +222,8 @@ Inspection by explicit path also works without it.
 ## Errors and limits
 
 Malformed headers or guidance produce safe diagnostics and a nonzero exit.
-Readable manifests remain available in an incomplete result. An unrelated
-broken manifest does not prevent inspection by explicit path.
+Readable Manifests remain available in an incomplete result. An unrelated
+broken Manifest does not prevent inspection by explicit path.
 Absent metadata is different from malformed metadata. An empty inventory
 without errors succeeds.
 
@@ -255,7 +255,7 @@ The source `verification` is `verified` for a package that passed its
 verification, `failed` for a pinned package whose verification failed and
 `not-performed` otherwise. A failed inspection of a pinned project still
 names the pinned source.
-For one selected local or project manifest, `typedInputs` reports the contract
+For one selected local or project Manifest, `typedInputs` reports the contract
 `status` (`declared`, `none` or `unreadable`), the declared input `count`
 and the smallest set of `answers` that constructs one Site. Each answer has
 its `name`, `type` and, for a resource ID, the Azure `resourceType` it must

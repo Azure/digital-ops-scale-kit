@@ -115,7 +115,7 @@ each phase starts with its own line. This example is shortened:
 A manifest without steps at subscription scope starts with
 `[Execution] Prepared Sites: N Sites` instead. The `[Parallel]` line
 appears when more than one Site deploys at once. Redacted output shows
-`<site>` in place of each Site name.
+`<site>` in place of each Site name and `<step>` in place of each step name.
 
 ## Read the outcome
 
@@ -412,7 +412,8 @@ An expected validation, targeting, capability, compilation, or composition
 failure ends the run before execution. In JSON mode this produces a
 `DeploymentRun` document with `status: invalid`, any operation that was
 already prepared recorded as `not-run`, and a nonzero exit code. Plain mode
-prints the same failure as the equivalent `plan` command.
+lists the blocking problems. When it shows only some of them, run
+`siteops plan` to list every diagnostic.
 
 An unexpected error outside execution produces no synthetic result document.
 If a Site fails unexpectedly during execution, the result retains earlier

@@ -2,7 +2,7 @@
 
 Deploy Azure IoT Operations to one existing cluster connected to Azure Arc
 with a single command. Site Ops builds one explicit Site in memory from typed
-answers, without a project pin, saved Site, generated answer file or
+answers, without a project pin, configured Site, generated answer file or
 separate plan command.
 
 | Your goal | Start here |
@@ -22,14 +22,28 @@ Independent `--trust-policy` and `--trusted-root` files can select a
 source repository directly instead. Enrolling a source does not sign in to
 Azure or confirm deployment.
 
+The deployment identity needs Contributor at the deployment scope, usually
+the Site's resource group. `aio-upgrade` needs only that, because it creates
+no role assignments. Installing AIO with `aio-install` writes role
+assignments (`Microsoft.Authorization/roleAssignments/write`) on the schema
+registry and its storage container, and enabling Secret Sync writes them on
+the Key Vault, so for those the identity also needs Role Based Access Control
+Administrator with a condition that allows only the roles that operation
+writes.
+[Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists the roles,
+where each is written, the condition and the settings that leave a grant to
+you. With v1.0.0b7, `aio-install` assigns Contributor to the AIO extension
+on the schema registry instead of Azure Device Registry Administrator, so the
+condition allows Contributor's ID in its place.
+
 Existing local `-w` workspaces and configured Sites remain supported. There
 is no required migration to a project pin or typed answers. Use
 `siteops inputs` when a manifest declares a typed contract and you want one
 explicit Site without first configuring it. With `--input-file`, `--input`
 or `--site-file`, `-l` selects no configured Sites. It names labels the
 explicit Site must carry, as described in
-[targeting](targeting.md#label-requirements-for-an-explicit-site). Saved Sites
-can later be selected with the same explicit fleet selectors as before.
+[targeting](targeting.md#label-requirements-for-an-explicit-site). Sites you
+save can later be selected with the same explicit fleet selectors as before.
 
 ## Install AIO from an existing cluster
 
@@ -77,7 +91,7 @@ When the cluster's name is not a valid Site name, for example because it
 contains an underscore, the command stops before deploying and asks for
 `siteName`.
 Typed Site names use lowercase letters, digits and interior hyphens, with a
-maximum of 59 characters. Existing saved Sites retain their names.
+maximum of 59 characters. Existing configured Sites retain their names.
 
 Environment and country labels are optional. Add `--input environment=dev`
 or `--input country=US` when you want those labels and resource tags.
@@ -117,7 +131,7 @@ siteops deploy aio-install --source "official@<release>" --input-file ./aio-inpu
 ```
 
 For an optional preview that only inspects, run
-`inputs aio-install --source "official@<release>" --input-file ./aio-inputs.yaml --read-resources`.
+`siteops inputs aio-install --source "official@<release>" --input-file ./aio-inputs.yaml --read-resources`.
 Only `inputs` requires that flag to authorize an Azure read while previewing
 or saving.
 It reads the selected cluster and structurally validates one Site without
@@ -220,7 +234,7 @@ value. The settings appear in answer files, shell history, the Site preview
 and Azure, so never put secrets in them. The private Site preview shows `***`
 for values whose names look sensitive, such as the whole
 `secretStoreConfigurationOverrides` map and keys that contain `token`. A
-saved Site keeps the real values.
+Site you save keeps the real values.
 
 An omitted map or `{}` adds no settings. With `aio-upgrade`, the settings
 already on the cluster stay in place and no answer removes a key.
@@ -228,7 +242,7 @@ Installation writes each extension's settings without reading the
 cluster's, so change the settings of an existing installation with
 [aio-upgrade](../workspaces/iot-operations/manifests/aio-upgrade/README.md#change-extension-settings)
 rather than by installing again. Typed answers build a new Site each time,
-so they never change a saved Site. `certManagerExtensionSettings`
+so they never change a configured Site. `certManagerExtensionSettings`
 applies only while `enableCertManager` is true. Supplying it otherwise, even
 as `{}`, fails like any inactive input. The secret store settings apply
 whether or not Secret Sync is enabled. See
@@ -299,7 +313,7 @@ for preservation, vault permissions and functional checks.
 
 ## Upgrade an existing instance
 
-To upgrade one existing instance without a saved Site, supply its resource
+To upgrade one existing instance without a configured Site, supply its resource
 ID, the target AIO release and whether this upgrade includes the existing
 cert-manager Arc extension:
 
@@ -316,12 +330,12 @@ location and that location's Arc cluster, as for Secret Sync enablement,
 but checks no OIDC or workload identity prerequisite. The extension
 settings inputs apply here too. Choose a supported transition from the
 version the instance runs, never an older release, as the
-[upgrade guide](../workspaces/iot-operations/manifests/aio-upgrade/README.md#choose-a-supported-upgrade-path)
+[AIO upgrade guide](../workspaces/iot-operations/manifests/aio-upgrade/README.md#choose-a-supported-upgrade-path)
 describes.
 
 If you saved the installation's Site, change `properties.aioRelease` in that
 file and upgrade with `--site-file` or `-l name=<site>` instead. Typed
-answers never change a saved Site.
+answers never change a configured Site.
 
 ## Check the result
 
@@ -393,7 +407,8 @@ Site inventory, it checks the new name and path against configured Sites
 before writing. Files saved inside a configured Site directory need a
 lowercase `.yaml` or `.yml` suffix so the inventory can discover them.
 A Site saved outside that inventory remains available by explicit path.
-An inline Site remains in memory unless you explicitly choose `--save-site`.
+A Site built from typed answers remains in memory unless you choose
+`--save-site`.
 Saving a Site built from resource observations does not store the
 observations or recheck their prerequisites on later `--site-file` use.
 If you keep the cluster's name as the Site name, use it as the Site filename
@@ -404,13 +419,13 @@ Use an explicit name selection or supply intentional fleet labels.
 Keep Site and answer files outside the content cache and verified package.
 To reuse a complete standalone Site without saving it into a project, pass
 `--site-file ./plant-one.yaml` to `plan`, `validate`, or `deploy`. A standalone
-Site must be complete and cannot inherit from packaged example Sites.
+Site must be complete and cannot use `inherits:`.
 Configured Sites can continue to use the existing inheritance and overlay
 rules.
 
-Settings outside the typed inputs belong in the saved Site, such as a
+Settings outside the typed inputs belong in the Site file you save, such as a
 [trust bundle you manage](../workspaces/iot-operations/manifests/aio-install/README.md#settings-scale-kit-derives).
-Typed answers never change a saved Site, so edit the file itself.
+Typed answers never change a configured Site, so edit the file itself.
 
 Use one resource group per AIO instance. A Site built from a cluster ID
 takes that cluster's resource group, so connect each Arc cluster in its own
@@ -452,7 +467,7 @@ three concurrent Sites by default. For four concurrent Sites, pass
 `--parallel 4` to both plan and deploy. Use a label such as
 `environment=dev` only after confirming that it selects precisely the
 new Sites and excludes plant-one. `parallel` limits concurrent work,
-not the number of Sites selected. Saved Sites do not repeat guided
+not the number of Sites selected. Configured Sites do not repeat guided
 OIDC and workload identity checks when Secret Sync is enabled.
 
 For an established dev fleet, each configured Site keeps its own

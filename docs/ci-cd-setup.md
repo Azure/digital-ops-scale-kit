@@ -36,8 +36,10 @@ ADO deployment pipelines.
 | `ci.yaml` | Push, pull request, manual | Lint Python, run unit tests, run the Linux (Ubuntu 26.04) bootstrap tests and the Windows bootstrap and engine tests, check that every unit test skipped on Linux runs on Windows, install Site Ops from the commit's Git URL with pip to validate and describe consumer content, run the [restricted networks](install-siteops.md#restricted-networks) commands with selected GitHub hosts blocked, and validate Bicep templates and manifests. Manual run modes add the [release checks](releasing.md#choose-the-right-workflow). |
 | `deploy.yaml` | Manual (`workflow_dispatch`) | Deploy infrastructure to Azure |
 | `_siteops-deploy.yaml` | Called by deploy.yaml | Reusable deployment logic |
-| `integration-test.yaml` | Manual (`workflow_dispatch`) | Run the integration pytest suite against an environment that was previously deployed via `deploy.yaml` |
+| `integration-test.yaml` | Manual (`workflow_dispatch`) | Run the integration pytest suite against an environment already deployed by `deploy.yaml` |
 | `e2e-test.yaml` | Manual (`workflow_dispatch`) | E2E for the full stack: k3s + Arc + AIO deploy + integration tests (see [E2E testing](e2e-testing.md)) |
+| `release.yaml` | Push to `main` that changes a release declaration or its notes, manual (`workflow_dispatch`) | Prepare, accept and publish a reviewed release after approval (see [Release guide](releasing.md)) |
+| `codeql.yaml` | Push and pull request to `main`, weekly schedule | CodeQL security analysis of the workflows and Python source |
 
 ### Azure OIDC Configuration
 
@@ -95,16 +97,17 @@ az role assignment create \
   --scope /subscriptions/<subscription-id>/resourceGroups/<resource-group>
 ```
 
-**For AIO deployments:** the content assigns roles to the managed identities it uses, so the deployment identity also needs Role Based Access Control Administrator at the same scope. Add a condition that lets it assign and remove only these roles, and only for service principals:
+**When an operation writes role assignments:** the content assigns roles to the managed identities it uses, so the deployment identity also needs Role Based Access Control Administrator, with a condition that lets it assign and remove only the roles that operation writes, and only for service principals. An operation that writes none, such as `aio-upgrade`, needs no role assignment rights.
 
-| Role | ID | Assigned by |
-| ---- | -- | ----------- |
-| Storage Blob Data Contributor | `ba92f5b4-2d11-453d-a403-e96b0029c9fe` | `aio-install`, to the schema registry on its storage container |
-| Azure Device Registry Administrator | `12675fd7-7f59-493f-9201-f7944860a2f1` | `aio-install`, to the AIO extension on the schema registry |
-| Key Vault Secrets User | `4633458b-17de-408a-b874-0445c86b69e6` | Secret Sync, to its managed identity on the Key Vault |
-| Key Vault Reader | `21090545-7ca7-4776-b22c-e363652d74d2` | Secret Sync, to its managed identity on the Key Vault |
+| Role | ID | Written by, and on | Setting that leaves the grant to you |
+| ---- | -- | ------------------ | ------------------------------------ |
+| Storage Blob Data Contributor | `ba92f5b4-2d11-453d-a403-e96b0029c9fe` | `aio-install`, to the schema registry on its storage container | None |
+| Azure Device Registry Administrator | `12675fd7-7f59-493f-9201-f7944860a2f1` | `aio-install`, to the AIO extension on the schema registry | `skipSchemaRegistryRoleAssignment: true` |
+| Key Vault Secrets User | `4633458b-17de-408a-b874-0445c86b69e6` | Secret Sync, to its managed identity on the Key Vault | `skipRoleAssignments: true` |
+| Key Vault Reader | `21090545-7ca7-4776-b22c-e363652d74d2` | Secret Sync, to its managed identity on the Key Vault | `skipRoleAssignments: true` |
+| Azure Event Hubs Data Sender | `2b629674-e913-4c01-ae53-ef4638d8f975` | The OPC UA solution sample, to the AIO extension on its Event Hubs namespace | `createRoleAssignment: false` |
 
-The OPC UA solution sample also assigns Azure Event Hubs Data Sender (`2b629674-e913-4c01-ae53-ef4638d8f975`) to the AIO extension, unless you set `createRoleAssignment: false`. Add that ID to both role lists in the condition when you deploy the sample.
+With one of these settings, grant that role yourself before the operation runs. The example allows the four roles that `aio-install` with Secret Sync writes, at the Site's resource group, which holds the schema registry and, unless you name an existing vault, the Key Vault. Keep only the IDs of the roles your operations write, in both lists, and delegate at the narrowest scope that holds the resources they write on:
 
 ```bash
 az role assignment create \
@@ -115,7 +118,11 @@ az role assignment create \
   --condition-version "2.0"
 ```
 
-The condition follows Microsoft's [example that constrains roles and principal types](https://learn.microsoft.com/azure/role-based-access-control/delegate-role-assignments-examples#example-constrain-roles-and-principal-types). When Secret Sync uses an existing Key Vault in another resource group, the deployment creates its role assignments through a deployment in that resource group. Grant Contributor and the same constrained role on that resource group too, or assign the two Key Vault roles yourself and set `skipRoleAssignments: true`. Likewise, to assign Azure Device Registry Administrator on the schema registry yourself, set `skipSchemaRegistryRoleAssignment: true`.
+The condition follows Microsoft's [example that constrains roles and principal types](https://learn.microsoft.com/azure/role-based-access-control/delegate-role-assignments-examples#example-constrain-roles-and-principal-types).
+
+Secret Sync writes its two assignments on the Key Vault. For an existing vault, delegate only those two roles, at the vault. When that vault is in another resource group, a nested deployment there writes the assignments, so the identity also needs permission to deploy in that resource group. With both Key Vault roles already granted and `skipRoleAssignments: true`, the `secretsync` Manifest writes no role assignments and needs no role assignment rights. The standalone OPC UA solution sample writes only Azure Event Hubs Data Sender, on the Event Hubs namespace that it creates in the Site's resource group. That namespace does not exist before the first deployment, so delegate that one role at the Site's resource group. With `createRoleAssignment: false`, the sample needs no role assignment rights, and you grant Sender on the namespace after it exists. The composed `aio-with-opc-ua` sample also writes the `aio-install` roles.
+
+With v1.0.0b7, `aio-install` assigns Contributor (`b24988ac-6180-42a0-ab88-20f7382dd24c`) to the AIO extension on the schema registry instead of Azure Device Registry Administrator, so allow that ID in the condition in its place. The v1.0.0b7 version of this guide granted Owner on the subscription with a condition that blocks only privileged roles. That recipe is historical, and these operations do not need it.
 
 #### Kubernetes RBAC for Arc proxy operations
 
@@ -202,8 +209,11 @@ Each key names a Site file directly under `sites/` or an extra trusted Site
 directory, without its `.yaml` or `.yml` extension. For `sites/selected.yaml`,
 use `selected`, even when the Site's `name:` is `inventory-site`. Keys contain
 only letters, digits, `_` and `-`, so they cannot name a nested Site such as
-`sites/regions/selected.yaml`. A key such as `regions/selected` stops the
-pipeline with `Invalid site name`. To override a nested Site, write its overlay
+`sites/regions/selected.yaml`. The shipped pipelines redact output, so a key
+such as `regions/selected` stops them with
+`Site overrides are invalid. Run the generator locally with private output for details.`
+A local run with private output names the cause, `Invalid site name`. To
+override a nested Site, write its overlay
 to `sites.local/regions/selected.yaml` in a pipeline step before Site Ops runs.
 The pipeline warns about any key that matches no Site file in `sites/` or
 `SITEOPS_EXTRA_SITES_DIRS`, and reports only the number of such keys when
@@ -248,17 +258,18 @@ Override subscription, resource group, and parameters for each Site. Supports ne
 
 ### CI (automatic, both platforms)
 
-CI runs automatically on pushes to main and PRs that modify:
+On GitHub Actions, CI runs on every pull request to main. It also runs on
+pushes to main that change:
 
-- `siteops/**`
-- `workspaces/**`
-- `tests/**`
-- `scripts/**`
-- `pyproject.toml`
-- `.pipelines/**`
-- On GitHub Actions only: `.github/workflows/**`, `.github/actions/**`,
-  `.github/release-examples/**`, `releases/**/release.json` and
-  `releases/**/notes.md`
+- `siteops/**`, `workspaces/**`, `tests/**`, `scripts/**` or `pyproject.toml`
+- `.pipelines/**`, `.github/workflows/**`, `.github/actions/**`,
+  `.github/release-examples/**` or `.github/plugin/**`
+- `releases/**/release.json` or `releases/**/notes.md`
+- `plugins/**`, `docs/**` or `README.md`
+
+On Azure DevOps, CI runs on pushes and pull requests to main that change
+`siteops/**`, `workspaces/**`, `tests/**`, `scripts/**`, `pyproject.toml` or
+`.pipelines/**`.
 
 Can also be triggered manually from **Actions → CI → Run workflow** (GHA) or **Pipelines → CI → Run pipeline** (ADO).
 
@@ -400,7 +411,7 @@ does not submit Azure deployments or contact Kubernetes clusters. The workflow
 sets private file permissions, renders only a supported executable
 `publishable` JSON plan, and removes stdout and stderr files on the runner when
 the step finishes. The workflow's **Dry run** input stops here and publishes
-no deployment result. It does not call the removed CLI `deploy --dry-run`.
+no deployment result.
 
 The deploy step explicitly requests `--yes`, `--output json` and
 `--projection publishable`: noninteractive or JSON deployment without
@@ -815,10 +826,10 @@ under the agent's temporary directory, separate from any preinstalled
 Site Ops tool.
 
 Use a Linux x64 agent based on glibc, such as `ubuntu-24.04`. The bootstrap
-requires `curl` and GitHub CLI 2.95 or newer on PATH, and runs GitHub CLI
-with telemetry disabled. It does not use sudo or install operating system
-packages. Some distribution packages of GitHub CLI are older than 2.95, so
-check the version on self-hosted agents.
+requires `curl` and GitHub CLI 2.95 or a later 2.x release on PATH, and runs
+GitHub CLI with telemetry disabled. It does not use sudo or install operating
+system packages. Some distribution packages of GitHub CLI are older than 2.95,
+so check the version on self-hosted agents.
 
 The deployment identity can remain scoped to the existing resource groups
 of your Sites. Installation does not log in to Azure, grant permissions,

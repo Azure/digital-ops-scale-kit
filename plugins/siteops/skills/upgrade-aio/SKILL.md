@@ -1,6 +1,6 @@
 ---
 name: upgrade-aio
-description: Upgrade an existing Azure IoT Operations (AIO) installation to a newer AIO release with Site Ops and the aio-upgrade manifest, either one instance from its resource ID or saved Sites in a project. Use when the user asks to upgrade AIO or move it to a newer AIO release such as 2609. Do not use it for a new installation (use deploy-aio), to change AIO settings without an upgrade, or to update Site Ops itself (use install-siteops).
+description: Upgrade an existing Azure IoT Operations (AIO) installation to a newer AIO release with Site Ops and the aio-upgrade manifest, either one instance from its resource ID or configured Sites in a project. Use when the user asks to upgrade AIO or move it to a newer AIO release such as 2609. Do not use it for a new installation (use deploy-aio), to change AIO settings without an upgrade, or to update Site Ops itself (use install-siteops).
 ---
 
 # Upgrade Azure IoT Operations with Site Ops
@@ -8,8 +8,8 @@ description: Upgrade an existing Azure IoT Operations (AIO) installation to a ne
 The `aio-upgrade` manifest updates the AIO Arc extensions to the selected
 AIO release. It keeps their existing configuration, then deploys the
 resources that the new release requires. It does not reinstall AIO or
-migrate brokers, dataflow profiles or other instance children. It takes
-the target from each saved Site's `properties.aioRelease`, or from typed
+migrate brokers, dataflow profiles or other instance children. It takes the
+target from each configured Site's `properties.aioRelease`, or from typed
 inputs for one existing instance.
 
 ## Stay on this path
@@ -21,7 +21,7 @@ inputs for one existing instance.
   and explain that.
 - Upgrade only Sites or instances the user names. Never select by a shared
   label.
-- When the user saved Sites in a project, ask for its directory. Never
+- When the user keeps Sites in a project, ask for its directory. Never
   guess it or search the disk for Site files.
 - Never run `plan` and `deploy` in the same turn. The user confirms the
   upgrade by replying in a new message after seeing the plan from step 4.
@@ -50,15 +50,18 @@ siteops source list
 ```
 
 Use the approved source and release the installation came from, or a newer
-release of the same source if the user wants a newer AIO release. For saved
-Sites, the installation came from the release that the project's pin
-selects. The deploy-aio skill describes how to choose them.
+release of the same source if the user wants a newer AIO release. For
+configured Sites, the installation came from the release that the project's
+pin selects. The deploy-aio skill describes how to choose them.
+
+The user's Azure CLI identity needs Contributor at the Site's resource
+group. The upgrade creates no role assignments.
 
 ## 2. Find the Sites or the instance
 
-Ask whether the user saved the installation's Site in a project. Prefer a
-saved Site, because it keeps the installation's choices, such as a custom
-Site name.
+Ask whether the user keeps the installation's Site in a project. Prefer a
+configured Site, because it keeps the installation's choices, such as a
+custom Site name.
 
 If they did, ask for the project directory if they have not named it, then
 list its Sites and the release its pin selects:
@@ -79,7 +82,7 @@ that line. If none does, tell the user and ask rather than guess.
 `project show` reports `Workspace pin not found` when the project has no
 pin. That is expected, so continue, and step 3 pins one.
 
-If they saved no Site, find the instance. Use the instance resource ID if
+If they keep no Site, find the instance. Use the instance resource ID if
 the user gave it. Otherwise find the cluster, then its AIO instance in the
 cluster's resource group. Take the subscription ID and resource group from
 the cluster's resource ID:
@@ -103,7 +106,7 @@ siteops inputs aio-upgrade --source "<source>@<release>"
 
 If it lists an `instance` input, use the typed route below. If it reports
 that the manifest has no typed input contract and the release is v1.0.0b7,
-use the saved Site route below with that release. For any other release
+use the route that saves a Site below with that release. For any other release
 without an `instance` input, stop and explain that this skill has not been
 checked against it: releases before v1.0.0b7 have no typed `aio-install`
 inputs to describe the installation with. Never choose a newer release only
@@ -117,12 +120,13 @@ are not. Ask whether Scale Kit installed cert-manager on that cluster and
 manages it, as an installation with the default `enableCertManager` does.
 Never guess the answer.
 
-### Saved Site route
+### Route that saves a Site
 
 This route saves a Site that describes the installation, then upgrades it
-like any saved Site. It needs the Arc cluster the instance runs on. Read it
-through the instance's custom location, even when you found the instance
-from a cluster, because one resource group can hold several clusters:
+like any configured Site. It needs the Arc cluster the instance runs on.
+Read it through the instance's custom location, even when you found the
+instance from a cluster, because one resource group can hold several
+clusters:
 
 ```text
 az resource show --ids <instance-resource-ID> --query extendedLocation.name --output tsv
@@ -133,7 +137,7 @@ The first command prints the custom location resource ID. Run the second
 with it to print the cluster resource ID. If you found the instance from a
 cluster and this is a different one, stop and explain that. Show the
 cluster resource ID and ask the user to confirm it. The cluster must be in
-the instance's subscription and resource group, because the saved Site
+the instance's subscription and resource group, because the Site it saves
 places the instance in the cluster's resource group. If it is not, stop and
 explain that.
 
@@ -166,8 +170,13 @@ message says that no AIO release in the content offers a path, or the user
 wants a path that the list does not include, stop and point the user to
 [Upgrade Azure IoT Operations](https://learn.microsoft.com/azure/iot-operations/manage-iot-ops/howto-upgrade).
 
-For saved Sites, and with the user's agreement, set the target in each Site
-file:
+With v1.0.0b7, the content has no `upgrade-paths.yaml`, does not deprecate
+2512 and 2602, and `aio-upgrade` has no path check. Compare the installed
+AIO version with the target's list on the versions page yourself before
+step 4, and upgrade first to an AIO release that lists it.
+
+For configured Sites, and with the user's agreement, set the target in each
+Site file:
 
 ```yaml
 properties:
@@ -177,20 +186,20 @@ properties:
 Do not deploy resource sets between this change and the end of the upgrade,
 because the Site now writes at the new release's API version.
 
-Saved Sites deploy from the release that the project's pin selects. When the
-project has no pin, or its pin is not the release from step 1, ask, then pin
-that release. Pinning another release changes it for every Site in the
-project. This creates the project directory if it does not exist:
+Configured Sites deploy from the release that the project's pin selects.
+When the project has no pin, or its pin is not the release from step 1, ask,
+then pin that release. Pinning another release changes it for every Site in
+the project. This creates the project directory if it does not exist:
 
 ```text
 siteops --approved-source <source> project pin "<project>" --release <release>
 ```
 
-On the saved Site route, ask before creating any directory. Pin the release
-as above, then create the project's `sites` directory, for example
+On the route that saves a Site, ask before creating any directory. Pin the
+release as above, then create the project's `sites` directory, for example
 `./factory/sites`, because Site Ops does not create it. Then save the Site
 with the installation's optional inputs and the target AIO release, and
-continue as for saved Sites:
+continue as for configured Sites:
 
 ```text
 siteops --approved-source <source> --project "<project>" inputs aio-install --input "cluster=<cluster-resource-ID>" --input siteName=<site-name> --input aioRelease=<aio-release> --read-resources --save-site "<project>/sites/<site-name>.yaml"
@@ -208,7 +217,7 @@ contract check in step 2 lists every input.
 
 ## 4. Prepare and show the plan
 
-For saved Sites, from the pinned project:
+For configured Sites, from the pinned project:
 
 ```text
 siteops --approved-source <source> --project "<project>" plan aio-upgrade -l name=<site-name>
@@ -264,8 +273,8 @@ cluster:
 az iot ops check --context "<kubeconfig-context>"
 ```
 
-If a saved Site selects resource sets, reapply them now that the upgrade is
-done. Prepare and show the plan:
+If a configured Site selects resource sets, reapply them now that the
+upgrade is done. Prepare and show the plan:
 
 ```text
 siteops --approved-source <source> --project "<project>" plan aio-resources -l name=<site-name>

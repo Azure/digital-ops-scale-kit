@@ -16,10 +16,10 @@ Once running, the OPC UA connector polls the simulator over `opc.tcp://opcplc-00
 
 The sample creates its device, asset, Event Hub, and dataflow on every AIO release.
 
-AIO release `2609`, which Sites inherit by default, deploys the connector template
-during both install and upgrade. The supervisor
-then creates the connector pod on demand, and the complete telemetry path
-described above is available.
+AIO releases `2608`, `2609` and `2610` deploy the connector template during
+both install and upgrade, and Sites inherit `2609` by default. The
+supervisor then creates the connector pod on demand, and the complete
+telemetry path described above is available.
 
 AIO releases before 2607 deploy the OPC UA connector statically. AIO release `2607` is
 affected by [Microsoft known issue 1330](https://learn.microsoft.com/azure/iot-operations/troubleshoot/known-issues#opc-connector-template-missing),
@@ -30,8 +30,9 @@ that AIO release does not create the connector pod that publishes their telemetr
 
 - AIO must be installed on the cluster. Run `aio-install` first, or use the composed `samples/aio-with-opc-ua/manifest.yaml` to install AIO and the sample with one command.
 - The Site's `aioRelease` must point to an AIO release config under `parameters/aio-releases/`.
-- The deployment identity needs Contributor and Role Based Access Control Administrator at the deployment scope, with a condition that allows only the roles the content assigns. Owner also works. This sample grants Azure Event Hubs Data Sender to the AIO extension principal, so add that role to the condition, as [Assign Azure roles](../../../../docs/ci-cd-setup.md#3-assign-azure-roles) shows. Skip the grant by setting `createRoleAssignment: false` if the role is already granted at a higher scope.
-- Your principal also needs Kubernetes RBAC inside the cluster, because the `opc-plc-simulator` step applies the simulator through Arc cluster connect. Azure roles on the cluster resource authorize the connection rather than the operations that travel over it, so a principal without a binding sees `is forbidden` from the API server. The simulator manifest creates its own ServiceAccount, Role, and RoleBinding alongside the Deployment and Service, so the grant has to cover those. [docs/ci-cd-setup.md](../../../../docs/ci-cd-setup.md#kubernetes-rbac-for-arc-proxy-operations) covers both the Kubernetes RBAC and Azure RBAC routes, and [docs/troubleshooting.md](../../../../docs/troubleshooting.md) covers what to weigh when choosing the role.
+- cert-manager is enabled, because the simulator creates a local certificate.
+- The deployment identity needs Contributor at the deployment scope. This sample writes one role assignment, Azure Event Hubs Data Sender to the AIO extension principal, on the Event Hubs namespace it creates in the Site's resource group. Delegate only that role, at the Site's resource group, with Role Based Access Control Administrator and a condition, as [Assign Azure roles](../../../../docs/ci-cd-setup.md#3-assign-azure-roles) shows. Set `createRoleAssignment: false` when the role is already granted at a higher scope, or to grant it on the namespace after it exists. The sample then needs no role assignment rights. The composed `aio-with-opc-ua` sample also writes the `aio-install` roles.
+- Your principal also needs Kubernetes RBAC inside the cluster, because the `opc-plc-simulator` step applies the simulator through Arc cluster connect. Azure roles on the cluster resource authorize the connection rather than the operations that travel over it, so a principal without a binding sees `is forbidden` from the API server. The simulator manifest creates Deployments, Services, Issuers, Certificates, Secrets, Jobs, ConfigMaps, ServiceAccounts, Roles, and RoleBindings in `azure-iot-operations`, so the grant has to cover each of those kinds. [docs/ci-cd-setup.md](../../../../docs/ci-cd-setup.md#kubernetes-rbac-for-arc-proxy-operations) covers both the Kubernetes RBAC and Azure RBAC routes, and [docs/troubleshooting.md](../../../../docs/troubleshooting.md) covers what to weigh when choosing the role.
 
 ## Configure before deploying
 
@@ -79,11 +80,12 @@ For Event Hub egress, inspect incoming messages in the Azure portal under the de
 The Bicep deploy is incremental. To remove the OPC UA resources after a deploy:
 
 ```bash
-# Remove the asset, device, and dataflow ARM resources
-az resource delete --ids <assetResourceId> <deviceResourceId> <dataflowResourceId>
+# Remove the asset, device, dataflow, and Event Hub endpoint ARM resources
+az resource delete --ids <assetResourceId> <deviceResourceId> <dataflowResourceId> <dataflowEndpointResourceId>
 
-# From the repository root, remove the simulator objects
+# From the repository root, remove the simulator objects and its broker trust entry
 kubectl delete -f workspaces/iot-operations/samples/opc-ua-solution/opc-plc-simulator.k8s
+kubectl patch secret aio-opc-ua-broker-trust-list -n azure-iot-operations --type=merge -p '{"data":{"opcplc-000000.crt":null}}'
 
 # Optional: delete the Event Hub namespace if no other workloads use it
 az eventhubs namespace delete --name <eventHubName> --resource-group <rg>

@@ -70,7 +70,8 @@ executable preparation without deployment. Bare `validate` remains a
 structural check for library manifests that select no Sites. It also supports
 `--output json --projection publishable`, with its own
 [ValidationResult](run-output.md#validate-a-manifest).
-The [upgrade guide](migrating.md#removed-options) lists replaced preview options.
+The [Scale Kit upgrade guide](migrating.md#removed-options) lists replaced
+preview options.
 
 A library manifest that selects no Sites can be checked with `validate`.
 Pass a selector to plan that library against specific Sites.
@@ -101,14 +102,14 @@ and is shortened:
       Subscription: 00000000-0000-0000-0000-000000000000
       Resource group: rg-iot-seattle-dev
 
-  Steps (9):
+  Steps (10):
     - 1. global-edge-site (subscription): skipped for all 2 Sites
          templates/edge-site/subscription.bicep
          Reason: Runs at subscription scope. This Site has a resource group.
     + 3. schema-registry (resourceGroup)
          templates/deps/schema-registry.bicep
 
-  Operations: 18 total, 10 to run, 8 skipped
+  Operations: 20 total, 10 to run, 10 skipped
   Execution: up to 3 Sites at once
 ```
 
@@ -236,8 +237,11 @@ lookup fails. Content diagnostics identify causes such as
 preparation codes. Their summary, guidance and documentation come from the
 engine registry. The [diagnostic index](diagnostics.md) explains each code.
 
-Both JSON projections omit raw error messages and source excerpts.
-`local-private` can add recorded source, Site and step context.
+Both JSON projections omit raw error messages and source excerpts. In
+`local-private`, a diagnostic's `context` can add its recorded source
+location: `sourcePath`, `line` and `column`. When preparation kept a partial
+plan, `local-private` also includes it as `plan`, with the diagnostics of
+each Site under `plan.targets[].diagnostics`.
 Plain output groups identical public records as `N occurrences`.
 JSON retains each record and its private context, and `summary.diagnosticCount`
 is unchanged by presentation grouping. An occurrence is not an operation.

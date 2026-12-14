@@ -219,7 +219,7 @@ capability preflight.
 - **Unknown manifest keys are rejected** with a `did you mean` hint sourced
   from the canonical list (`apiVersion`, `kind`, `name`, `description`,
   `sites`, `selector`, `siteSelector`, `parallel`, `parameters`,
-  `parameterCompositions`, `steps`). `siteSelector` is the deprecated
+  `parameterCompositions`, `requiredFeatures`, `steps`). `siteSelector` is the deprecated
   spelling of `selector` and is still accepted.
 - **Selector parse errors** (duplicate non-`name` keys, malformed pairs) are surfaced as validation errors alongside other manifest issues, so you see every problem in one pass.
 - **Library manifests pass validation** because no targeting is structurally OK. Add `-l` when running `validate` to exercise the resolve path against real Sites.

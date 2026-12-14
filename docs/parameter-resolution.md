@@ -127,7 +127,7 @@ declarations live in the separate library of resource sets:
 
 A step that both consumes upstream outputs and feeds downstream consumers gets two files: one under `inputs/`, one under `outputs/`, named after the step (e.g. `inputs/aio-instance.yaml` and `outputs/aio-instance.yaml`).
 
-A file may instead be named for a class of steps when they all read the same upstream values. `inputs/catalog.yaml` is the input file every resource catalog family step reads, so one file serves each family a workspace adds. See [resource-catalog.md](resource-catalog.md).
+A file may instead be named for a class of steps when they all read the same upstream values. `inputs/catalog.yaml` is the wiring file every resource catalog family step reads, so one file serves each family a workspace adds. See [resource-catalog.md](resource-catalog.md).
 
 When one chaining file would be shared by multiple consumer steps **within the same manifest**, prefer one file per consumer step named `<manifest>-<step>.yaml` (e.g. `inputs/aio-upgrade-resolve-extensions.yaml`, `inputs/aio-upgrade-update-extensions.yaml`, and `inputs/aio-upgrade-deploy-release-resources.yaml`). A single shared file ends up with `{{ steps.X.outputs.Y }}` references that look forward from the perspective of the earliest consumer, which structural validation correctly rejects.
 
@@ -172,7 +172,7 @@ aioInstanceName: "{{ site.name }}-aio"
 schemaRegistryName: "{{ site.name }}-sr"
 adrNamespaceName: "{{ site.name }}-ns"
 tags:
-  environment: "{{ site.labels.environment }}"
+  environment: "{{ site.labels.environment? }}"
 ```
 
 When deploying:

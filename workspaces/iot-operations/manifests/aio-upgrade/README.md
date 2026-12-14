@@ -115,6 +115,9 @@ Microsoft's guidance governs.
 
 ## Prepare the upgrade
 
+The deployment identity needs Contributor at the Site's resource group. The
+upgrade creates no role assignments.
+
 For a configured Site, confirm it identifies the existing instance and
 cluster. Update `properties.aioRelease` on the Site or its inherited
 configuration. See [AIO releases](../../../../docs/aio-releases.md) for
@@ -123,9 +126,9 @@ AIO release selection.
 When you saved the installation's Site with `siteops inputs ... --save-site`,
 change `properties.aioRelease` in that file. Run this manifest with
 `--site-file FILE`, or with `-l name=<site>` when the file is in your
-configured Site inventory. Typed answers never change a saved Site. Prefer
-the saved Site for an installation you configured, because an instance ID
-cannot recover a custom Site name or earlier choices.
+configured Site inventory. Typed answers never change a configured Site.
+Prefer the Site you saved for an installation you configured, because an
+instance ID cannot recover a custom Site name or earlier choices.
 
 The AIO release pin also selects API versions for workload resources. Avoid
 applying resource sets between changing the pin and completing the upgrade.
@@ -134,8 +137,8 @@ identity settings, while applying the changes that the AIO release owns.
 
 ## Upgrade one instance with typed inputs
 
-For an existing instance without a saved Site, supply its resource ID, the
-target AIO release and your cert-manager answer:
+For an existing instance without a configured Site, supply its resource ID,
+the target AIO release and your cert-manager answer:
 
 ```text
 siteops deploy aio-upgrade --source "official@<release>" --input "instance=<AIO-instance-resource-ID>" --input aioRelease=2609 --input "enableCertManager=<true-or-false>"

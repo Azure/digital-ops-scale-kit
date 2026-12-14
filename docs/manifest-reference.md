@@ -383,7 +383,7 @@ output warnings array = [
 ```
 
 - `reports` is a mapping whose only key is `warnings`. Its value is the
-  literal name of a top-level template output, 1 to 256 printable
+  literal name of a template output at the top level, 1 to 256 printable
   characters. Kubectl, wait and include steps reject `reports`.
 - `validate` checks the declaration. `plan` and
   `deploy` also require the template to declare that output as an `array`.
@@ -419,6 +419,7 @@ output warnings array = [
 
 | Field | Required | Behavior |
 |-------|----------|----------|
+| `name` | yes | Step name, unique in the Manifest after includes are expanded. |
 | `type` | yes | `kubectl`. |
 | `operation` | yes | `apply`, the only supported operation. |
 | `arc.name` | yes | Name of the Arc cluster. Supports Site variables. |
@@ -467,6 +468,8 @@ until it reaches an expected value.
 
 | Field | Required | Behavior |
 |-------|----------|----------|
+| `name` | yes | Step name, unique in the Manifest after includes are expanded. |
+| `type` | yes | `wait`. |
 | `condition.type` | yes | Condition kind. Currently `arm-tag`. |
 | `condition.resourceId` | yes | Full ARM resource ID to poll. Supports template variables and `{{ steps.X.outputs.Y }}` references to prior steps. |
 | `condition.tagKey` | yes | Tag name to read. |
@@ -474,6 +477,7 @@ until it reaches an expected value.
 | `condition.failurePattern` | no | An `fnmatch` glob. A tag value matching it aborts the wait immediately instead of waiting for the timeout. Omit it to wait only for the expected value. |
 | `timeoutMinutes` | no (default 30) | Maximum minutes to wait before failing. |
 | `pollIntervalSeconds` | no (default 30) | Seconds between checks. |
+| `when` | no | Condition. See [Conditional steps](#conditional-steps). |
 
 Behavior notes:
 

@@ -7,16 +7,17 @@ or misses the environment it is meant to exercise.
 | Layer | Location | Needs | Runs |
 |---|---|---|---|
 | **Unit** | `tests/*.py` | Synthetic temporary files, with external tools injected or forbidden | Every change |
-| **Workspace** | `tests/workspace/` | The committed workspace, Azure CLI and Bicep, kubectl for executable capability preflight, and Bash for delivery-script checks | Every change |
-| **Integration** | `tests/integration/` | A live Azure subscription and an Arc-connected cluster | On request, and inside the E2E workflow |
+| **Workspace** | `tests/workspace/` | The committed workspace, Azure CLI and Bicep, kubectl for executable capability preflight, and Bash for delivery script checks | Every change |
+| **Integration** | `tests/integration/` | A live Azure subscription and a cluster connected to Azure Arc | On request, and inside the E2E workflow |
 | **E2E fixtures** | `tests/e2e/` | Rendered at runtime by the workflow | Not collected by pytest |
+| **Shared fixtures** | `tests/fixtures/` | Test harnesses, sample workspaces, bootstrap container files, and the frozen release baselines that [compatibility](fixtures/compatibility/README.md) describes | Read by unit tests, not collected by pytest |
 
 ```bash
 pytest tests/ -m "not integration" -n auto   # the per-change lane, what CI runs
 pytest tests/workspace -q                    # workspace contracts only
 ```
 
-Delivery-script checks use native Bash on Linux and macOS, and Git Bash from
+Delivery script checks use native Bash on Linux and macOS, and Git Bash from
 Git for Windows on Windows. The Windows WSL launcher is not a substitute for
 an installed shell. These checks run fake deployment commands and require no
 Azure authentication.
@@ -25,9 +26,9 @@ Azure authentication.
 
 **Unit** covers engine behavior without depending on committed workspace
 content or installed deployment tools: parsing, selector grammar, the merge
-order, polling and retry classification, and redaction. Build inputs under the
-test's temporary directory and inject local-tool behavior so the test does not
-change meaning with the host or workspace.
+order, polling and retry classification, and redaction. Build inputs under
+the test's temporary directory and inject the behavior of local tools so the
+test does not change meaning with the host or workspace.
 
 **Workspace** covers the committed content itself: that manifests validate, that
 chaining references resolve to outputs a producing step emits, that declarations

@@ -85,13 +85,17 @@ relative to the workspace, canonicalized, and deduplicated. A gated include cont
 its contracts unconditionally because the contract describes parameter
 identity and references, while rules over unselected collections bind nothing.
 
+`requiredFeatures:` also merges across includes, deduplicated, and a gated
+include contributes its features unconditionally.
+
 ## Standalone manifests vs partials
 
 Any manifest can be included. When it is, fields at the top level that only make sense for standalone deployment are silently ignored:
 
 - `name`, `description`, `selector`, `sites`, and `parallel` flow no further than the included file.
-- Only `steps:`, `parameters:` at manifest level, and
-  `parameterCompositions:` are spliced into the parent.
+- Only `steps:`, `parameters:` at manifest level,
+  `parameterCompositions:` and `requiredFeatures:` are spliced into the
+  parent.
 
 The convention for files authored primarily to be included is the `_` filename prefix (e.g., `_aio-fundamentals.yaml`, `_partial.yaml`). Standalone manifests such as `manifests/aio-install/manifest.yaml` exist as convenient starting points for `siteops deploy`. **Compositions should include the `_` partials, not the standalone manifests**, so that two siblings can share a common preamble without colliding on step names.
 

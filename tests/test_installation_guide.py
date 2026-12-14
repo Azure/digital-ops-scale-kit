@@ -19,7 +19,7 @@ from tests.verification_helpers import verified_observation
 from tests.yaml_documents import cached_safe_load
 
 GUIDE = Path(__file__).resolve().parent.parent / "docs" / "install-siteops.md"
-INSTALL_HEADING = "### 1. Install Site Ops and approve the official source\n"
+INSTALL_HEADING = "### 1. Install Site Ops and enroll the official source\n"
 CURL_FLAGS = [
     "-q", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https",
     "--tlsv1.2",
@@ -43,8 +43,8 @@ def test_root_quickstart_connects_install_to_aio_without_hiding_fleet_use():
         "To verify the script before it runs, or to pin a reviewed source commit",
         "https://github.com/cli/cli#installation",
         "Ubuntu 24.04's, are older",
-        "only from a source you approve",
-        "approves the `official` content source for 30 days",
+        "only from a source you enroll",
+        "enrolls the `official` content source for 30 days",
         "can renew with `siteops source enroll official`",
         "signed by the publisher's release workflow from its main branch",
         "runs it before anything is authenticated",
@@ -277,6 +277,74 @@ def test_project_source_renewal_and_saved_site_guide_are_executable():
     assert "name=plant-one,name=plant-two" not in guided
     normalized = " ".join(guided.split())
     assert "separate fleet deployment" in normalized and "already runs AIO" in normalized
+
+
+_TRUSTED_ROOT_LINE = '{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1"}\n'
+
+
+def _restricted_renewal_section():
+    guide = (GUIDE.parent / "projects.md").read_text(encoding="utf-8")
+    return guide.split("\n### Renew on a restricted network\n", 1)[1].split("\n### ", 1)[0]
+
+
+def _restricted_renewal_blocks():
+    fetch, renew = re.findall(r"```bash\n(.*?)\n```", _restricted_renewal_section(), re.DOTALL)
+    return fetch, renew
+
+
+@pytest.mark.parametrize("gh", ["succeeds", "fails"])
+def test_restricted_renewal_prints_a_trusted_root_digest_only_after_github_cli_succeeds(tmp_path, gh):
+    fetch, _ = _restricted_renewal_blocks()
+    (tmp_path / "bin").mkdir()
+    write_executable(tmp_path / "bin" / "gh", (
+        '#!/usr/bin/env bash\n[[ "$*" == "attestation trusted-root" ]] || exit 2\n'
+        + (f"printf '%s' {shlex.quote(_TRUSTED_ROOT_LINE)}\n" if gh == "succeeds" else "exit 1\n")
+    ))
+    # A pasted block runs in a shell without errexit, so the block itself must stop.
+    result = run_script(fetch, tmp_path, {}, shell_options=())
+    if gh == "fails":
+        assert result.returncode != 0
+        assert not re.search(r"[0-9a-f]{64}", result.stdout)
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.split()[0] == hashlib.sha256(_TRUSTED_ROOT_LINE.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("digest", ["matching", "different", "unreplaced"])
+def test_restricted_renewal_checks_the_digest_before_it_replaces_the_enrollment(tmp_path, digest):
+    _, renew = _restricted_renewal_blocks()
+    (tmp_path / "trusted-root.jsonl").write_bytes(_TRUSTED_ROOT_LINE.encode())
+    recorded = {
+        "matching": hashlib.sha256(_TRUSTED_ROOT_LINE.encode()).hexdigest(),
+        "different": "0" * 64,
+        "unreplaced": "<root-sha256>",
+    }[digest]
+    calls = tmp_path / "calls"
+    (tmp_path / "bin").mkdir()
+    write_executable(tmp_path / "bin" / "siteops", '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$CALLS"\n')
+    result = run_script(
+        renew.replace("<root-sha256>", recorded), tmp_path, {"CALLS": bash_path(calls)}, shell_options=(),
+    )
+    if digest != "matching":
+        assert result.returncode != 0
+        assert not calls.exists()
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls.read_text().splitlines() == [
+        "source remove official",
+        "--trust-policy policy.json --trusted-root trusted-root.jsonl source enroll official "
+        "--source github:Azure/digital-ops-scale-kit",
+    ]
+
+
+def test_restricted_renewal_policy_is_the_standard_policy_with_two_placeholders():
+    from siteops.source_profiles import OFFICIAL_SOURCE, standard_release_policy
+
+    documented = json.loads(re.search(r"```json\n(.*?)\n```", _restricted_renewal_section(), re.DOTALL)[1])
+    standard = json.loads(standard_release_policy(OFFICIAL_SOURCE.removeprefix("github:"), "0" * 64))
+    assert (documented.pop("validUntil"), documented.pop("trustedRootSha256")) == ("<valid-until>", "<root-sha256>")
+    del standard["validUntil"], standard["trustedRootSha256"]
+    assert documented == standard
 
 
 def test_guided_guide_selects_release_per_inline_site_then_configured_fleet():

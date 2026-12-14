@@ -28,15 +28,31 @@ The enablement template (`enable-secretsync.bicep`) creates:
 Secret Sync enablement uses a pipeline of three steps, named `resolve-aio`, `check-secretsync-prerequisites` and `secretsync`:
 
 ```
-resolve-aio                          secretsync
-┌──────────────────────────┐         ┌──────────────────────────────────┐
-│ Read-only instance lookup │────────▶│ Create MI, KV, FIC, SPC,        │
-│                           │ output  │ role assignments, instance update│
-│ Outputs:                  │ chain   │                                  │
-│  • CL name, namespace    │         │ Receives all values as params;   │
-│  • Cluster name, OIDC    │         │ shared workspace modules         │
-│  • Instance properties   │         │                                  │
-└──────────────────────────┘         └──────────────────────────────────┘
+resolve-aio
+┌────────────────────────────────────┐
+│ Reads the instance, writes nothing │
+│ Outputs:                           │
+│  • CL name, namespace              │
+│  • Cluster name, OIDC issuer       │
+│  • Instance properties             │
+└──────────────────┬─────────────────┘
+                   │ output chain
+                   ▼
+check-secretsync-prerequisites
+┌────────────────────────────────────┐
+│ Reads the cluster and stops before │
+│ any write without OIDC issuer and  │
+│ workload identity                  │
+└──────────────────┬─────────────────┘
+                   │ checked issuer, with the resolve-aio outputs
+                   ▼
+secretsync
+┌────────────────────────────────────┐
+│ Creates MI, KV, FIC, SPC, role     │
+│ assignments, instance update       │
+│ Receives all values as parameters  │
+│ Uses shared workspace modules      │
+└────────────────────────────────────┘
 ```
 
 `resolve-aio.bicep` only reads resources and outputs everything downstream needs. Between the two, `check-secretsync-prerequisites` reads the cluster and stops before any Secret Sync write when its OIDC issuer or workload identity is not enabled, or when the selected issuer URL is empty or not HTTPS. The `secretsync` step deploys `enable-secretsync.bicep`, which receives those values via [output chaining](parameter-resolution.md#output-chaining) and provisions the Secret Sync resources. Later steps read its outputs as `{{ steps.secretsync.outputs.<name> }}`. The split keeps `enable-secretsync.bicep` portable across naming conventions.
@@ -98,13 +114,13 @@ properties:
     enableSecretSync: true
 ```
 
-Then deploy with `aio-install` as usual. The resolve-aio and secretsync steps run automatically after the AIO instance is configured:
+Then deploy with `aio-install` as usual. The `resolve-aio`, `check-secretsync-prerequisites` and `secretsync` steps run automatically after the AIO instance is configured:
 
 ```bash
 siteops -w workspaces/iot-operations deploy aio-install -l "name=my-site"
 ```
 
-Both steps are gated by a `when` condition on their includes in `aio-install` and only run for Sites that have `enableSecretSync: true`.
+These steps are gated by a `when` condition on their includes in `aio-install` and only run for Sites that have `enableSecretSync: true`.
 
 ### Option 2: Standalone enablement on existing instances
 
@@ -140,7 +156,7 @@ In CI, enable Secret Sync for each Site via the `SITE_OVERRIDES` secret:
 
 ## Bringing your own Key Vault
 
-By default, the enablement template creates a new Key Vault in the deployment resource group. To use an existing Key Vault, including one in a different resource group, pass its resource ID:
+By default, the enablement template creates a new Key Vault in the deployment resource group. To use an existing Key Vault in the Site's subscription, including one in a different resource group, pass its resource ID:
 
 ```yaml
 # workspaces/iot-operations/sites.local/my-site.yaml
@@ -307,6 +323,7 @@ templates/
 │       ├── resolve-custom-location.bicep    # CL resource ID → name, namespace, hostResourceId
 │       └── resolve-cluster.bicep            # Cluster resource ID → name, OIDC issuer URLs
 └── secretsync/
+    ├── check-prerequisites.bicep            # Checks OIDC issuer and workload identity before any write
     ├── enable-secretsync.bicep              # Creates MI, KV, roles, FIC, SPC, instance update
     ├── sync-secrets.bicep                   # Syncs N KV secrets to K8s secrets in one deploy
     ├── spc-objects.bicep                    # Shared SPC objects derivation, imported by both writers
@@ -325,8 +342,8 @@ Callers deploy `resolve-aio.bicep`. It is a dispatcher on `aioApiVersion` (sourc
 |--------|-------|---------|
 | `aio/resolve-aio.bicep` | `aioInstanceName`, `aioApiVersion` | All infrastructure names + instance properties |
 | `aio/modules/resolve-instance-<v>.bicep` | `aioInstanceName` | Instance fields read at API version `<v>` |
-| `common/modules/resolve-custom-location.bicep` | CL resource ID | `name`, `namespace`, `hostResourceId` |
-| `common/modules/resolve-cluster.bicep` | Cluster resource ID | `name`, `oidcIssuerUrl`, `selfHostedIssuerUrl` |
+| `common/modules/resolve-custom-location.bicep` | CL resource ID | `name`, `id`, `namespace`, `hostResourceId`, `clusterExtensionIds` |
+| `common/modules/resolve-cluster.bicep` | Cluster resource ID | `name`, `id`, `oidcIssuerUrl`, `selfHostedIssuerUrl` |
 
 These modules use Bicep's **module boundary** pattern: runtime resource IDs passed as module parameters become values known at compile time inside the module, enabling chained `existing` resource lookups.
 
@@ -336,12 +353,13 @@ These modules use Bicep's **module boundary** pattern: runtime resource IDs pass
 |--------|---------|
 | `aio/modules/update-instance.bicep` | Safe instance PUT that forwards all writable properties for the pinned API version, with conditional identity handling |
 | `secretsync/modules/keyvault-roles.bicep` | Key Vault role assignments via module scope, supporting Key Vaults in other resource groups |
+| `secretsync/modules/read-spc-objects.bicep` | Reads `objects` from the existing Secret Provider Class so enablement preserves them |
 
 ## Troubleshooting
 
 ### "Condition not met" (steps skipped)
 
-In `aio-install`, the includes that add the resolve-aio and secretsync steps carry `when: "{{ site.properties.deployOptions.enableSecretSync }}"`. The standalone `secretsync` manifest has no such gate. Ensure your Site (or its base template) sets this to `true`:
+In `aio-install`, the includes that add the `resolve-aio`, `check-secretsync-prerequisites` and `secretsync` steps carry `when: "{{ site.properties.deployOptions.enableSecretSync }}"`. The standalone `secretsync` manifest has no such gate. Ensure your Site (or its base template) sets this to `true`:
 
 ```yaml
 properties:

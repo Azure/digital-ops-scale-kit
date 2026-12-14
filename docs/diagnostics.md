@@ -16,9 +16,10 @@ The command a guidance names reaches the same content and Sites only with the
 options that chose them. Keep `-w`, `--project`, `--extra-sites-dir`,
 `--approved-source`, `--trust-policy` and `--trusted-root` before the command,
 and `--source`, `--offline-content`, `-l`, `--site-file`, `--input` and
-`--input-file` after it. Leave out the options the named command does not
-accept: `--yes`, which only `deploy` accepts, and for `validate` also `-p` and
-`--describe`. For example, after
+`--input-file` after it. Leave out options the named command does not
+accept. Only `deploy` accepts `--yes`. `validate` also takes no `-p` or
+`--describe`, and `inputs` takes neither those nor `-l` or `--site-file`.
+For example, after
 `siteops --approved-source official --project ops deploy aio-install -l site=munich --yes`
 reports a preparation diagnostic, run
 `siteops --approved-source official --project ops plan aio-install -l site=munich`.
@@ -295,7 +296,7 @@ or `--project`. For typed answers, run `siteops inputs <manifest>` with the same
 `--input` and `--input-file` answers to see the problem and the declared input
 contract. Add `--read-resources` when an answer is an Azure resource ID, because
 `inputs` reads declared resources only then. `inputs` does not accept `-l`,
-`--site-file` or `--yes`.
+`--site-file`, `-p`, `--describe` or `--yes`.
 
 ## lookup.missing
 ## lookup.incomplete
@@ -424,7 +425,8 @@ enrolled names, or enroll one with `siteops source enroll NAME`.
 
 The approved source's enrollment has expired. Renew it with
 `siteops source enroll NAME`. For a custom policy, remove the name and enroll it
-again with reviewed trust files.
+again with reviewed trust files. On a machine that cannot renew online, follow
+[Renew on a restricted network](projects.md#renew-on-a-restricted-network).
 
 ## cache.missing
 ## cache.proof-missing
@@ -532,6 +534,10 @@ Site Ops cannot supervise its Azure CLI call to the end:
   restores a SIGCHLD it starts with ignored, so this message comes from a
   program that runs Site Ops in its own process. Restore the default action
   there before it calls Site Ops.
+
+A wait step treats a poll that fails in one of these ways, or by exceeding
+the output limit above, as a failed poll and keeps polling. When it stops
+after too many consecutive failed polls, it reports this category.
 
 Provider groups count logical Site Ops operations, not provider attempts,
 Sites or nested ARM operations. Failed and unknown groups stay distinct.

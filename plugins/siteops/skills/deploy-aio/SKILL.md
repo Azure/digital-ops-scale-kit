@@ -71,21 +71,32 @@ az account show --query "{subscription:name, user:user.name}" --output table
 If `siteops` is not found, check whether the install-siteops skill
 installed it in this conversation. If it did, run Site Ops by the full path
 that skill reported. If not, offer to install it with the install-siteops
-skill and continue after it succeeds. Site Ops needs GitHub CLI 2.95 or
-newer, without a login, to verify published content. If Azure CLI reports
-no account, ask the user to run `az login` themselves.
+skill and continue after it succeeds. Site Ops needs GitHub CLI 2.95 or a
+later 2.x release, without a login, to verify published content. If Azure CLI
+reports no account, ask the user to run `az login` themselves.
 
-Installing AIO creates role assignments. The deployment identity, here the
-identity signed in to Azure CLI, needs Contributor and Role Based Access
-Control Administrator at the deployment scope, the cluster's resource
-group, with a condition that allows only the roles the content assigns.
-Owner also works. Mention this once, with a link to
+Installation and Secret Sync enablement create role assignments. The
+deployment identity, here the identity signed in to Azure CLI, needs
+Contributor at the deployment scope, the cluster's resource group, and Role
+Based Access Control Administrator with a condition that allows only the
+roles the chosen operation writes:
+
+- `aio-install` writes Storage Blob Data Contributor on the schema
+  registry's storage container and Azure Device Registry Administrator on
+  the schema registry. Delegate those at the cluster's resource group.
+- Secret Sync enablement, with `enableSecretSync=true` or in standalone
+  `secretsync`, writes Key Vault Secrets User and Key Vault Reader on the
+  vault. Delegate those two at the cluster's resource group when Secret Sync
+  creates the vault, or at the vault for `existingVault`. A vault in another
+  resource group also needs permission to deploy in that resource group.
+
+Mention this once, with a link to
 [Assign Azure roles](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/ci-cd-setup.md#3-assign-azure-roles),
-which lists the roles and the condition. With v1.0.0b7, link the role setup
-in
-[that release's CI/CD setup guide](https://github.com/Azure/digital-ops-scale-kit/blob/v1.0.0b7/docs/ci-cd-setup.md#3-assign-azure-roles)
-instead, because its `aio-install` also assigns Contributor on the schema
-registry. Site Ops does not check these roles before the deployment starts.
+which lists the roles and the condition. With v1.0.0b7, also say that its
+`aio-install` assigns Contributor to the AIO extension on the schema
+registry instead of Azure Device Registry Administrator, so the condition
+allows Contributor's ID in its place. Site Ops does not check these roles
+before the deployment starts.
 
 ## 3. Choose an approved source and release
 

@@ -5,8 +5,9 @@ Reference sample that synchronizes a set of Key Vault secrets to Kubernetes Secr
 ## What this sample does
 
 1. **resolve-aio**: reads instance and custom location names from the existing AIO instance.
-2. **secretsync** (`enable-secretsync`): provisions the Secret Sync infrastructure on the resource group: a user-assigned managed identity, a Key Vault, role assignments, a federated identity credential, and the default Secret Provider Class. Updates the AIO instance to point at the new SPC as its default.
-3. **sync-secrets** (`sync-secrets.bicep`): writes the configured Key Vault secrets, updates the default SPC's `properties.objects` to include every entry, and creates one SecretSync ARM resource per distinct `kubernetesSecretName`. Entries that share a `kubernetesSecretName` are grouped into one Kubernetes Secret with multiple keys.
+2. **check-secretsync-prerequisites** (`check-prerequisites.bicep`): reads the cluster and stops before any Secret Sync write when its OIDC issuer or workload identity is not enabled.
+3. **secretsync** (`enable-secretsync.bicep`): provisions the Secret Sync infrastructure on the resource group: a user-assigned managed identity, a Key Vault, role assignments, a federated identity credential, and the default Secret Provider Class. Updates the AIO instance to point at the new SPC as its default.
+4. **sync-secrets** (`sync-secrets.bicep`): writes the configured Key Vault secrets, updates the default SPC's `properties.objects` to include every entry, and creates one SecretSync ARM resource per distinct `kubernetesSecretName`. Entries that share a `kubernetesSecretName` are grouped into one Kubernetes Secret with multiple keys.
 
 The SecretSync controller on the cluster resolves each SecretSync, exchanges its OIDC token for an Azure AD token via the federated identity credential, reads the Key Vault secret using the managed identity, and writes the value into a Kubernetes Secret on the cluster. Materialized Secrets are consumable by AIO workloads in the AIO namespace.
 
@@ -96,7 +97,7 @@ In CI, set the `SITE_OVERRIDES` secret. Keys in dot notation expand into the sam
 }
 ```
 
-Two behaviors are worth knowing when you override:
+When you override:
 
 - `secretValues` is a map, so an overlay merges key by key. Supply only the values you want to replace and the rest of the declared defaults stay in place.
 - `secrets` is a list, so an overlay replaces it wholesale. Restate the entries you want when you override it.
@@ -138,7 +139,7 @@ az resource delete --ids <secretSyncResourceId>
 
 The default SPC is written by both `enable-secretsync.bicep` and `sync-secrets.bicep`, and an ARM PUT replaces the fields it omits. Enablement does not own `properties.objects`. It writes the shared derivation when the Site declares secrets, and otherwise reads the current value off the class and writes it back, so a platform install never drops an object list it did not set.
 
-Two implications worth knowing for ongoing operations:
+For ongoing operations:
 
 - **Declaring `secrets` where both writers see it keeps them in agreement.** Manifest level, or a Site's `parameters`, puts the array in front of both templates, and both derive the object list from `templates/secretsync/spc-objects.bicep` so the documents are identical. An array attached to a single step reaches only that step.
 - **The declaration is the source of truth.** Entries added out of band via `az iot ops secretsync secret set` are replaced the next time a template runs with declared secrets. Pick one source of truth per cluster.

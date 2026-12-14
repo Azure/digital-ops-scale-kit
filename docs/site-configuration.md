@@ -194,7 +194,7 @@ Simple strings for **filtering** and **conditionals**:
 
 ```yaml
 labels:
-  environment: prod        # Filter: siteops deploy -l "environment=prod"
+  environment: prod        # Filter: siteops deploy <manifest> -l "environment=prod"
   city: Seattle            # Template variable: {{ site.labels.city }}
 ```
 
@@ -500,8 +500,8 @@ siteops -w workspace --extra-sites-dir ./tests/e2e/sites sites
 SITEOPS_EXTRA_SITES_DIRS=/path/to/lib-sites siteops -w workspace sites
 ```
 
-When both are provided, the CLI flag wins and an INFO log records that
-the env var was ignored.
+When both are provided, the CLI flag wins, and Site Ops prints a note on
+stderr that `SITEOPS_EXTRA_SITES_DIRS` was ignored.
 
 **Merge order (full)**:
 
@@ -623,7 +623,7 @@ namespace for templates.
 | Aspect | `kind: Site` | `kind: SiteTemplate` |
 |--------|--------------|----------------------|
 | Can be deployed | Yes | No |
-| Can be inherited from | Yes | Yes |
+| Can be inherited from | No | Yes |
 | Requires subscription/location | Yes | No |
 | Discovered by `siteops sites` | Yes | No |
 
@@ -661,22 +661,24 @@ siteops plan aio-install -l name=a,name=b          # multi-site (name OR-combine
 
 ## Scaling to a fleet
 
-Once you pass a handful of Sites, composing on two axes (region by environment) duplicates environment config across `<region>-dev.yaml` and `<region>-prod.yaml`. The recommended pattern: introduce intermediate `SiteTemplate` files so each concrete Site inherits one chain.
+Once you pass a handful of Sites, move the values they share into intermediate `SiteTemplate` files, so each Site inherits one chain. Each file has one parent, so a value shared across regions, such as prod settings, repeats in each region's template.
 
 ```
 sites/
-├── base-site.yaml                # workspace defaults
+├── base-site.yaml                # SiteTemplate: workspace defaults
 ├── shared/
-│   ├── env-dev.yaml              # SiteTemplate: dev-only labels + parameters
-│   ├── env-prod.yaml             # SiteTemplate: prod-only labels + parameters
-│   ├── region-eu.yaml            # SiteTemplate: location, country labels
-│   └── region-eu-prod.yaml       # SiteTemplate: inherits region-eu, then env-prod
+│   ├── region-eu.yaml            # SiteTemplate: inherits base-site, sets location, country labels
+│   └── region-eu-prod.yaml       # SiteTemplate: inherits region-eu, adds prod labels + parameters
 ├── munich-dev.yaml               # Site: inherits shared/region-eu.yaml + dev override
 ├── munich-prod.yaml              # Site: inherits shared/region-eu-prod.yaml
 └── ...
 ```
 
-Each concrete Site declares a single `inherits:` parent. The intermediate `SiteTemplate` files capture the axes shared across Sites, so adding a new region or environment changes one file instead of N files across N regions.
+Each Site and `SiteTemplate` declares at most one `inherits:` parent, so
+`munich-prod.yaml` reaches `base-site.yaml` through one chain:
+`region-eu-prod.yaml`, then `region-eu.yaml`. The intermediate `SiteTemplate`
+files capture the values that Sites share, so a change to one of them edits
+one file instead of every Site that uses it.
 
 For an AIO fleet, use one resource group per AIO instance. Each Site deploys into its `resourceGroup`, which is its Arc cluster's resource group, so connect each cluster in its own resource group. Set `resourceGroup` on each concrete Site, not in a shared `SiteTemplate`.
 
