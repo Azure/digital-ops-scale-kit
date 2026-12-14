@@ -580,9 +580,9 @@ at that scope:
   [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists an omitted
   role for that operation, add it to the condition. Where the role table there
   names a setting for that role, you can instead set that setting and grant
-  yourself every role that the setting leaves to you. Role assignments are
-  additive, so Owner or User Access Administrator on the deployment identity
-  would defeat the condition. Do not grant either as a workaround.
+  every role that the setting leaves to you. Role assignments are additive, so
+  Owner or User Access Administrator on the deployment identity would defeat
+  the condition. Do not grant either as a workaround.
 - A resource write in a deployment at the Site's resource group: Contributor
   there is the usual fit, and all that `aio-upgrade` needs.
 - A read: Reader, or a narrower role that allows that read, can be enough.
