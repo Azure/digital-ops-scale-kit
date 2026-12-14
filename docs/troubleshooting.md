@@ -576,13 +576,13 @@ at that scope:
   OPC UA solution sample do unless their skip setting is set. Delegate Role
   Based Access Control Administrator with a condition that allows only the
   roles that operation writes. The condition limits this delegation to those
-  roles, so a role that it leaves out is denied the same way. Add a role to
-  the condition only when
+  roles, so a role that it omits is denied the same way. For a role that the
+  operation writes and the condition omits, add it to the condition when
   [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists it for that
-  operation. Do not grant Owner or User Access Administrator, or assign the
-  left out role outside the condition, as a workaround. Azure role
-  assignments are additive, so any of these removes the protection that the
-  condition gives.
+  operation, or grant it yourself and set the skip setting that the table
+  names for it. Role assignments are additive, so Owner or User Access
+  Administrator on the deployment identity would defeat the condition. Do not
+  grant either as a workaround.
 - A resource write in a deployment at the Site's resource group: Contributor
   there is the usual fit, and all that `aio-upgrade` needs.
 - A read: Reader, or a narrower role that allows that read, can be enough.
