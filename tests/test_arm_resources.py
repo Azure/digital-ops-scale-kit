@@ -5,7 +5,6 @@ import io
 import json
 import math
 import os
-import random
 import subprocess
 import sys
 import threading
@@ -35,6 +34,13 @@ from siteops.arm_resources import (
 from siteops.compilation import VersionProvenance
 from siteops.planning import CapabilityProviderIdentity
 from siteops.process_args import prepare_process_args
+from tests.azure_cli_stderr import (
+    BEARER_REFUSAL,
+    RECORDED_REST,
+    RECORDED_SDK,
+    read_cases,
+    rest_form,
+)
 from tests.process_doubles import PosixLauncher, PosixSystem
 
 RESOURCE_ID = (
@@ -540,6 +546,8 @@ def test_read_errors_carry_their_remedy(code, remedy):
     [
         (b"", "INVALID_OBSERVATION"),
         (b"not json" + ISSUER.encode(), "INVALID_OBSERVATION"),
+        # Python converts no integer of more than 4,300 digits, so `json.loads` raises a plain ValueError.
+        (b'{"n": ' + b"1" * 5000 + b"}", "INVALID_OBSERVATION"),
         (b"[]", "INVALID_OBSERVATION"),
         (response(location=None), "INVALID_OBSERVATION"),
         (response(id=RESOURCE_ID.replace("cluster-1", "cluster-other")), "INVALID_OBSERVATION"),
@@ -702,7 +710,7 @@ def test_a_call_limit_counts_the_process_startup(controlled_process, monkeypatch
 
     monkeypatch.setattr(arm_resources_azure_cli.subprocess, "Popen", slow_launch)
     with pytest.raises(ArmResourceError) as error:
-        arm_resources_azure_cli._run_az(["az", "group", "exists"], timeout=2.0)
+        arm_resources_azure_cli._run_az(["az", "group", "exists"], command=azure_cli_errors.Command.LOCAL, timeout=2.0)
     assert error.value.code == "TIMEOUT"
     assert 2.0 <= cli.now <= 2.1
 
@@ -721,7 +729,7 @@ def test_a_call_limit_can_shorten_the_cli_deadline_but_never_extend_it(controlle
     process.stderr = cli
     run(process)
     with pytest.raises(ArmResourceError) as error:
-        arm_resources_azure_cli._run_az(["az", "group", "exists"], timeout=limit)
+        arm_resources_azure_cli._run_az(["az", "group", "exists"], command=azure_cli_errors.Command.LOCAL, timeout=limit)
     assert error.value.code == "TIMEOUT"
     assert ends_at <= cli.now <= ends_at + 0.1
     assert process.stopped
@@ -1803,7 +1811,7 @@ class ScriptedAzureCli:
         self.routes.setdefault(key, []).extend(answers)
         return self
 
-    def run(self, argv, *, timeout=None, input=None, stdout_limit=None, environment=None):
+    def run(self, argv, *, command=None, timeout=None, input=None, stdout_limit=None, environment=None):
         with self._lock:
             key = "cloud" if argv[1:] == CLOUD else self.destination(input)
             self.calls.append(SimpleNamespace(
@@ -2164,7 +2172,8 @@ def test_a_repeated_continuation_fails_the_list(azure_cli):
 @pytest.mark.parametrize(
     ("answer", "code"),
     [
-        pytest.param((1, b"", b"ERROR: (AuthorizationFailed) denied"), "FORBIDDEN", id="denied"),
+        # `az cloud show` sends no request, so it fails only on its own.
+        pytest.param((1, b"", b"ERROR: The cloud 'AzureCloud' is not registered.\n"), "FAILED", id="not-registered"),
         pytest.param((0, b"not json", b""), "INVALID_OBSERVATION", id="not-json"),
         pytest.param([cloud()], "INVALID_ENDPOINT", id="not-an-object"),
         pytest.param({"endpoints": []}, "INVALID_ENDPOINT", id="endpoints-not-an-object"),
@@ -2247,7 +2256,8 @@ def test_a_cloud_endpoint_of_an_https_host_gives_its_origin(endpoint, origin):
         pytest.param([cluster()], "INVALID_OBSERVATION", id="not-an-object"),
         pytest.param((0, b"", b""), "INVALID_OBSERVATION", id="empty"),
         pytest.param((0, b"<html>", b""), "INVALID_OBSERVATION", id="not-json"),
-        pytest.param((1, b"", b"ERROR: (ResourceNotFound) not found"), "NOT_FOUND", id="absent"),
+        pytest.param((0, b'{"id": ' + b"1" * 5000 + b"}", b""), "INVALID_OBSERVATION", id="integer-too-long"),
+        pytest.param((1, b"", rest_form("Not Found", "ResourceNotFound")), "NOT_FOUND", id="absent"),
     ],
 )
 def test_the_cluster_read_must_return_the_requested_cluster(azure_cli, answer, code):
@@ -2670,304 +2680,6 @@ def test_filters_match_every_field_ignoring_ascii_case_only():
             arm_resources.filter_items(items, invalid)
 
 
-# Azure CLI 2.70.0 and 2.94.1 wrote these, byte for byte, for a failed `az rest`
-# call against a loopback server answering each status, with an ARM error body
-# unless noted.
-def rest_form(reason, code=None, body=None):
-    text = body if body is not None else json.dumps({"error": {"code": code, "message": "Synthetic message."}})
-    return f"ERROR: {reason}({text})\n".encode() if text else f"ERROR: {reason}\n".encode()
-
-
-REST_FORMS = [
-    pytest.param(rest_form("Bad Request", "InvalidParameter"), "FAILED", id="400"),
-    pytest.param(rest_form("Unauthorized", "AuthenticationFailed"), "FAILED", id="401"),
-    pytest.param(
-        rest_form("Unauthorized", "InvalidAuthenticationToken")
-        + b"Interactive authentication is needed. Please run:\naz logout\naz login\n",
-        "NOT_LOGGED_IN", id="401-with-challenge",
-    ),
-    pytest.param(rest_form("Forbidden", "AuthorizationFailed"), "FORBIDDEN", id="403"),
-    pytest.param(rest_form("Not Found", "ResourceNotFound"), "NOT_FOUND", id="404"),
-    pytest.param(rest_form("Not Found", "ResourceGroupNotFound"), "NOT_FOUND", id="404-group"),
-    pytest.param(rest_form("Conflict", "Conflict"), "FAILED", id="409"),
-    pytest.param(rest_form("Too Many Requests", "TooManyRequests"), "THROTTLED", id="429"),
-    pytest.param(rest_form("Too Many Requests", "SubscriptionRequestsThrottled"), "THROTTLED", id="429-subscription"),
-    # AKS's resource provider answers a throttled request with the code `Throttled`.
-    pytest.param(rest_form("Too Many Requests", "Throttled"), "THROTTLED", id="429-throttled"),
-    pytest.param(rest_form("", "Throttled"), "THROTTLED", id="429-throttled-without-reason"),
-    pytest.param(rest_form("Internal Server Error", "InternalServerError"), "SERVER_ERROR", id="500"),
-    pytest.param(
-        rest_form("Internal Server Error", body=json.dumps(
-            {"error": {"code": "InternalServerError", "message": "The resource was not found in a cache."}},
-        )),
-        "SERVER_ERROR", id="500-saying-not-found",
-    ),
-    pytest.param(rest_form("Bad Gateway", "BadGateway"), "SERVER_ERROR", id="502"),
-    pytest.param(rest_form("Service Unavailable", "ServiceUnavailable"), "SERVER_ERROR", id="503"),
-    pytest.param(rest_form("Gateway Timeout", "GatewayTimeout"), "SERVER_ERROR", id="504"),
-    pytest.param(rest_form("Internal Server Error", body="<html>Synthetic failure.</html>"), "SERVER_ERROR",
-                 id="500-not-json"),
-    pytest.param(rest_form("", "ServiceUnavailable"), "SERVER_ERROR", id="503-without-reason"),
-    pytest.param(rest_form("Bad Gateway", body=""), "SERVER_ERROR", id="502-without-body"),
-    pytest.param(
-        b"ERROR: The command failed with an unexpected error. Here is the traceback:\n"
-        b"ERROR: HTTPConnectionPool(host='127.0.0.1', port=<port>): Max retries exceeded with url: /x "
-        b"(Caused by NewConnectionError(\"Failed to establish a new connection\"))\nTraceback (most recent call last):\n",
-        "FAILED", id="connection-refused",
-    ),
-    pytest.param(
-        b"ERROR: HTTPSConnectionPool(host='127.0.0.1', port=<port>): Max retries exceeded with url: /x "
-        b"(Caused by SSLError(SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify "
-        b"failed: self-signed certificate (_ssl.c:1085)')))\nCertificate verification failed. This typically "
-        b"happens when using Azure CLI behind a proxy that intercepts traffic with a self-signed certificate.\n",
-        "FAILED", id="untrusted-certificate",
-    ),
-]
-
-
-# What both versions wrote for `az resource show`, through the handler that reports an Azure SDK error.
-def sdk_form(code, message="Synthetic message."):
-    return f"ERROR: ({code}) {message}\nCode: {code}\nMessage: {message}\n".encode()
-
-
-# azure-core refuses to send a token to an `http` endpoint before any request.
-BEARER_REFUSAL = "Bearer token authentication is not permitted for non-TLS protected (non-https) URLs."
-
-
-SDK_FORMS = [
-    pytest.param(sdk_form("AuthorizationFailed"), "FORBIDDEN", id="403"),
-    pytest.param(sdk_form("ResourceNotFound"), "NOT_FOUND", id="404"),
-    pytest.param(sdk_form("ResourceGroupNotFound"), "NOT_FOUND", id="404-group"),
-    pytest.param(sdk_form("TooManyRequests"), "THROTTLED", id="429"),
-    pytest.param(sdk_form("SubscriptionRequestsThrottled"), "THROTTLED", id="429-subscription"),
-    pytest.param(sdk_form("Throttled"), "THROTTLED", id="429-throttled"),
-    pytest.param(b"ERROR: Operation returned an invalid status 'Too Many Requests'\n", "THROTTLED",
-                 id="429-not-json"),
-    pytest.param(sdk_form("InternalServerError"), "SERVER_ERROR", id="500"),
-    pytest.param(sdk_form("InternalServerError", "The resource was not found in a cache."), "SERVER_ERROR",
-                 id="500-saying-not-found"),
-    pytest.param(sdk_form("BadGateway"), "SERVER_ERROR", id="502"),
-    pytest.param(sdk_form("ServiceUnavailable"), "SERVER_ERROR", id="503"),
-    pytest.param(sdk_form("GatewayTimeout"), "SERVER_ERROR", id="504"),
-    pytest.param(b"ERROR: Operation returned an invalid status 'Internal Server Error'\n", "SERVER_ERROR",
-                 id="500-not-json"),
-    pytest.param(f"ERROR: {BEARER_REFUSAL}\n".encode(), "INVALID_ENDPOINT", id="http-endpoint"),
-]
-
-
-@pytest.mark.parametrize(("stderr", "code"), [*REST_FORMS, *SDK_FORMS])
-def test_each_recorded_azure_cli_failure_has_one_category(stderr, code):
-    assert azure_cli_errors.classify(stderr) == code
-
-
-# Azure CLI's refusal to send a token over plain HTTP counts only as the whole of its first error line.
-# Quoted anywhere else, in a provider's message, a body or a later line, it names no endpoint.
-@pytest.mark.parametrize(("stderr", "code"), [
-    pytest.param(f"ERROR: {BEARER_REFUSAL}\r\n".encode(), "INVALID_ENDPOINT", id="crlf"),
-    pytest.param(f"ERROR: {BEARER_REFUSAL}".encode(), "INVALID_ENDPOINT", id="no-line-end"),
-    pytest.param(f"ERROR: {BEARER_REFUSAL}\nTo learn more, run az cloud show.\n".encode(), "INVALID_ENDPOINT",
-                 id="advice-after"),
-    pytest.param(sdk_form("ProviderSpecificFailure", BEARER_REFUSAL), "FAILED", id="unmapped-sdk-code"),
-    pytest.param(sdk_form("AuthorizationFailed", BEARER_REFUSAL), "FORBIDDEN", id="mapped-sdk-code"),
-    pytest.param(f"ERROR: {BEARER_REFUSAL} Retry later.\n".encode(), "FAILED", id="more-on-the-line"),
-    pytest.param(f"ERROR: The command failed.\n{BEARER_REFUSAL}\n".encode(), "FAILED", id="later-line"),
-    pytest.param(f"ERROR: The command failed.\nERROR: {BEARER_REFUSAL}\n".encode(), "FAILED",
-                 id="later-error-line"),
-    pytest.param(f"{BEARER_REFUSAL}\n".encode(), "FAILED", id="no-error-line"),
-    pytest.param(rest_form("Bad Request", body=json.dumps({"error": {"code": "X", "message": BEARER_REFUSAL}})),
-                 "FAILED", id="json-body"),
-    pytest.param(rest_form("Bad Request", body=BEARER_REFUSAL), "FAILED", id="text-body"),
-    pytest.param(rest_form("", body=json.dumps({"error": {"code": "X", "message": BEARER_REFUSAL}})), "FAILED",
-                 id="json-body-without-a-reason"),
-])
-def test_the_http_refusal_counts_only_as_azure_clis_own_first_error_line(stderr, code):
-    assert azure_cli_errors.classify(stderr) == code
-
-
-# The first `ERROR: ` line decides. A body is the server's text, so a line in it that looks like
-# another form decides nothing. Without an `ERROR: ` line, either Azure SDK form still decides.
-@pytest.mark.parametrize(("stderr", "code"), [
-    pytest.param(rest_form("Internal Server Error", body="<html>\n(ResourceNotFound) Synthetic.</html>"),
-                 "SERVER_ERROR", id="code-line-in-a-body"),
-    pytest.param(rest_form("Internal Server Error", body="ResourceNotFound) Synthetic."), "SERVER_ERROR",
-                 id="body-that-reads-as-a-code"),
-    pytest.param(rest_form("Conflict", body="<html>\n(TooManyRequests) Synthetic.</html>"), "FAILED",
-                 id="code-line-in-a-body-of-another-status"),
-    pytest.param(rest_form("Conflict", body="<html>\nOperation returned an invalid status 'Service Unavailable'"),
-                 "FAILED", id="status-line-in-a-body-of-another-status"),
-    pytest.param(rest_form("Not Found", body=' {"error": {"code": "SubscriptionNotFound"}}'), "SUBSCRIPTION_MISSING",
-                 id="body-after-a-space"),
-    pytest.param(rest_form("", body='\r\n\t{"error": {"code": "ServiceUnavailable"}}'), "SERVER_ERROR",
-                 id="body-after-white-space-without-a-reason"),
-    pytest.param(b"(TooManyRequests) Synthetic.\n", "THROTTLED", id="code-without-an-error-line"),
-    pytest.param(b"Operation returned an invalid status 'Bad Gateway'\n", "SERVER_ERROR",
-                 id="status-without-an-error-line"),
-])
-def test_the_first_error_line_names_the_failure_and_not_the_text_after_it(stderr, code):
-    assert azure_cli_errors.classify(stderr) == code
-
-
-def json_body(code, message):
-    return json.dumps({"error": {"code": code, "message": message}})
-
-
-# Azure CLI's own messages name a local failure, but an `az rest` body is the server's text however it reads.
-@pytest.mark.parametrize(("stderr", "code"), [
-    pytest.param(rest_form("Conflict", body="<html>\n(ResourceNotFound) Synthetic.</html>"), "FAILED",
-                 id="not-found-code-in-a-body"),
-    pytest.param(rest_form("Unauthorized", body="<html>\n(AuthorizationFailed) Synthetic.</html>"), "FAILED",
-                 id="401-with-a-forbidden-code-in-its-body"),
-    pytest.param(rest_form("Unauthorized", body=json_body("InvalidAuthenticationToken", "Run az login.")), "FAILED",
-                 id="401-whose-body-mentions-az-login"),
-    pytest.param(rest_form("Unauthorized", body="Please run 'az login' to setup account."), "FAILED",
-                 id="401-whose-text-body-mentions-az-login"),
-    pytest.param(rest_form("Conflict", body=json_body("Conflict", "Subscription 'x' not found.")), "FAILED",
-                 id="subscription-message-in-a-body"),
-    pytest.param(rest_form("", body=json_body("Conflict", "Please run 'az login'.")), "FAILED",
-                 id="az-login-in-a-body-without-a-reason"),
-    pytest.param(
-        rest_form("Unauthorized", body=json_body("InvalidAuthenticationToken", "Synthetic message."))
-        + b"Interactive authentication is needed. Please run:\naz logout\naz login\n",
-        "NOT_LOGGED_IN", id="advice-after-a-json-body",
-    ),
-    pytest.param(b"ERROR: Please run 'az login' to setup account.\n", "NOT_LOGGED_IN", id="advice-without-a-body"),
-    pytest.param(sdk_form("LinkedAuthorizationFailed", "The client does not have authorization to perform action."),
-                 "FORBIDDEN", id="sdk-message-keeps-its-text"),
-    pytest.param(rest_form("", body="<html>\n(ResourceNotFound) Synthetic.</html>"), "FAILED",
-                 id="not-found-code-in-a-body-without-a-reason"),
-    pytest.param(rest_form("", body="<html>\n(AuthorizationFailed) Synthetic.</html>"), "FAILED",
-                 id="forbidden-code-in-a-body-without-a-reason"),
-    pytest.param(rest_form("", body="Please run 'az login' to setup account."), "FAILED",
-                 id="az-login-in-a-text-body-without-a-reason"),
-    pytest.param(rest_form("", body="ResourceNotFound)Synthetic."), "FAILED",
-                 id="code-then-text-in-a-body-without-a-reason"),
-    pytest.param(b"ERROR: Conflict(1) (ResourceNotFound))\n", "FAILED", id="json-number-then-a-parenthesis"),
-    pytest.param(b'ERROR: Unauthorized("err") AuthorizationFailed)\n', "FAILED", id="json-text-then-a-parenthesis"),
-    pytest.param(
-        b'ERROR: Unauthorized({"error": {"code": "InvalidAuthenticationToken"}})\nPlease run az login)\n', "FAILED",
-        id="json-object-then-a-line-the-body-closes",
-    ),
-    pytest.param(
-        b'ERROR: Unauthorized({"error": {"code": "InvalidAuthenticationToken"}}) Please run az login\n', "FAILED",
-        id="json-object-then-text-on-its-line",
-    ),
-    pytest.param(
-        rest_form("Unauthorized", body='"Synthetic message."') + b"Please run 'az login' to setup account.\n",
-        "FAILED", id="text-after-a-json-body-that-is-not-an-object",
-    ),
-])
-def test_only_azure_cli_text_outside_a_body_names_a_local_failure(stderr, code):
-    assert azure_cli_errors.classify(stderr) == code
-
-
-# Azure CLI's own message can hold a parenthesis without being a response body.
-@pytest.mark.parametrize(("stderr", "code"), [
-    pytest.param(
-        b"ERROR: AADSTS50173: The provided grant has expired. TokensValidFrom date (before which tokens are not "
-        b"valid) is '2026-01-01'.\nInteractive authentication is needed. Please run:\naz login\n",
-        "NOT_LOGGED_IN", id="expired-grant",
-    ),
-    pytest.param(
-        b"ERROR: AADSTS50079: You must enroll in MFA to access '00000000' (Azure Resource Manager).\n"
-        b"Interactive authentication is needed. Please run:\naz login\n",
-        "NOT_LOGGED_IN", id="sign-in-needs-mfa",
-    ),
-    pytest.param(b"ERROR: Subscription '00000000-0000-0000-0000-000000000001' not found (check tenant).\n",
-                 "SUBSCRIPTION_MISSING", id="subscription-not-found"),
-    pytest.param(b"ERROR: Failed to authenticate (token expired). Please run 'az login' to setup account.\n",
-                 "NOT_LOGGED_IN", id="token-expired"),
-    pytest.param(b"ERROR: Sign in failed (1). Please run 'az login' to setup account.\n",
-                 "NOT_LOGGED_IN", id="number-in-parentheses"),
-])
-def test_azure_cli_s_own_message_with_a_parenthesis_names_its_local_failure(stderr, code):
-    assert azure_cli_errors.classify(stderr) == code
-
-
-# A server can word or space its reason phrase another way. The response keeps its body apart from Azure
-# CLI's text all the same: by the phrase's words, or by the JSON object only a response body holds.
-@pytest.mark.parametrize(("stderr", "code"), [
-    pytest.param(rest_form("Service  Unavailable", "ServiceUnavailable"), "SERVER_ERROR", id="two-spaces"),
-    pytest.param(rest_form("Service  Unavailable", body=""), "SERVER_ERROR", id="two-spaces-without-a-body"),
-    pytest.param(rest_form("Service\tUnavailable", "ServiceUnavailable"), "SERVER_ERROR", id="tab"),
-    pytest.param(rest_form("Error 503", "ServiceUnavailable"), "SERVER_ERROR", id="digits"),
-    pytest.param(rest_form("Conflict ", body=json_body("Conflict", "Please run 'az login'.")), "FAILED",
-                 id="space-before-the-body"),
-    pytest.param(rest_form("Conflict: retry", body=json_body("Conflict", "Subscription 'x' not found.")), "FAILED",
-                 id="punctuation"),
-    pytest.param(rest_form("Service Unavailable (maintenance)", "ServiceUnavailable"), "SERVER_ERROR",
-                 id="parenthesis-in-the-reason"),
-    pytest.param(rest_form("Conflict (retry)", body=json_body("Conflict", "Please run 'az login'.")), "FAILED",
-                 id="parenthesis-in-the-reason-before-a-body-that-mentions-az-login"),
-    pytest.param(rest_form("Conflict(retry)", "ServiceUnavailable"), "SERVER_ERROR",
-                 id="parenthesis-without-a-space-in-the-reason"),
-    pytest.param(rest_form("(retry)", "ServiceUnavailable"), "SERVER_ERROR", id="reason-that-starts-with-a-parenthesis"),
-])
-def test_a_response_worded_another_way_keeps_its_body_apart(stderr, code):
-    assert azure_cli_errors.classify(stderr) == code
-
-
-# An Azure SDK client's code can hold dots, underscores and hyphens. Its message is Azure CLI's text.
-@pytest.mark.parametrize(("stderr", "code"), [
-    pytest.param(sdk_form("Authorization_RequestDenied", "The client does not have authorization to perform action."),
-                 "FORBIDDEN", id="underscore"),
-    pytest.param(sdk_form("Auth.Denied", "The client does not have authorization to perform action."),
-                 "FORBIDDEN", id="dot"),
-    pytest.param(sdk_form("Token-Expired", "Please run 'az login' to setup account."), "NOT_LOGGED_IN", id="hyphen"),
-    pytest.param(b"ERROR: (Token-Expired)\nPlease run 'az login' to setup account.\n", "NOT_LOGGED_IN",
-                 id="code-at-the-line-end"),
-])
-def test_an_sdk_code_with_punctuation_keeps_its_message(stderr, code):
-    assert azure_cli_errors.classify(stderr) == code
-
-
-# Pieces of the forms Azure CLI writes, and of what a server or a broken pipe can put in them.
-_STDERR_PIECES = (
-    "ERROR: ", "ERROR: ", "(", ")", "({", "})", "{", "}", "[", "]", '"', "'", ":", ",", " ", "  ", "\t", "\r", "\n",
-    "\r\n", '{"error": {"code": "ServiceUnavailable"}}', '{"error": {"code": 1}}', '"error"', '"code"',
-    "Service Unavailable", "Conflict", "Unauthorized", "Not Found", "(ResourceNotFound)", "(Auth.Denied)",
-    "Code: ", "Message: ", "Operation returned an invalid status '", "Please run 'az login'", "az login",
-    "Subscription 'x' not found", "does not have authorization", "status code: 429", "503", "-", ".", "_",
-    "\u00e9", "\u0130", "\ufffd", "\x00", "\\", "null", "true", "1e999", "[" * 64,
-)
-
-
-def _adversarial_stderr(rng):
-    def pieces(most):
-        return "".join(rng.choice(_STDERR_PIECES) for _ in range(rng.randrange(most)))
-
-    shape = rng.random()
-    if shape < 0.1:
-        return bytes(rng.randrange(256) for _ in range(rng.randrange(1, 200)))
-    if shape < 0.6:
-        # The `az rest` layout, with anything in its reason, body and the text around them.
-        body = rng.choice(('{"error": {"code": "ServiceUnavailable"}}', '{"error": {"code": "TooManyRequests"}}', ""))
-        return f"{pieces(3)}ERROR: {pieces(6)}({pieces(2)}{body}{pieces(2)}){pieces(6)}".encode()
-    return pieces(40).encode("utf-8")
-
-
-@pytest.mark.parametrize("stderr", [
-    pytest.param(b'ERROR: Conflict\r(x)({"error": {"code": "ServiceUnavailable"}})\n', id="interior-cr"),
-    pytest.param(b'ERROR: Conflict\r\n({"error": {"code": "ServiceUnavailable"}})\n', id="crlf-before-the-body"),
-    pytest.param(b"ERROR: (" + b"[" * 100000 + b"\n", id="deep-nesting"),
-    pytest.param(b"ERROR: (" + b"(" * 5000 + b"{" * 5000 + b"\n", id="many-parentheses"),
-    pytest.param(b"\xff\xfe\x00ERROR: \x80(\x81)\n", id="not-utf-8"),
-    pytest.param(b"", id="empty"),
-])
-def test_the_classifier_names_a_category_for_any_stderr(stderr):
-    assert azure_cli_errors.classify(stderr) in arm_resources._ERROR_TEXT
-
-
-def test_the_classifier_names_a_category_for_random_stderr():
-    rng = random.Random(20261212)
-    for _ in range(3000):
-        stderr = _adversarial_stderr(rng)
-        try:
-            code = azure_cli_errors.classify(stderr)
-        except Exception as error:  # noqa: BLE001 - any exception is the failure under test
-            pytest.fail(f"classify raised {type(error).__name__} for {stderr!r}")
-        assert code in arm_resources._ERROR_TEXT, stderr
-
-
 @pytest.mark.parametrize("message", [
     process_supervision._unconfirmed("Azure CLI"),
     process_supervision._sigpipe_refusal("Azure CLI"),
@@ -3003,7 +2715,7 @@ def test_every_reader_error_has_a_guided_code():
     assert unregistered == list_only
 
 
-@pytest.mark.parametrize(("stderr", "code"), SDK_FORMS)
+@pytest.mark.parametrize(("stderr", "code"), read_cases(RECORDED_SDK))
 def test_a_failed_read_reports_its_category(controlled_process, stderr, code):
     run, _, _, _ = controlled_process
     run(FakeProcess(stderr=stderr, returncode=3 if code == "NOT_FOUND" else 1))
@@ -3023,7 +2735,7 @@ def test_a_read_learns_of_an_http_endpoint_from_its_own_call(controlled_process)
     assert len(calls) == 1 and "resource" in calls[0][0] and "cloud" not in calls[0][0]
 
 
-@pytest.mark.parametrize(("stderr", "code"), REST_FORMS)
+@pytest.mark.parametrize(("stderr", "code"), read_cases(RECORDED_REST))
 def test_a_failed_list_call_reports_its_category(azure_cli, stderr, code):
     azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, (1, b"", stderr))
     with pytest.raises(ArmResourceError) as error:

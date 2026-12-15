@@ -917,8 +917,12 @@ def run(
     Python leaves it, else `ProcessSupervisionError` before anything starts. A
     thread writes it once the process runs, then closes stdin. The exit status
     and output decide the outcome even when the process exits or closes stdin
-    before reading it all. A write that fails for another reason while the
-    process runs raises `ProcessSupervisionError`.
+    before reading it all. A write that fails for any other reason raises
+    `ProcessSupervisionError`, whether it fails while the process runs or
+    while the stop waits for the writer after the process exited. An
+    interrupt, an unconfirmed stop or Site Ops stopping still decides the
+    outcome first, and so does a timeout or an output limit reached before
+    the failure is seen.
 
     On the main thread, while Python's own SIGINT handler is installed, Ctrl+C
     is held from before the tree exists until it is stopped and closed. A
@@ -1121,6 +1125,10 @@ def _supervise(
         raise subprocess.TimeoutExpired(
             command, timeout, output=bytes(stdout.content), stderr=bytes(stderr.content),
         )
+    # The writer can fail after the loop's last check, while the stop waits for it. The stop has
+    # joined it by now, so the flag is final.
+    if write_failed.is_set():
+        raise ProcessSupervisionError(_input_failed(tool))
     if process.returncode is None:
         raise ProcessSupervisionError(f"Site Ops could not read the output of {tool}.")
     return Completed(process.returncode, bytes(stdout.content), bytes(stderr.content))

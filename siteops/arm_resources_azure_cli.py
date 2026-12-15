@@ -69,11 +69,12 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _run_az(
-    argv: list[str], *, timeout: float | None = None, input: bytes | None = None,
-    stdout_limit: int | None = None, environment: Mapping[str, str] | None = None,
+    argv: list[str], *, command: azure_cli_errors.Command, timeout: float | None = None,
+    input: bytes | None = None, stdout_limit: int | None = None, environment: Mapping[str, str] | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run one bounded az call. `timeout` can shorten the one-minute limit, never extend it.
 
+    `command` names the Azure CLI command `argv` runs, for reading its stderr.
     The limit counts from the call, so process startup is charged to it.
     `input` reaches Azure CLI on stdin. A list passes the output it has left
     as `stdout_limit`: stdout past it is `READ_INCOMPLETE`, and stderr past
@@ -104,7 +105,7 @@ def _run_az(
         # The process tree has stopped. Azure CLI can write its error before
         # it exits, so a recognized error names the cause more accurately than
         # the deadline does.
-        code = azure_cli_errors.classify(error.stderr or b"")
+        code = azure_cli_errors.classify(error.stderr or b"", command=command)
         raise ArmResourceError("TIMEOUT" if code == "FAILED" else code) from None
     except process_supervision.ProcessSupervisionError as error:
         # Site Ops wrote this message, about the Azure CLI call itself.
@@ -194,9 +195,9 @@ class AzureCliArmReader:
             "json",
             "--only-show-errors",
         ]
-        return_code, stdout, stderr = _run_az(argv, environment=environment)
+        return_code, stdout, stderr = _run_az(argv, command=azure_cli_errors.Command.SDK, environment=environment)
         if return_code:
-            raise ArmResourceError(azure_cli_errors.classify(stderr))
+            raise ArmResourceError(azure_cli_errors.classify(stderr, command=azure_cli_errors.Command.SDK))
         document = _json_document(stdout)
         if not isinstance(document, dict):
             raise ArmResourceError("INVALID_OBSERVATION")
@@ -280,7 +281,8 @@ def _configuration(tool: str, environment: Mapping[str, str]) -> tuple[str, tupl
 def _json_document(stdout: bytes) -> object:
     try:
         return json.loads(stdout.decode("utf-8"), object_pairs_hook=_unique_object)
-    except (UnicodeError, json.JSONDecodeError, RecursionError):
+    # Undecodable bytes, malformed JSON and an integer longer than Python converts are all ValueErrors.
+    except (ValueError, RecursionError):
         raise ArmResourceError("INVALID_OBSERVATION") from None
 
 
@@ -483,7 +485,10 @@ class _Listing:
         configuration = _configuration(self.tool, self.environment)
         endpoint = self.reader._cloud_endpoint(configuration)
         if endpoint is None:
-            document = self._call([self.tool, "cloud", "show", "--output", "json", "--only-show-errors"], None)
+            document = self._call(
+                [self.tool, "cloud", "show", "--output", "json", "--only-show-errors"], None,
+                command=azure_cli_errors.Command.LOCAL,
+            )
             endpoints = document.get("endpoints") if isinstance(document, dict) else None
             configured = endpoints.get("resourceManager") if isinstance(endpoints, dict) else None
             # This list goes on with what its own lookup found, whatever another thread keeps.
@@ -494,10 +499,12 @@ class _Listing:
     def _rest(self, payload: bytes) -> object:
         return self._call(
             [self.tool, "rest", "--method", "get", "--url", "@-", "--output", "json", "--only-show-errors"],
-            payload, counted=True,
+            payload, command=azure_cli_errors.Command.REST, counted=True,
         )
 
-    def _call(self, argv: list[str], payload: bytes | None, *, counted: bool = False) -> object:
+    def _call(
+        self, argv: list[str], payload: bytes | None, *, command: azure_cli_errors.Command, counted: bool = False,
+    ) -> object:
         if self.stop_requested is not None and self.stop_requested.is_set():
             raise ArmResourceError("CANCELLED")
         left = self.deadline - time.monotonic()
@@ -509,11 +516,11 @@ class _Listing:
         if counted:
             self.calls += 1
         return_code, stdout, stderr = _run_az(
-            argv, timeout=min(self.definition.budget.call_seconds, left), input=payload,
+            argv, command=command, timeout=min(self.definition.budget.call_seconds, left), input=payload,
             stdout_limit=self.bytes_left, environment=self.environment,
         )
         self.bytes_left -= len(stdout)
         self.output_bytes += len(stdout)
         if return_code:
-            raise ArmResourceError(azure_cli_errors.classify(stderr))
+            raise ArmResourceError(azure_cli_errors.classify(stderr, command=command))
         return _json_document(stdout)

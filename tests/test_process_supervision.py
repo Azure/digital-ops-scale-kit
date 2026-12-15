@@ -20,6 +20,7 @@ import pytest
 
 from siteops import arm_resources_azure_cli, process_supervision
 from siteops.arm_resources import ArmResourceError
+from siteops.azure_cli_errors import Command
 from siteops.compilation import TemplateCompilationSession
 from siteops.diagnostics import OTHER_FAILURE, ProviderFailure
 from siteops.executor import ENGINE_TIMEOUT_SENTINEL, AzCliExecutor, _run_local_az
@@ -113,8 +114,8 @@ def _call_site(site: str, argv: list[str], timeout: int, tmp_path: Path):
             return error
     try:
         if site == "resource-list":
-            return arm_resources_azure_cli._run_az(argv, timeout=timeout, input=REQUEST)
-        return arm_resources_azure_cli._run_az(argv, timeout=timeout)
+            return arm_resources_azure_cli._run_az(argv, command=Command.REST, timeout=timeout, input=REQUEST)
+        return arm_resources_azure_cli._run_az(argv, command=Command.SDK, timeout=timeout)
     except ArmResourceError as error:
         return error
 
@@ -1575,6 +1576,97 @@ def test_write_failures_other_than_a_closed_pipe_fail_the_call(monkeypatch, fail
     else:
         assert call() == process_supervision.Completed(0, b"", b"")
     assert tree.stopped and launcher.stdin.closed
+
+
+class _WatchedStopTree(_Tree):
+    """A tree whose stop a writer can wait for."""
+
+    def __init__(self, process, **options):
+        super().__init__(process, **options)
+        self.stopping = threading.Event()
+
+    def stop(self, process):
+        self.stopping.set()
+        super().stop(process)
+
+
+def _late_writer(launcher, tree, failure, *, exits=True):
+    """A stdin whose write ends only once the stop began, so it fails after the call's last check."""
+
+    def accept(_data):
+        if exits:
+            # The launcher exits and closes its output first, so the call's loop ends before the write.
+            launcher.returncode = 0
+            launcher.stdout.close()
+            launcher.stderr.close()
+        assert tree.stopping.wait(10)
+        if isinstance(failure, BaseException):
+            raise failure
+        return failure
+
+    return _Stdin(accept)
+
+
+@pytest.mark.parametrize(("failure", "fails"), [
+    pytest.param(OSError(errno.EIO, "Input/output error"), True, id="io-error"),
+    pytest.param(ValueError("I/O operation on closed file."), True, id="unusable-stream"),
+    pytest.param(0, True, id="nothing-written"),
+    pytest.param(None, True, id="no-count"),
+    pytest.param(BrokenPipeError(errno.EPIPE, "Broken pipe"), False, id="closed-pipe"),
+])
+def test_a_write_that_fails_while_the_stop_waits_for_it_fails_the_call(monkeypatch, failure, fails):
+    launcher = _Launcher()
+    tree = _WatchedStopTree(launcher)
+    launcher.stdin = _late_writer(launcher, tree, failure)
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: launcher)
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
+
+    def call():
+        return process_supervision.run(
+            ["az"], timeout=30, env=None, stdout_limit=64, stderr_limit=64, tool="Azure CLI", input=REQUEST,
+        )
+
+    if fails:
+        with pytest.raises(process_supervision.ProcessSupervisionError) as error:
+            call()
+        assert str(error.value) == "Site Ops could not pass the input to Azure CLI."
+    else:
+        # A process that exits without reading its input keeps its exit status.
+        assert call() == process_supervision.Completed(0, b"", b"")
+    assert tree.stopped and launcher.stdin.closed
+
+
+@pytest.mark.parametrize("outcome", ["unconfirmed", "stopping", "timeout"])
+def test_a_late_write_failure_leaves_a_stronger_outcome_in_place(monkeypatch, outcome):
+    launcher = _Launcher()
+    tree = _WatchedStopTree(launcher, fails=outcome == "unconfirmed")
+    launcher.stdin = _late_writer(launcher, tree, OSError(errno.EIO, "Input/output error"), exits=outcome != "timeout")
+    if outcome == "stopping":
+        stop = tree.stop
+
+        def stop_while_site_ops_stops(process):
+            monkeypatch.setattr(process_supervision._TREES, "stopping", True)
+            stop(process)
+
+        tree.stop = stop_while_site_ops_stops
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: launcher)
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
+    expected = {
+        "unconfirmed": (
+            process_supervision.ProcessSupervisionError,
+            f"Site Ops could not confirm that Azure CLI and {process_supervision.TREE_SCOPE} stopped.",
+        ),
+        "stopping": (process_supervision.ProcessSupervisionError, "Site Ops is stopping, so it ended Azure CLI."),
+        "timeout": (subprocess.TimeoutExpired, None),
+    }[outcome]
+    with pytest.raises(expected[0]) as error:
+        process_supervision.run(
+            ["az"], timeout=0.5 if outcome == "timeout" else 30, env=None, stdout_limit=64, stderr_limit=64,
+            tool="Azure CLI", input=REQUEST,
+        )
+    if expected[1] is not None:
+        assert str(error.value) == expected[1]
+    assert tree.stopping.is_set()
 
 
 def test_a_short_write_is_completed():

@@ -170,10 +170,17 @@ _THROTTLED_IN_PROSE = ToolCallResult(
     False, "", "ERROR: (Conflict) Another operation on the resource was throttled.\nCode: Conflict\n"
     "Message: Another operation on the resource was throttled.\n",
 )
+# `az deployment group create` prints a failed request's body as Azure sent it, here wrapped with CRLF, as
+# Azure CLI 2.70.0's and 2.94.1's template handler renders it.
+_WRAPPED_THROTTLED = ToolCallResult(
+    False, "", 'ERROR: {\r\n  "error": {\r\n    "code": "TooManyRequests",\r\n    "message": "Retry later."\r\n'
+    "  }\r\n}\n",
+)
 
 
-def test_a_throttled_submission_is_observed_by_name_before_it_is_sent_again(executor, monkeypatch):
-    verbs = _scripted(monkeypatch, executor, {"create": [_THROTTLED, ToolCallResult(True)], "show": [_MISSING]})
+@pytest.mark.parametrize("failure", [_THROTTLED, _WRAPPED_THROTTLED], ids=["code", "wrapped-body"])
+def test_a_throttled_submission_is_observed_by_name_before_it_is_sent_again(executor, monkeypatch, failure):
+    verbs = _scripted(monkeypatch, executor, {"create": [failure, ToolCallResult(True)], "show": [_MISSING]})
     monkeypatch.setattr("siteops.executor.DEPLOYMENT_NOTFOUND_GRACE_SECONDS", 0)
 
     result = executor._submit_deployment(["create"], "deployment", "step", "site", show_args=["show"])
@@ -182,11 +189,22 @@ def test_a_throttled_submission_is_observed_by_name_before_it_is_sent_again(exec
     assert verbs == ["create", "show", "create"]
 
 
-def test_the_word_throttled_in_another_codes_message_does_not_send_a_submission_again(executor, monkeypatch):
-    """Only a code marks a submission as safe to observe and repeat. A message's words do not."""
-    verbs = _scripted(monkeypatch, executor, {
-        "create": [_THROTTLED_IN_PROSE, ToolCallResult(True)], "show": [_MISSING],
-    })
+def _provider_message(message):
+    return ToolCallResult(
+        False, "", f"ERROR: (InvalidParameter) {message}\r\nCode: InvalidParameter\r\nMessage: {message}\r\n",
+    )
+
+
+@pytest.mark.parametrize("failure", [
+    pytest.param(_THROTTLED_IN_PROSE, id="word-in-prose"),
+    pytest.param(_provider_message("The value '{\"code\": \"Throttled\"}' is not allowed."), id="quoted-json-code"),
+    pytest.param(_provider_message("Upstream reported ERROR: (Throttled) while validating."), id="quoted-error-line"),
+    pytest.param(_provider_message("The value 'HTTP status code: 429' is not allowed."), id="quoted-status"),
+    pytest.param(_provider_message("The value 'connection reset' is not allowed."), id="quoted-connection-reset"),
+])
+def test_a_providers_message_does_not_send_a_submission_again(executor, monkeypatch, failure):
+    """A framed response's message never marks a submission as safe to repeat. Only its code does."""
+    verbs = _scripted(monkeypatch, executor, {"create": [failure, ToolCallResult(True)], "show": [_MISSING]})
     monkeypatch.setattr("siteops.executor.DEPLOYMENT_NOTFOUND_GRACE_SECONDS", 0)
 
     proceed, result = executor._submit_deployment(["create"], "deployment", "step", "site", show_args=["show"])
@@ -195,8 +213,20 @@ def test_the_word_throttled_in_another_codes_message_does_not_send_a_submission_
     assert verbs == ["create"]
 
 
-def test_an_ambiguous_submission_is_sent_again_only_after_azure_confirms_it_absent(executor, monkeypatch):
-    verbs = _scripted(monkeypatch, executor, {"create": [_RESET, ToolCallResult(True)], "show": [_MISSING]})
+# What Azure CLI 2.94.1 writes when its HTTP client loses the connection on Linux, or a read times out.
+_RECORDED_RESET = ToolCallResult(
+    False, "", "ERROR: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))\n",
+)
+_READ_TIMED_OUT = ToolCallResult(
+    False, "", "ERROR: HTTPSConnectionPool(host='management.azure.com', port=443): Read timed out. (read timeout=300)\n",
+)
+
+
+@pytest.mark.parametrize(
+    "failure", [_RESET, _RECORDED_RESET, _READ_TIMED_OUT], ids=["connection-reset", "recorded-reset", "read-timed-out"],
+)
+def test_an_ambiguous_submission_is_sent_again_only_after_azure_confirms_it_absent(executor, monkeypatch, failure):
+    verbs = _scripted(monkeypatch, executor, {"create": [failure, ToolCallResult(True)], "show": [_MISSING]})
     monkeypatch.setattr("siteops.executor.DEPLOYMENT_NOTFOUND_GRACE_SECONDS", 0)
 
     result = executor._submit_deployment(["create"], "deployment", "step", "site", show_args=["show"])
