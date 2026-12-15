@@ -225,8 +225,20 @@ class TestClassifyAzError:
             ("ERROR: (GatewayTimeout) The gateway did not receive a response in time.", "transient"),
             ("Code: RequestTimeout\nMessage: The request was not completed in time.", "transient"),
             ("ERROR: (SubscriptionRequestsThrottled) Please try again after '6' seconds.", "transient"),
+            # AKS's resource provider names a throttled request `Throttled`.
+            ("ERROR: (Throttled) Please try again after '6' seconds.", "transient"),
+            # A code counts where Azure CLI writes one: a detail line, a `Code:` line or a JSON `code`.
+            ("ERROR: (OperationNotAllowed) Too many requests.\n\t(TooManyRequests) Retry later.", "transient"),
+            ("ERROR: Deployment failed.\nCode: Throttled\nMessage: Retry later.", "transient"),
+            ('ERROR: {"error": {"code": "Throttled", "message": "Retry later."}}', "transient"),
+            # A message's own words are not a code, whatever the code that leads it.
+            ("ERROR: (Conflict) Another operation on the resource was throttled.", "unknown"),
+            ("ERROR: (InvalidParameter) The value 'ServiceUnavailable' is not allowed.", "unknown"),
+            ("Code: Conflict\nMessage: Requests were Throttled.", "unknown"),
+            ("ServiceUnavailable", "unknown"),
             # The same words inside an identifier are not those codes.
             ("ERROR: (InvalidParameter) 'retryOnInternalServerErrorCount' is not valid.", "unknown"),
+            ("ERROR: (InvalidParameter) 'isThrottledByDefault' is not valid.", "unknown"),
             ("ERROR: (InvalidParameter) 'maxBadGatewayRetries' is not valid.", "unknown"),
             ("ERROR: (InvalidParameter) 'backendGatewayTimeoutSeconds' is not valid.", "unknown"),
             ("ERROR: (InvalidParameter) 'http_RequestTimeout_ms' is not valid.", "unknown"),

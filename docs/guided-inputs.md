@@ -174,6 +174,11 @@ certificate, as
 [Work behind a proxy](https://learn.microsoft.com/cli/azure/use-azure-cli-successfully-troubleshooting#work-behind-a-proxy)
 describes. The code is
 [`inputs.resource.tls-verification-disabled`](diagnostics.md#inputsresourcetls-verification-disabled).
+When the active Azure CLI cloud's `endpoints.resourceManager` in
+`az cloud show` does not use HTTPS, Azure CLI refuses to send the read's token
+there, and the read stops with
+[`inputs.resource.invalid-endpoint`](diagnostics.md#inputsresourceinvalid-endpoint),
+which says how to select or correct the cloud.
 For other read failures,
 ["Input '...' read failed"](troubleshooting.md#input--read-failed) gives the
 fix for each code. Azure CLI retries a read that Azure throttles or fails with

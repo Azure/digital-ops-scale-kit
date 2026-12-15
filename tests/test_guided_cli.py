@@ -634,6 +634,7 @@ def test_redacted_resource_failure_does_not_reveal_id_or_target(
         ("THROTTLED", "Wait a few minutes"),
         ("SERVER_ERROR", "again later"),
         ("TLS_VERIFICATION_DISABLED", "including 0 and false"),
+        ("INVALID_ENDPOINT", "az cloud show"),
     ],
 )
 def test_redacted_resource_failure_keeps_its_remedy(
@@ -726,6 +727,7 @@ def test_guided_resource_read_failure_stops_before_plan_or_execution(
         ("THROTTLED", "Wait a few minutes"),
         ("SERVER_ERROR", "again later"),
         ("TLS_VERIFICATION_DISABLED", "did not start"),
+        ("INVALID_ENDPOINT", "az cloud show"),
     ],
 )
 def test_resource_read_failure_shows_its_remedy(

@@ -12,7 +12,8 @@ status '<reason phrase>'` for a body without a code. Any other `ERROR: `
 line is Azure CLI's own message about a failure of its own, such as a
 sign in that expired. The first `ERROR: ` line decides, by its ARM code
 and then its reason phrase, and after it the messages Azure CLI writes for
-its own failures.
+its own failures. Azure CLI's refusal to send a token to an endpoint
+without TLS counts only as the whole of that line.
 
 An `az rest` line is told from Azure CLI's own message by its body: the
 first parenthesis on the line that a JSON object follows, as an ARM error
@@ -32,8 +33,8 @@ import re
 from types import MappingProxyType
 from typing import NamedTuple
 
-# ARM's codes for a throttled request (429).
-THROTTLING_CODES = ("TooManyRequests", "SubscriptionRequestsThrottled", "TenantRequestsThrottled")
+# ARM's codes for a throttled request (429). AKS's resource provider answers with `Throttled`.
+THROTTLING_CODES = ("TooManyRequests", "SubscriptionRequestsThrottled", "TenantRequestsThrottled", "Throttled")
 # ARM's codes for a temporary server fault (5xx).
 SERVER_ERROR_CODES = ("InternalServerError", "BadGateway", "ServiceUnavailable", "GatewayTimeout", "ServerTimeout")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
@@ -116,6 +117,12 @@ _LOCAL_ERRORS = (
         "NOT_FOUND",
     ),
 )
+# azure-core refuses to send a token to an `http` endpoint before any request, and Azure CLI writes
+# that refusal as the whole of its first error line. Anywhere else, such as in a provider's message,
+# the sentence is someone's quotation of it.
+_HTTP_REFUSAL = re.compile(
+    r"Bearer token authentication is not permitted for non-TLS protected \(non-https\) URLs\.[ \t]*(?=\r?\n|\Z)"
+)
 
 
 def _rest_body(text: str, start: int) -> tuple[object, int] | None:
@@ -195,6 +202,8 @@ def classify(stderr: bytes) -> str:
     own = text
     if line is not None:
         start = line.end()
+        if _HTTP_REFUSAL.match(text, start):
+            return "INVALID_ENDPOINT"
         sdk = _SDK_CODE.match(text, start)
         status = _SDK_STATUS.match(text, start)
         response = None if sdk or status else _response(text, start)

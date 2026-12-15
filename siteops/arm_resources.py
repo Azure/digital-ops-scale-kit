@@ -68,6 +68,13 @@ _ERROR_TEXT = MappingProxyType(
             "describes."
         ),
         "READ_INCOMPLETE": "The ARM resource list reached its limit before Azure returned every page.",
+        "INVALID_ENDPOINT": (
+            "This read did not start. It needs the active Azure CLI cloud's Resource Manager endpoint to be an "
+            "HTTPS address that names only a host and optionally a port, such as https://management.azure.com/. "
+            "Run `az cloud show` and check `endpoints.resourceManager`. Then run `az cloud set --name <cloud>` to "
+            "select a cloud that has such an endpoint, or `az cloud update --endpoint-resource-manager <address>` "
+            "to correct it."
+        ),
         "FAILED": "The ARM resource read failed.",
     }
 )
@@ -326,7 +333,7 @@ class ListResult:
 
     `calls` counts the calls the list made against its budget, `pages` the
     pages it read and `output_bytes` the output it read, including any
-    lookup the provider needed to follow a page.
+    lookup the provider needed before its first request.
     """
 
     parent_id: str = field(repr=False)

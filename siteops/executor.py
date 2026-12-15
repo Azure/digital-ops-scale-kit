@@ -245,19 +245,23 @@ _WAIT_PERMANENT_ERROR_PATTERN = re.compile(
     r"InvalidTemplate",
     re.IGNORECASE,
 )
+_TRANSIENT_CODES = "(?:" + "|".join((*THROTTLING_CODES, *SERVER_ERROR_CODES, "RequestTimeout")) + ")"
 _WAIT_TRANSIENT_ERROR_PATTERN = re.compile(
     # `timeout` is bounded as a whole word. Azure parameter names embed it
     # freely (`idleTimeoutInMinutes`, `sessionTimeoutSeconds`), and an unbounded
     # match would read a deterministic validation error naming one as transient
     # and retry a submit that can never succeed.
-    r"timed out|\btimeouts?\b|TooManyRequests|status code:\s*429|status code:\s*5\d\d|"
-    r"ServerTimeout|ServiceUnavailable|connection (?:reset|aborted|refused)|"
-    r"temporarily unavailable|Gateway Time-?out|"
+    r"timed out|\btimeouts?\b|status code:\s*429|status code:\s*5\d\d|"
+    r"connection (?:reset|aborted|refused)|temporarily unavailable|Gateway Time-?out|"
     # ARM codes for a temporary server fault, a 408 or 5xx response, or throttling, the
-    # same codes a resource read reports. Each is bounded as a whole word, so an
-    # identifier that contains one is not read as it.
-    r"\b(?:" + "|".join((*THROTTLING_CODES, *SERVER_ERROR_CODES, "RequestTimeout")) + r")\b",
-    re.IGNORECASE,
+    # same codes a resource read reports. Each counts only where Azure CLI writes a code:
+    # in parentheses that lead a line or an `ERROR: ` message, on a `Code:` line, or as a
+    # JSON `code` value. A message's own words, such as "throttled", are not a code, so
+    # they never resubmit a deployment.
+    rf"(?:^|ERROR: )[ \t]*\({_TRANSIENT_CODES}\)(?=[ \t\r\n]|$)|"
+    rf"^[ \t]*Code:[ \t]*{_TRANSIENT_CODES}[ \t]*\r?$|"
+    rf"[\"']code[\"'][ \t]*:[ \t]*[\"']{_TRANSIENT_CODES}[\"']",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 

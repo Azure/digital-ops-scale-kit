@@ -399,6 +399,17 @@ also holds the proxy's certificate, as
 [Work behind a proxy](https://learn.microsoft.com/cli/azure/use-azure-cli-successfully-troubleshooting#work-behind-a-proxy)
 describes.
 
+## inputs.resource.invalid-endpoint
+
+The active Azure CLI cloud's Resource Manager endpoint stopped the read before
+any request. For a resource read, Azure CLI refuses to send the read's token to
+an endpoint that does not use HTTPS. A resource list checks the endpoint itself
+before its first request, and needs an HTTPS address that names only a host and
+optionally a port, such as `https://management.azure.com/`. Run `az cloud show`
+and check `endpoints.resourceManager`. Then run `az cloud set --name <cloud>` to
+select a cloud that has such an endpoint, or
+`az cloud update --endpoint-resource-manager <address>` to correct it.
+
 ## Content source diagnostics
 
 These codes report a project, approved source or content cache problem that

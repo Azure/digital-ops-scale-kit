@@ -1717,8 +1717,8 @@ CLUSTER_API = "2026-05-01"
 EXTENSION_TYPE = "Microsoft.KubernetesConfiguration/extensions"
 EXTENSIONS = f"{RESOURCE_ID}/providers/{EXTENSION_TYPE}"
 ORIGIN = "https://management.azure.com"
-CLUSTER_PAYLOAD = f"{RESOURCE_ID}?api-version={CLUSTER_API}".encode()
-FIRST_PAGE = f"{EXTENSIONS}?api-version=2023-05-01".encode()
+CLUSTER_PAYLOAD = f"{ORIGIN}{RESOURCE_ID}?api-version={CLUSTER_API}".encode()
+FIRST_PAGE = f"{ORIGIN}{EXTENSIONS}?api-version=2023-05-01".encode()
 REST = ["rest", "--method", "get", "--url", "@-", "--output", "json", "--only-show-errors"]
 CLOUD = ["cloud", "show", "--output", "json", "--only-show-errors"]
 _ABSENT = object()
@@ -1765,7 +1765,7 @@ def next_link(token, *, origin=ORIGIN, path=EXTENSIONS, query=None):
 
 
 def link_payload(link):
-    return link[len(ORIGIN):].encode()
+    return link.encode()
 
 
 def cloud(resource_manager=ORIGIN + "/"):
@@ -1773,11 +1773,13 @@ def cloud(resource_manager=ORIGIN + "/"):
 
 
 class ScriptedAzureCli:
-    """Answers each `az` call by its request: `cloud` for the cloud lookup, else its stdin payload.
+    """Answers each `az` call by its request: `cloud` for the cloud lookup, else the URL it goes to.
 
-    Each answer is a JSON document, a `(returncode, stdout, stderr)` tuple, an
-    exception to raise or a callable run at the call. The fake clock moves
-    `elapsed` seconds per call.
+    As Azure CLI 2.94.1 does, a request URL on stdin that holds `://` goes as it is, and any other
+    goes after `resource_manager`, the cloud's endpoint at the time of the call. Each answer is a
+    JSON document, a `(returncode, stdout, stderr)` tuple, an exception to raise or a callable run at
+    the call. A cloud lookup without an answer of its own gets the current endpoint. The fake clock
+    moves `elapsed` seconds per call.
     """
 
     def __init__(self, monkeypatch, tmp_path):
@@ -1785,6 +1787,7 @@ class ScriptedAzureCli:
         self.routes, self.calls = {}, []
         self.now, self.elapsed = 1000.0, 0.5
         self.environment = {"PATH": "unchanged"}
+        self.resource_manager = ORIGIN + "/"
         self._lock = threading.Lock()
         monkeypatch.setattr(
             arm_resources_azure_cli, "resolve_tool_from_path", lambda name: self.tool if name == "az" else None,
@@ -1801,13 +1804,14 @@ class ScriptedAzureCli:
         return self
 
     def run(self, argv, *, timeout=None, input=None, stdout_limit=None, environment=None):
-        key = "cloud" if argv[1:] == CLOUD else input
         with self._lock:
+            key = "cloud" if argv[1:] == CLOUD else self.destination(input)
             self.calls.append(SimpleNamespace(
                 argv=argv, key=key, timeout=timeout, input=input, stdout_limit=stdout_limit,
                 environment=environment, at=self.now,
             ))
-            answer = self.routes[key].pop(0)
+            answers = self.routes.get(key) or ([cloud(self.resource_manager)] if key == "cloud" else self.routes[key])
+            answer = answers.pop(0)
             self.now += self.elapsed
         if callable(answer):
             answer = answer()
@@ -1820,6 +1824,10 @@ class ScriptedAzureCli:
     def keys(self):
         return [call.key for call in self.calls]
 
+    def destination(self, payload):
+        url = payload.decode("ascii")
+        return (url if "://" in url else self.resource_manager.rstrip("/") + "/" + url.lstrip("/")).encode()
+
 
 @pytest.fixture
 def azure_cli(monkeypatch, tmp_path):
@@ -1831,6 +1839,16 @@ def list_extensions(reader=None, request=None, **options):
     return reader.list_children(request or cluster_request(), deadline=options.pop("deadline", None), **options)
 
 
+def reader_with_cloud_origin():
+    """A reader that already holds the cloud's ARM origin, so a list's first call reads its parent."""
+    reader = arm_resources_azure_cli.AzureCliArmReader()
+    configuration = arm_resources_azure_cli._configuration(
+        reader._tool(), arm_resources_azure_cli.azure_cli_environment(),
+    )
+    reader._keep_cloud_origin(configuration, ("management.azure.com", 443))
+    return reader
+
+
 def test_a_list_reads_the_cluster_then_follows_every_page_on_stdin(azure_cli):
     second = next_link("page-2")
     azure_cli.answer(CLUSTER_PAYLOAD, cluster(id=RESOURCE_ID.upper().replace("/SUBSCRIPTIONS", "/subscriptions")))
@@ -1840,9 +1858,9 @@ def test_a_list_reads_the_cluster_then_follows_every_page_on_stdin(azure_cli):
 
     result = list_extensions()
 
-    assert azure_cli.keys() == [CLUSTER_PAYLOAD, FIRST_PAGE, "cloud", link_payload(second)]
+    assert azure_cli.keys() == ["cloud", CLUSTER_PAYLOAD, FIRST_PAGE, link_payload(second)]
     assert [call.argv for call in azure_cli.calls] == [
-        [azure_cli.tool, *REST], [azure_cli.tool, *REST], [azure_cli.tool, *CLOUD], [azure_cli.tool, *REST],
+        [azure_cli.tool, *CLOUD], [azure_cli.tool, *REST], [azure_cli.tool, *REST], [azure_cli.tool, *REST],
     ]
     # One environment, checked once, reaches every call.
     assert all(call.environment == azure_cli.environment for call in azure_cli.calls)
@@ -1855,9 +1873,9 @@ def test_a_list_reads_the_cluster_then_follows_every_page_on_stdin(azure_cli):
     assert (result.calls, result.pages) == (3, 2)
     assert result.output_bytes == sum(
         len(json.dumps(document).encode()) for document in (
+            cloud(),
             cluster(id=RESOURCE_ID.upper().replace("/SUBSCRIPTIONS", "/subscriptions")),
             page(extension("zeta", "Microsoft.Arc.Other"), extension("alpha"), next_link=second),
-            cloud(),
             page(extension("Beta", "microsoft.secretsynccontroller"), next_link=None),
         )
     )
@@ -1865,11 +1883,33 @@ def test_a_list_reads_the_cluster_then_follows_every_page_on_stdin(azure_cli):
 
 
 @pytest.mark.parametrize("last", [_ABSENT, None, ""], ids=["absent", "null", "empty"])
-def test_a_single_page_ends_the_list_without_a_cloud_lookup(azure_cli, last):
-    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page(next_link=last))
-    result = list_extensions()
-    assert azure_cli.keys() == [CLUSTER_PAYLOAD, FIRST_PAGE]
+def test_a_single_page_list_checks_the_cloud_endpoint_before_its_first_request(azure_cli, last):
+    reader = arm_resources_azure_cli.AzureCliArmReader()
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster(), cluster()).answer(FIRST_PAGE, page(next_link=last), page())
+    result = list_extensions(reader)
+    assert azure_cli.keys() == ["cloud", CLUSTER_PAYLOAD, FIRST_PAGE]
     assert result.items == () and (result.calls, result.pages) == (2, 1)
+    # The reader keeps the endpoint for its next list.
+    list_extensions(reader)
+    assert azure_cli.keys() == ["cloud", CLUSTER_PAYLOAD, FIRST_PAGE, CLUSTER_PAYLOAD, FIRST_PAGE]
+
+
+@pytest.mark.parametrize("endpoint", [
+    pytest.param("http://management.azure.com/", id="http"),
+    pytest.param("https://user@management.azure.com/", id="user-information"),
+    pytest.param("https://management.azure.com/#x", id="fragment"),
+    pytest.param("https://management.azure.com/prefix", id="path"),
+    pytest.param("https://management.azure.com/?a=1", id="query"),
+])
+@pytest.mark.parametrize("verified", [False, True], ids=["parent-read", "verified-parent"])
+def test_a_list_sends_no_request_to_a_cloud_endpoint_that_is_not_an_https_host(azure_cli, endpoint, verified):
+    observation = ArmResourceObservation(RESOURCE_ID, TYPE, "eastus", "cluster-1", {}) if verified else None
+    azure_cli.answer("cloud", cloud(endpoint)).answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page())
+    with pytest.raises(ArmResourceError) as error:
+        list_extensions(verified_parent=observation)
+    assert error.value.code == "INVALID_ENDPOINT" and error.value.attempts == 0
+    assert azure_cli.keys() == ["cloud"]
+    assert_safe(error, endpoint)
 
 
 def test_a_continuation_matches_its_names_ignoring_case_and_goes_on_as_the_server_spelled_it(azure_cli):
@@ -1926,6 +1966,79 @@ def test_lists_on_parallel_site_threads_share_one_reader(azure_cli):
     assert 1 <= azure_cli.keys().count("cloud") <= 2
 
 
+def test_a_cloud_change_after_the_check_moves_no_request_of_a_later_list(azure_cli):
+    reader = arm_resources_azure_cli.AzureCliArmReader()
+    link = next_link("t")
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster(), cluster()).answer(FIRST_PAGE, page(next_link=link), page(next_link=link))
+    azure_cli.answer(link_payload(link), page(), page())
+    list_extensions(reader)
+    # Azure CLI's cloud now names another endpoint, which the kept origin does not follow.
+    azure_cli.resource_manager = "http://elsewhere.example.invalid/"
+    list_extensions(reader)
+    assert azure_cli.keys() == [
+        "cloud", CLUSTER_PAYLOAD, FIRST_PAGE, link_payload(link), CLUSTER_PAYLOAD, FIRST_PAGE, link_payload(link),
+    ]
+
+
+def test_a_cloud_change_during_a_list_moves_none_of_its_requests(azure_cli):
+    link = next_link("t")
+
+    def checked_then_changed():
+        azure_cli.resource_manager = "http://elsewhere.example.invalid/"
+        return cloud()
+
+    azure_cli.answer("cloud", checked_then_changed).answer(CLUSTER_PAYLOAD, cluster())
+    azure_cli.answer(FIRST_PAGE, page(extension("a"), next_link=link)).answer(link_payload(link), page(extension("b")))
+    result = list_extensions()
+    assert azure_cli.keys() == ["cloud", CLUSTER_PAYLOAD, FIRST_PAGE, link_payload(link)]
+    assert [item["name"] for item in result.items] == ["a", "b"]
+
+
+def test_parallel_lists_that_find_different_endpoints_each_use_their_own(azure_cli):
+    reader = arm_resources_azure_cli.AzureCliArmReader()
+    both_looking = threading.Barrier(2)
+    other = "https://management.usgovcloudapi.net"
+
+    def lookup(endpoint):
+        def answer():
+            # Both lookups run before either list keeps what it found.
+            both_looking.wait(10)
+            return cloud(endpoint + "/")
+        return answer
+
+    azure_cli.answer("cloud", lookup(ORIGIN), lookup(other))
+    for origin, name in ((ORIGIN, "public"), (other, "government")):
+        azure_cli.answer(f"{origin}{RESOURCE_ID}?api-version={CLUSTER_API}".encode(), cluster())
+        azure_cli.answer(f"{origin}{EXTENSIONS}?api-version=2023-05-01".encode(), page(extension(name)))
+    results, errors = [], []
+
+    def site():
+        try:
+            results.append(list_extensions(reader))
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=site) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert errors == []
+    assert sorted(result.items[0]["name"] for result in results) == ["government", "public"]
+
+
+def test_the_reader_keeps_the_endpoint_only_for_the_same_azure_cli_and_environment(azure_cli, tmp_path):
+    reader = arm_resources_azure_cli.AzureCliArmReader()
+    azure_cli.answer(CLUSTER_PAYLOAD, *[cluster()] * 4).answer(FIRST_PAGE, *[page()] * 4)
+    list_extensions(reader)
+    azure_cli.environment["AZURE_CONFIG_DIR"] = str(tmp_path / "other-config")
+    list_extensions(reader)
+    azure_cli.tool = str(tmp_path / ("other-az.cmd" if os.name == "nt" else "other-az"))
+    list_extensions(reader)
+    list_extensions(reader)
+    assert azure_cli.keys().count("cloud") == 3
+    assert [call.argv[0] for call in azure_cli.calls if call.key == "cloud"][-1] == azure_cli.tool
+
 @pytest.mark.parametrize(
     "link",
     [
@@ -1968,15 +2081,27 @@ def test_a_next_link_outside_its_rules_fails_the_list(azure_cli, link):
     assert_safe(error, RESOURCE_ID, link)
 
 
-# Azure CLI sends a URL that holds `://` anywhere as it is, without the cloud's ARM origin.
+# A path that would read as another authority or a second URL never reaches Azure CLI.
 @pytest.mark.parametrize("path", [
     pytest.param("//elsewhere.example.invalid/x", id="protocol-relative"),
     pytest.param("/x?next=https://elsewhere.example.invalid/x", id="absolute-url-inside"),
+    pytest.param("/x{subscriptionId}", id="placeholder"),
+    pytest.param("x", id="no-slash"),
+    pytest.param("/" + "x" * (8 * 1024 - len(ORIGIN)), id="url-over-the-input-limit"),
 ])
-def test_a_request_path_azure_cli_would_send_elsewhere_is_refused(path):
+def test_a_request_path_that_could_reach_elsewhere_is_refused(path):
     with pytest.raises(ArmResourceError) as error:
-        arm_resources_azure_cli._payload(path)
+        arm_resources_azure_cli._request(("management.azure.com", 443), path)
     assert error.value.code == "INVALID_OBSERVATION"
+
+
+@pytest.mark.parametrize(("origin", "url"), [
+    pytest.param(("management.azure.com", 443), b"https://management.azure.com/x?a=1", id="default-port"),
+    pytest.param(("management.azure.com", 8443), b"https://management.azure.com:8443/x?a=1", id="own-port"),
+    pytest.param(("2001:db8::1", 443), b"https://[2001:db8::1]/x?a=1", id="ipv6"),
+])
+def test_a_request_is_an_absolute_url_on_the_checked_origin(origin, url):
+    assert arm_resources_azure_cli._request(origin, "/x?a=1") == url
 
 
 @pytest.mark.parametrize(("url", "origin"), [
@@ -2008,23 +2133,69 @@ def test_a_repeated_continuation_fails_the_list(azure_cli):
     ("answer", "code"),
     [
         pytest.param((1, b"", b"ERROR: (AuthorizationFailed) denied"), "FORBIDDEN", id="denied"),
-        pytest.param({"endpoints": {}}, "INVALID_OBSERVATION", id="no-endpoint"),
-        pytest.param(cloud("http://management.azure.com"), "INVALID_OBSERVATION", id="http-endpoint"),
-        pytest.param(cloud("https://management.azure.com:0/"), "INVALID_OBSERVATION", id="port-zero-endpoint"),
-        pytest.param(cloud("https://[management.azure.com/"), "INVALID_OBSERVATION", id="unclosed-bracket-endpoint"),
         pytest.param((0, b"not json", b""), "INVALID_OBSERVATION", id="not-json"),
+        pytest.param([cloud()], "INVALID_ENDPOINT", id="not-an-object"),
+        pytest.param({"endpoints": []}, "INVALID_ENDPOINT", id="endpoints-not-an-object"),
+        pytest.param({"endpoints": {}}, "INVALID_ENDPOINT", id="no-endpoint"),
+        pytest.param(cloud(None), "INVALID_ENDPOINT", id="null-endpoint"),
+        pytest.param(cloud("http://management.azure.com"), "INVALID_ENDPOINT", id="http-endpoint"),
+        pytest.param(cloud("https://management.azure.com:0/"), "INVALID_ENDPOINT", id="port-zero-endpoint"),
+        pytest.param(cloud("https://[management.azure.com/"), "INVALID_ENDPOINT", id="unclosed-bracket-endpoint"),
+        pytest.param(cloud("https://user@management.azure.com/"), "INVALID_ENDPOINT", id="user-endpoint"),
+        pytest.param(cloud("https://user:secret@management.azure.com/"), "INVALID_ENDPOINT",
+                     id="password-endpoint"),
+        pytest.param(cloud("https://management.azure.com/#x"), "INVALID_ENDPOINT", id="fragment-endpoint"),
+        pytest.param(cloud("https://management.azure.com#"), "INVALID_ENDPOINT", id="empty-fragment-endpoint"),
+        pytest.param(cloud("https://management.azure.com/prefix"), "INVALID_ENDPOINT", id="path-endpoint"),
+        pytest.param(cloud("https://management.azure.com//"), "INVALID_ENDPOINT", id="double-slash-endpoint"),
+        pytest.param(cloud("https://management.azure.com/?a=1"), "INVALID_ENDPOINT", id="query-endpoint"),
+        pytest.param(cloud("https://management.azure.com?"), "INVALID_ENDPOINT", id="empty-query-endpoint"),
+        # Authorities `urlsplit` accepts but that are no host and port, or that another parser reads otherwise.
+        pytest.param(cloud("https://management.azure.com\\.example.org/"), "INVALID_ENDPOINT", id="backslash"),
+        pytest.param(cloud("https://management..azure.com/"), "INVALID_ENDPOINT", id="empty-label"),
+        pytest.param(cloud("https://-management.azure.com/"), "INVALID_ENDPOINT", id="leading-hyphen"),
+        pytest.param(cloud("https://management_arm.azure.com/"), "INVALID_ENDPOINT", id="underscore"),
+        pytest.param(cloud("https://management.azure.com./"), "INVALID_ENDPOINT", id="trailing-dot"),
+        pytest.param(cloud("https://" + "a" * 64 + ".azure.com/"), "INVALID_ENDPOINT", id="long-label"),
+        pytest.param(cloud("https://0x7f.1/"), "INVALID_ENDPOINT", id="hex-ipv4"),
+        pytest.param(cloud("https://10.1.1/"), "INVALID_ENDPOINT", id="short-ipv4"),
+        pytest.param(cloud("https://256.1.1.1/"), "INVALID_ENDPOINT", id="ipv4-out-of-range"),
+        pytest.param(cloud("https://[1.2.3.4]/"), "INVALID_ENDPOINT", id="ipv4-in-brackets"),
+        pytest.param(cloud("https://[::1]x/"), "INVALID_ENDPOINT", id="after-the-bracket"),
+        pytest.param(cloud("https://management.azure.com:/"), "INVALID_ENDPOINT", id="empty-port"),
+        pytest.param(cloud("https://management.azure.com:+443/"), "INVALID_ENDPOINT", id="signed-port"),
+        pytest.param(cloud("https://management.azure.com:65536/"), "INVALID_ENDPOINT", id="port-out-of-range"),
+        pytest.param(cloud("https:management.azure.com"), "INVALID_ENDPOINT", id="no-authority"),
     ],
 )
-def test_a_failed_cloud_lookup_fails_the_list_and_is_not_kept(azure_cli, answer, code):
+def test_a_failed_cloud_lookup_fails_the_list_before_any_request_and_is_not_kept(azure_cli, answer, code):
     reader = arm_resources_azure_cli.AzureCliArmReader()
-    link = next_link("t")
-    azure_cli.answer(CLUSTER_PAYLOAD, cluster(), cluster()).answer(FIRST_PAGE, page(next_link=link), page(next_link=link))
-    azure_cli.answer("cloud", answer, cloud()).answer(link_payload(link), page())
+    azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page())
+    azure_cli.answer("cloud", answer, cloud())
     with pytest.raises(ArmResourceError) as error:
         list_extensions(reader)
-    assert error.value.code == code
-    assert list_extensions(reader).pages == 2
-    assert azure_cli.keys().count("cloud") == 2
+    assert error.value.code == code and error.value.attempts == 0
+    assert azure_cli.keys() == ["cloud"]
+    assert list_extensions(reader).pages == 1
+    assert azure_cli.keys() == ["cloud", "cloud", CLUSTER_PAYLOAD, FIRST_PAGE]
+
+
+@pytest.mark.parametrize(("endpoint", "origin"), [
+    pytest.param("https://management.azure.com", ("management.azure.com", 443), id="no-slash"),
+    pytest.param("https://management.azure.com/", ("management.azure.com", 443), id="slash"),
+    pytest.param("https://MANAGEMENT.azure.com:8443/", ("management.azure.com", 8443), id="own-port"),
+    pytest.param("https://management.usgovcloudapi.net/", ("management.usgovcloudapi.net", 443), id="sovereign"),
+    pytest.param("https://management.local.azurestack.external:443/",
+                 ("management.local.azurestack.external", 443), id="azure-stack"),
+    pytest.param("https://xn--bcher-kva.example/", ("xn--bcher-kva.example", 443), id="punycode"),
+    pytest.param("https://arm-1.example/", ("arm-1.example", 443), id="inner-hyphen"),
+    pytest.param("https://10.0.0.1:8443/", ("10.0.0.1", 8443), id="ipv4"),
+    pytest.param("https://[2001:DB8::1]/", ("2001:db8::1", 443), id="ipv6"),
+    pytest.param("https://[2001:db8:0:0:0:0:0:1]/", ("2001:db8::1", 443), id="ipv6-long-form"),
+    pytest.param("https://[::1]:65535/", ("::1", 65535), id="ipv6-highest-port"),
+])
+def test_a_cloud_endpoint_of_an_https_host_gives_its_origin(endpoint, origin):
+    assert arm_resources_azure_cli._cloud_arm_origin(endpoint) == origin
 
 
 @pytest.mark.parametrize(
@@ -2052,7 +2223,7 @@ def test_the_cluster_read_must_return_the_requested_cluster(azure_cli, answer, c
     with pytest.raises(ArmResourceError) as error:
         list_extensions()
     assert error.value.code == code and error.value.attempts == 1
-    assert azure_cli.keys() == [CLUSTER_PAYLOAD]
+    assert azure_cli.keys() == ["cloud", CLUSTER_PAYLOAD]
     assert_safe(error, RESOURCE_ID)
 
 
@@ -2078,7 +2249,8 @@ def test_a_verified_parent_skips_the_cluster_read_but_not_the_page_bound(azure_c
     azure_cli.calls.clear()
     azure_cli.answer(FIRST_PAGE, page(extension("a")))
     result = list_extensions(verified_parent=verified)
-    assert azure_cli.keys() == [FIRST_PAGE] and result.parent_id == RESOURCE_ID.upper() and result.calls == 1
+    # A verified parent still leaves the cloud's endpoint to check.
+    assert azure_cli.keys() == ["cloud", FIRST_PAGE] and result.parent_id == RESOURCE_ID.upper() and result.calls == 1
 
 
 @pytest.mark.parametrize("verified", [
@@ -2095,7 +2267,7 @@ def test_a_verified_parent_skips_the_cluster_read_but_not_the_page_bound(azure_c
 def test_a_verified_parent_of_another_resource_does_not_replace_the_cluster_read(azure_cli, verified):
     azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page())
     assert list_extensions(verified_parent=verified).parent_id == RESOURCE_ID
-    assert azure_cli.keys() == [CLUSTER_PAYLOAD, FIRST_PAGE]
+    assert azure_cli.keys() == ["cloud", CLUSTER_PAYLOAD, FIRST_PAGE]
 
 
 def _child(**changes):
@@ -2187,7 +2359,7 @@ def test_each_call_reads_at_most_the_output_the_list_has_left(azure_cli):
         list_extensions()
     assert error.value.code == "READ_INCOMPLETE"
     budget = 2 * 1024 * 1024
-    spent = [len(json.dumps(document).encode()) for document in (cluster(), first, lookup)]
+    spent = [len(json.dumps(document).encode()) for document in (lookup, cluster(), first)]
     assert [call.stdout_limit for call in azure_cli.calls] == [
         budget, budget - spent[0], budget - spent[0] - spent[1], budget - sum(spent),
     ]
@@ -2205,7 +2377,7 @@ def test_a_list_that_spent_its_output_bytes_starts_no_further_call(azure_cli):
     with pytest.raises(ArmResourceError) as error:
         list_extensions(request=request)
     assert error.value.code == "READ_INCOMPLETE" and error.value.attempts == 2
-    assert azure_cli.keys() == [CLUSTER_PAYLOAD, FIRST_PAGE, "cloud"]
+    assert azure_cli.keys() == ["cloud", CLUSTER_PAYLOAD, FIRST_PAGE]
 
 
 def test_deadlines_cap_each_call_and_start_none_with_under_a_second_left(azure_cli):
@@ -2216,7 +2388,8 @@ def test_deadlines_cap_each_call_and_start_none_with_under_a_second_left(azure_c
     with pytest.raises(ArmResourceError) as error:
         list_extensions()
     assert error.value.code == "TIMEOUT" and error.value.attempts == 2
-    # 120 seconds from the start: 60, 60, then 20 for the lookup, and nothing with 0 left.
+    # 120 seconds from the start: 60 for the lookup, 60, then 20 for the first page, and nothing with 0 left.
+    assert azure_cli.keys() == ["cloud", CLUSTER_PAYLOAD, FIRST_PAGE]
     assert [(call.at - 1000.0, call.timeout) for call in azure_cli.calls] == [
         (0.0, 60.0), (50.0, 60.0), (100.0, 20.0),
     ]
@@ -2248,7 +2421,7 @@ def test_a_deadline_that_is_not_a_time_starts_no_call(azure_cli, deadline):
 def test_a_deadline_past_the_list_bound_leaves_the_list_bound(azure_cli):
     azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page())
     assert list_extensions(deadline=10**18).pages == 1
-    assert [call.timeout for call in azure_cli.calls] == [60, 60]
+    assert [call.timeout for call in azure_cli.calls] == [60, 60, 60]
 
 
 def test_a_stop_request_starts_no_further_call(azure_cli):
@@ -2268,7 +2441,7 @@ def test_a_stop_request_starts_no_further_call(azure_cli):
     with pytest.raises(ArmResourceError) as error:
         list_extensions(stop_requested=stop)
     assert error.value.code == "CANCELLED" and error.value.attempts == 2
-    assert azure_cli.keys() == [CLUSTER_PAYLOAD, FIRST_PAGE]
+    assert azure_cli.keys() == ["cloud", CLUSTER_PAYLOAD, FIRST_PAGE]
 
 
 def test_an_interrupt_during_a_call_cancels_the_list(azure_cli):
@@ -2318,7 +2491,7 @@ def test_a_bound_azure_cli_runs_without_a_path_lookup(azure_cli, monkeypatch, tm
     assert {call.argv[0] for call in azure_cli.calls} == {bound}
     with pytest.raises(ArmResourceError) as error:
         list_extensions(arm_resources_azure_cli.AzureCliArmReader(az_path="az"))
-    assert error.value.code == "TOOL_MISSING" and len(azure_cli.calls) == 2
+    assert error.value.code == "TOOL_MISSING" and len(azure_cli.calls) == 3
 
 
 def test_a_list_definition_beside_the_step_lists_reuses_the_engine(azure_cli):
@@ -2344,8 +2517,8 @@ def test_a_list_definition_beside_the_step_lists_reuses_the_engine(azure_cli):
     def endpoint(name):
         return {"id": f"{endpoints}/{name}", "name": name, "type": f"{instance_type}/dataflowEndpoints", "properties": {}}
 
-    azure_cli.answer(f"{instance}?api-version=2026-07-01".encode(), {"id": instance, "type": instance_type, "name": "instance-1"})
-    azure_cli.answer(f"{endpoints}?api-version=2026-07-01".encode(), page(endpoint("default"), next_link=link))
+    azure_cli.answer(f"{ORIGIN}{instance}?api-version=2026-07-01".encode(), {"id": instance, "type": instance_type, "name": "instance-1"})
+    azure_cli.answer(f"{ORIGIN}{endpoints}?api-version=2026-07-01".encode(), page(endpoint("default"), next_link=link))
     azure_cli.answer("cloud", cloud()).answer(link_payload(link), page(endpoint("mqtt")))
     result = list_extensions(request=request)
     assert [dict(item) for item in result.items] == [{"name": "default"}, {"name": "mqtt"}]
@@ -2364,7 +2537,7 @@ def test_a_list_refuses_a_per_call_bound_its_reader_cannot_give(azure_cli, call_
         assert azure_cli.calls == []
         return
     list_extensions(request=request)
-    assert [call.timeout for call in azure_cli.calls] == [60.0, 60.0]
+    assert [call.timeout for call in azure_cli.calls] == [60.0, 60.0, 60.0]
 
 
 @pytest.mark.parametrize(("request_id", "api", "code"), [
@@ -2418,7 +2591,10 @@ def test_list_calls_send_each_request_on_stdin_through_the_supervised_runner(con
         def close(self):
             pass
 
-    answers = [FakeProcess(json.dumps(cluster()).encode()), FakeProcess(json.dumps(page(extension("a"))).encode())]
+    answers = [
+        FakeProcess(json.dumps(cloud()).encode()), FakeProcess(json.dumps(cluster()).encode()),
+        FakeProcess(json.dumps(page(extension("a"))).encode()),
+    ]
 
     def launch(argv, **kwargs):
         calls.append((argv, kwargs))
@@ -2429,8 +2605,10 @@ def test_list_calls_send_each_request_on_stdin_through_the_supervised_runner(con
     monkeypatch.setattr(arm_resources_azure_cli.subprocess, "Popen", launch)
     result = list_extensions()
     assert [item["name"] for item in result.items] == ["a"]
-    assert [argv for argv, _ in calls] == [prepare_process_args([str(tool), *REST])] * 2
-    assert all(options["stdin"] is subprocess.PIPE for _, options in calls)
+    assert [argv for argv, _ in calls] == [
+        prepare_process_args([str(tool), *CLOUD]), *[prepare_process_args([str(tool), *REST])] * 2,
+    ]
+    assert [options["stdin"] is subprocess.PIPE for _, options in calls] == [False, True, True]
     assert written == [CLUSTER_PAYLOAD, FIRST_PAGE]
 
 
@@ -2441,7 +2619,7 @@ def test_list_output_past_its_bound_names_the_stream(controlled_process, monkeyp
     process = run(FakeProcess(**{stream: b"x" * 4 * 1024 * 1024}, running=True))
     process.stdin = io.BytesIO()
     with pytest.raises(ArmResourceError) as error:
-        list_extensions()
+        list_extensions(reader_with_cloud_origin())
     assert error.value.code == code and process.stopped
 
 
@@ -2482,6 +2660,9 @@ REST_FORMS = [
     pytest.param(rest_form("Conflict", "Conflict"), "FAILED", id="409"),
     pytest.param(rest_form("Too Many Requests", "TooManyRequests"), "THROTTLED", id="429"),
     pytest.param(rest_form("Too Many Requests", "SubscriptionRequestsThrottled"), "THROTTLED", id="429-subscription"),
+    # AKS's resource provider answers a throttled request with the code `Throttled`.
+    pytest.param(rest_form("Too Many Requests", "Throttled"), "THROTTLED", id="429-throttled"),
+    pytest.param(rest_form("", "Throttled"), "THROTTLED", id="429-throttled-without-reason"),
     pytest.param(rest_form("Internal Server Error", "InternalServerError"), "SERVER_ERROR", id="500"),
     pytest.param(
         rest_form("Internal Server Error", body=json.dumps(
@@ -2517,12 +2698,19 @@ def sdk_form(code, message="Synthetic message."):
     return f"ERROR: ({code}) {message}\nCode: {code}\nMessage: {message}\n".encode()
 
 
+# azure-core refuses to send a token to an `http` endpoint before any request.
+BEARER_REFUSAL = "Bearer token authentication is not permitted for non-TLS protected (non-https) URLs."
+
+
 SDK_FORMS = [
     pytest.param(sdk_form("AuthorizationFailed"), "FORBIDDEN", id="403"),
     pytest.param(sdk_form("ResourceNotFound"), "NOT_FOUND", id="404"),
     pytest.param(sdk_form("ResourceGroupNotFound"), "NOT_FOUND", id="404-group"),
     pytest.param(sdk_form("TooManyRequests"), "THROTTLED", id="429"),
     pytest.param(sdk_form("SubscriptionRequestsThrottled"), "THROTTLED", id="429-subscription"),
+    pytest.param(sdk_form("Throttled"), "THROTTLED", id="429-throttled"),
+    pytest.param(b"ERROR: Operation returned an invalid status 'Too Many Requests'\n", "THROTTLED",
+                 id="429-not-json"),
     pytest.param(sdk_form("InternalServerError"), "SERVER_ERROR", id="500"),
     pytest.param(sdk_form("InternalServerError", "The resource was not found in a cache."), "SERVER_ERROR",
                  id="500-saying-not-found"),
@@ -2531,11 +2719,36 @@ SDK_FORMS = [
     pytest.param(sdk_form("GatewayTimeout"), "SERVER_ERROR", id="504"),
     pytest.param(b"ERROR: Operation returned an invalid status 'Internal Server Error'\n", "SERVER_ERROR",
                  id="500-not-json"),
+    pytest.param(f"ERROR: {BEARER_REFUSAL}\n".encode(), "INVALID_ENDPOINT", id="http-endpoint"),
 ]
 
 
 @pytest.mark.parametrize(("stderr", "code"), [*REST_FORMS, *SDK_FORMS])
 def test_each_recorded_azure_cli_failure_has_one_category(stderr, code):
+    assert azure_cli_errors.classify(stderr) == code
+
+
+# Azure CLI's refusal to send a token over plain HTTP counts only as the whole of its first error line.
+# Quoted anywhere else, in a provider's message, a body or a later line, it names no endpoint.
+@pytest.mark.parametrize(("stderr", "code"), [
+    pytest.param(f"ERROR: {BEARER_REFUSAL}\r\n".encode(), "INVALID_ENDPOINT", id="crlf"),
+    pytest.param(f"ERROR: {BEARER_REFUSAL}".encode(), "INVALID_ENDPOINT", id="no-line-end"),
+    pytest.param(f"ERROR: {BEARER_REFUSAL}\nTo learn more, run az cloud show.\n".encode(), "INVALID_ENDPOINT",
+                 id="advice-after"),
+    pytest.param(sdk_form("ProviderSpecificFailure", BEARER_REFUSAL), "FAILED", id="unmapped-sdk-code"),
+    pytest.param(sdk_form("AuthorizationFailed", BEARER_REFUSAL), "FORBIDDEN", id="mapped-sdk-code"),
+    pytest.param(f"ERROR: {BEARER_REFUSAL} Retry later.\n".encode(), "FAILED", id="more-on-the-line"),
+    pytest.param(f"ERROR: The command failed.\n{BEARER_REFUSAL}\n".encode(), "FAILED", id="later-line"),
+    pytest.param(f"ERROR: The command failed.\nERROR: {BEARER_REFUSAL}\n".encode(), "FAILED",
+                 id="later-error-line"),
+    pytest.param(f"{BEARER_REFUSAL}\n".encode(), "FAILED", id="no-error-line"),
+    pytest.param(rest_form("Bad Request", body=json.dumps({"error": {"code": "X", "message": BEARER_REFUSAL}})),
+                 "FAILED", id="json-body"),
+    pytest.param(rest_form("Bad Request", body=BEARER_REFUSAL), "FAILED", id="text-body"),
+    pytest.param(rest_form("", body=json.dumps({"error": {"code": "X", "message": BEARER_REFUSAL}})), "FAILED",
+                 id="json-body-without-a-reason"),
+])
+def test_the_http_refusal_counts_only_as_azure_clis_own_first_error_line(stderr, code):
     assert azure_cli_errors.classify(stderr) == code
 
 
@@ -2738,7 +2951,7 @@ def test_a_failed_read_keeps_the_reason_site_ops_gave_for_its_call(monkeypatch, 
         raise process_supervision.ProcessSupervisionError(message)
 
     monkeypatch.setattr(process_supervision, "run", refused)
-    reader = arm_resources_azure_cli.AzureCliArmReader()
+    reader = reader_with_cloud_origin()
     with pytest.raises(ArmResourceError) as error:
         reader.read(reference()) if method == "read" else list_extensions(reader)
     assert error.value.code == "FAILED"
@@ -2768,6 +2981,16 @@ def test_a_failed_read_reports_its_category(controlled_process, stderr, code):
     assert_safe(error, "Synthetic message.")
 
 
+def test_a_read_learns_of_an_http_endpoint_from_its_own_call(controlled_process):
+    run, calls, _, _ = controlled_process
+    run(FakeProcess(stderr=f"ERROR: {BEARER_REFUSAL}\n".encode(), returncode=1))
+    with pytest.raises(ArmResourceError) as error:
+        arm_resources_azure_cli.AzureCliArmReader().read(reference())
+    assert error.value.code == "INVALID_ENDPOINT" and error.value.attempts == 0
+    # Azure CLI refused before any request, so the read needs no cloud lookup of its own.
+    assert len(calls) == 1 and "resource" in calls[0][0] and "cloud" not in calls[0][0]
+
+
 @pytest.mark.parametrize(("stderr", "code"), REST_FORMS)
 def test_a_failed_list_call_reports_its_category(azure_cli, stderr, code):
     azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, (1, b"", stderr))
@@ -2794,7 +3017,7 @@ def test_an_error_written_before_a_list_call_deadline_names_its_cause(controlled
     # The error is read before the clock can reach the deadline.
     monkeypatch.setattr(process_supervision, "time", StepClock(lambda: process.stderr.closed))
     with pytest.raises(ArmResourceError) as error:
-        list_extensions(request=request)
+        list_extensions(reader_with_cloud_origin(), request=request)
     assert error.value.code == code and process.stopped
 
 

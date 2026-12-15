@@ -122,6 +122,13 @@ def _table_row(path, code):
         "a CA bundle that also holds the proxy's certificate",
         _PROXY_GUIDE,
     ]),
+    ("invalid-endpoint", [
+        "an HTTPS address that names only a host and optionally a port",
+        "az cloud show",
+        "endpoints.resourceManager",
+        "az cloud set --name <cloud> to select a cloud that has such an endpoint",
+        "az cloud update --endpoint-resource-manager <address> to correct it",
+    ]),
 ])
 def test_a_read_failure_gives_one_remedy_on_every_surface(code, remedies):
     surfaces = {
@@ -136,6 +143,25 @@ def test_a_read_failure_gives_one_remedy_on_every_surface(code, remedies):
     for remedy in remedies:
         missing = [name for name, text in surfaces.items() if _flat(remedy) not in _flat(text)]
         assert not missing, f"{remedy!r} is missing from {missing}"
+
+
+def test_the_endpoint_guidance_states_what_each_path_checks():
+    """A guided read stops only when Azure CLI refuses plain HTTP. Only a list checks the endpoint's whole form."""
+    refusal = "does not use https"
+    read_surfaces = {
+        "the troubleshooting table": _table_row(DOCS / "troubleshooting.md", "invalid-endpoint"),
+        "the plugin table": _table_row(
+            ROOT / "plugins" / "siteops" / "skills" / "troubleshoot-siteops" / "references" / "errors.md",
+            "invalid-endpoint",
+        ),
+        "the guided inputs guide": (DOCS / "guided-inputs.md").read_text(encoding="utf-8"),
+    }
+    for name, text in read_surfaces.items():
+        assert refusal in _flat(text), name
+        assert "must be an https address" not in _flat(text), name
+    guide = _flat(_guide_entry("invalid-endpoint"))
+    assert refusal in guide
+    assert "a resource list checks the endpoint itself before its first request" in guide
 
 
 @pytest.mark.parametrize("name", ["run-output.md", "plan-output.md", "ci-cd-setup.md", "migrating.md", "guided-inputs.md"])
