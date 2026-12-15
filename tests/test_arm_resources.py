@@ -1839,13 +1839,13 @@ def list_extensions(reader=None, request=None, **options):
     return reader.list_children(request or cluster_request(), deadline=options.pop("deadline", None), **options)
 
 
-def reader_with_cloud_origin():
-    """A reader that already holds the cloud's ARM origin, so a list's first call reads its parent."""
+def reader_with_cloud_endpoint():
+    """A reader that already holds the cloud's ARM endpoint, so a list's first call reads its parent."""
     reader = arm_resources_azure_cli.AzureCliArmReader()
     configuration = arm_resources_azure_cli._configuration(
         reader._tool(), arm_resources_azure_cli.azure_cli_environment(),
     )
-    reader._keep_cloud_origin(configuration, ("management.azure.com", 443))
+    reader._keep_cloud_endpoint(configuration, arm_resources_azure_cli._cloud_arm_endpoint(ORIGIN + "/"))
     return reader
 
 
@@ -1915,11 +1915,41 @@ def test_a_list_sends_no_request_to_a_cloud_endpoint_that_is_not_an_https_host(a
 def test_a_continuation_matches_its_names_ignoring_case_and_goes_on_as_the_server_spelled_it(azure_cli):
     spelled = next_link(None, path=EXTENSIONS.lower(), query="$SkipToken=Opaque%2BToken&API-Version=2023-05-01")
     azure_cli.answer(CLUSTER_PAYLOAD, cluster()).answer(FIRST_PAGE, page(extension("a"), next_link=spelled))
-    azure_cli.answer("cloud", cloud("https://MANAGEMENT.azure.com:443"))
     azure_cli.answer(link_payload(spelled), page(extension("b")))
     result = list_extensions()
     assert azure_cli.calls[-1].input == link_payload(spelled)
     assert [item["name"] for item in result.items] == ["a", "b"]
+
+
+# Azure CLI 2.70.0 attaches the ARM token when the URL starts with the endpoint as configured, and
+# 2.94.1 when it has the endpoint's origin. A request that starts with the configured endpoint meets
+# both, whatever spelling of the origin a `nextLink` uses.
+@pytest.mark.parametrize(("endpoint", "link_origin"), [
+    pytest.param("https://management.azure.com:443/", ORIGIN, id="endpoint-port-443"),
+    pytest.param("https://management.azure.com/", ORIGIN + ":443", id="next-link-port-443"),
+    pytest.param("https://MANAGEMENT.Azure.com/", ORIGIN, id="uppercase-host"),
+    pytest.param("https://[2001:db8:0:0:0:0:0:1]/", "https://[2001:db8::1]", id="ipv6-long-form"),
+    pytest.param("https://management.azure.com", ORIGIN, id="no-trailing-slash"),
+])
+def test_every_request_starts_with_the_endpoint_as_configured(azure_cli, endpoint, link_origin):
+    reader = arm_resources_azure_cli.AzureCliArmReader()
+    base = endpoint.rstrip("/")
+    link = next_link("t", origin=link_origin)
+    expected = [
+        f"{base}{RESOURCE_ID}?api-version={CLUSTER_API}".encode(),
+        f"{base}{EXTENSIONS}?api-version=2023-05-01".encode(),
+        f"{base}{EXTENSIONS}?api-version=2023-05-01&$skiptoken=t".encode(),
+    ]
+    azure_cli.answer("cloud", cloud(endpoint))
+    azure_cli.answer(expected[0], cluster(), cluster())
+    azure_cli.answer(expected[1], page(extension("a"), next_link=link), page(extension("a"), next_link=link))
+    azure_cli.answer(expected[2], page(extension("b")), page(extension("b")))
+    # A second list on the reader uses the endpoint it kept, spelled as configured.
+    for _ in range(2):
+        assert [item["name"] for item in list_extensions(reader).items] == ["a", "b"]
+    assert azure_cli.keys() == ["cloud", *expected, *expected]
+    sent = [call.input.decode("ascii") for call in azure_cli.calls if call.key != "cloud"]
+    assert len(sent) == 6 and all(url.startswith(endpoint) for url in sent)
 
 
 def test_the_cloud_origin_is_read_once_per_reader(azure_cli):
@@ -2091,17 +2121,19 @@ def test_a_next_link_outside_its_rules_fails_the_list(azure_cli, link):
 ])
 def test_a_request_path_that_could_reach_elsewhere_is_refused(path):
     with pytest.raises(ArmResourceError) as error:
-        arm_resources_azure_cli._request(("management.azure.com", 443), path)
+        arm_resources_azure_cli._request(ORIGIN, path)
     assert error.value.code == "INVALID_OBSERVATION"
 
 
-@pytest.mark.parametrize(("origin", "url"), [
-    pytest.param(("management.azure.com", 443), b"https://management.azure.com/x?a=1", id="default-port"),
-    pytest.param(("management.azure.com", 8443), b"https://management.azure.com:8443/x?a=1", id="own-port"),
-    pytest.param(("2001:db8::1", 443), b"https://[2001:db8::1]/x?a=1", id="ipv6"),
+@pytest.mark.parametrize(("endpoint", "url"), [
+    pytest.param("https://management.azure.com/", b"https://management.azure.com/x?a=1", id="trailing-slash"),
+    pytest.param("https://management.azure.com", b"https://management.azure.com/x?a=1", id="no-trailing-slash"),
+    pytest.param("https://MANAGEMENT.azure.com:443/", b"https://MANAGEMENT.azure.com:443/x?a=1", id="as-spelled"),
+    pytest.param("https://[2001:db8:0:0:0:0:0:1]:8443", b"https://[2001:db8:0:0:0:0:0:1]:8443/x?a=1", id="ipv6"),
 ])
-def test_a_request_is_an_absolute_url_on_the_checked_origin(origin, url):
-    assert arm_resources_azure_cli._request(origin, "/x?a=1") == url
+def test_a_request_is_an_absolute_url_on_the_endpoint_as_configured(endpoint, url):
+    base = arm_resources_azure_cli._cloud_arm_endpoint(endpoint).base
+    assert arm_resources_azure_cli._request(base, "/x?a=1") == url
 
 
 @pytest.mark.parametrize(("url", "origin"), [
@@ -2619,7 +2651,7 @@ def test_list_output_past_its_bound_names_the_stream(controlled_process, monkeyp
     process = run(FakeProcess(**{stream: b"x" * 4 * 1024 * 1024}, running=True))
     process.stdin = io.BytesIO()
     with pytest.raises(ArmResourceError) as error:
-        list_extensions(reader_with_cloud_origin())
+        list_extensions(reader_with_cloud_endpoint())
     assert error.value.code == code and process.stopped
 
 
@@ -2951,7 +2983,7 @@ def test_a_failed_read_keeps_the_reason_site_ops_gave_for_its_call(monkeypatch, 
         raise process_supervision.ProcessSupervisionError(message)
 
     monkeypatch.setattr(process_supervision, "run", refused)
-    reader = reader_with_cloud_origin()
+    reader = reader_with_cloud_endpoint()
     with pytest.raises(ArmResourceError) as error:
         reader.read(reference()) if method == "read" else list_extensions(reader)
     assert error.value.code == "FAILED"
@@ -3017,7 +3049,7 @@ def test_an_error_written_before_a_list_call_deadline_names_its_cause(controlled
     # The error is read before the clock can reach the deadline.
     monkeypatch.setattr(process_supervision, "time", StepClock(lambda: process.stderr.closed))
     with pytest.raises(ArmResourceError) as error:
-        list_extensions(reader_with_cloud_origin(), request=request)
+        list_extensions(reader_with_cloud_endpoint(), request=request)
     assert error.value.code == code and process.stopped
 
 

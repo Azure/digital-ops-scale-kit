@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, urlsplit
 
 from siteops import azure_cli_errors, process_supervision
@@ -119,13 +119,15 @@ class AzureCliArmReader:
     a plan bound. Without it, `az` comes from PATH for each call. A list
     reads the cloud's ARM endpoint with `az cloud show` before its first
     request, and starts no request unless that endpoint names only an
-    `https` host and its port. It sends each request on stdin as an
-    absolute URL on that endpoint, so a later change to the cloud's
+    `https` host and its port. It sends each request on stdin as the
+    absolute URL Azure CLI would build from the request path: the endpoint
+    as configured, then the path. So a later change to the cloud's
     configuration cannot send the request elsewhere, and Azure CLI attaches
-    the cloud's ARM token only while the configuration still names that
-    endpoint. The reader keeps the endpoint for its later lists on any
-    thread that run the same Azure CLI with the same environment. A read or
-    list starts no process while the environment it gives Azure CLI sets
+    the cloud's ARM token as it would for that path, only while the
+    configuration still names that endpoint. The reader keeps the endpoint
+    for its later lists on any thread that run the same Azure CLI with the
+    same environment. A read or list starts no process while the
+    environment it gives Azure CLI sets
     `AZURE_CLI_DISABLE_CONNECTION_VERIFICATION`, which turns off TLS
     certificate verification for any nonempty value.
     """
@@ -136,9 +138,9 @@ class AzureCliArmReader:
 
     def __init__(self, az_path: str | None = None) -> None:
         self._az_path = az_path
-        self._origin_lock = threading.Lock()
-        # The configuration a lookup ran with, and the origin it found. Both are immutable.
-        self._origin: tuple[tuple[str, tuple[tuple[str, str], ...]], tuple[str, int]] | None = None
+        self._endpoint_lock = threading.Lock()
+        # The configuration a lookup ran with, and the endpoint it found. Both are immutable.
+        self._endpoint: tuple[tuple[str, tuple[tuple[str, str], ...]], _Endpoint] | None = None
 
     def _tool(self) -> str:
         if self._az_path is not None:
@@ -221,8 +223,8 @@ class AzureCliArmReader:
         `INVALID_ENDPOINT` before any request unless the endpoint names only
         an `https` host and its port. Then it reads the parent, unless
         `verified_parent` is an earlier observation of the same resource.
-        Each request reaches Azure CLI on stdin as an absolute URL on that
-        endpoint. A page whose `nextLink` is absent,
+        Each request reaches Azure CLI on stdin as an absolute URL that
+        starts with that endpoint as configured. A page whose `nextLink` is absent,
         null or empty is the last. The list ends by the earlier of
         `deadline`, a `time.monotonic()` value or None, and the definition's
         own bound, which counts from this call. Each call gets the
@@ -230,8 +232,8 @@ class AzureCliArmReader:
         the minute any Azure CLI call here may take, and a definition with a
         longer one raises `ValueError` before any call. No call starts once
         `stop_requested` is set, or with less than a second left. A
-        `nextLink` is followed only within the endpoint the list checked,
-        the list's path and a query of
+        `nextLink` is followed only within the origin of the endpoint the
+        list checked, the list's path and a query of
         exactly `api-version` and the definition's continuation parameter,
         whose value never repeats. Errors carry the number of `az rest`
         calls the list started as `attempts`. A `deadline` that is not a
@@ -249,16 +251,25 @@ class AzureCliArmReader:
                 error.code, attempts=listing.calls if listing else 0, detail=error.detail,
             ) from None
 
-    def _cloud_origin(self, configuration: tuple[str, tuple[tuple[str, str], ...]]) -> tuple[str, int] | None:
-        with self._origin_lock:
-            kept = self._origin
+    def _cloud_endpoint(self, configuration: tuple[str, tuple[tuple[str, str], ...]]) -> _Endpoint | None:
+        with self._endpoint_lock:
+            kept = self._endpoint
         return kept[1] if kept is not None and kept[0] == configuration else None
 
-    def _keep_cloud_origin(
-        self, configuration: tuple[str, tuple[tuple[str, str], ...]], origin: tuple[str, int],
+    def _keep_cloud_endpoint(
+        self, configuration: tuple[str, tuple[tuple[str, str], ...]], endpoint: _Endpoint,
     ) -> None:
-        with self._origin_lock:
-            self._origin = (configuration, origin)
+        with self._endpoint_lock:
+            self._endpoint = (configuration, endpoint)
+
+
+class _Endpoint(NamedTuple):
+    """The cloud's ARM endpoint a list checked."""
+
+    # As configured, without its trailing slash: what Azure CLI puts before a relative request path.
+    base: str
+    # The lowercase host and the port, to compare a `nextLink`'s authority with.
+    origin: tuple[str, int]
 
 
 def _configuration(tool: str, environment: Mapping[str, str]) -> tuple[str, tuple[tuple[str, str], ...]]:
@@ -280,22 +291,21 @@ def _verification_disabled(environment: Mapping[str, str]) -> bool:
     return bool(environment.get(_TLS_VARIABLE))
 
 
-def _request(origin: tuple[str, int], path: str) -> bytes:
-    """An absolute URL for `az rest --url @-`: the checked origin, then a path of visible ASCII from one `/`.
+def _request(base: str, path: str) -> bytes:
+    """An absolute URL for `az rest --url @-`: the checked endpoint as configured, then a path of visible ASCII.
 
-    Azure CLI sends an absolute URL as it is, whatever the cloud's configuration says by then, and
-    attaches the cloud's ARM token only while that configuration names the same origin. It fills a
-    `{subscriptionId}` placeholder, so braces never pass, and a path holds no `://`. The URL fits
-    within the input bound.
+    This is the URL Azure CLI builds itself for the relative path, so its rule for the ARM token, a
+    prefix of the configured endpoint in 2.70.0 and the same origin in 2.94.1, attaches the token as it
+    would for that path. Azure CLI sends an absolute URL as it is, whatever the cloud's configuration
+    says by then. It fills a `{subscriptionId}` placeholder, so braces never pass. The path starts with
+    one `/` and holds no `://`, and the URL fits within the input bound.
     """
     if (
         not path.startswith("/") or path.startswith("//")
         or not _VISIBLE_ASCII.fullmatch(path) or "{" in path or "}" in path or "://" in path
     ):
         raise ArmResourceError("INVALID_OBSERVATION")
-    host, port = origin
-    authority = (f"[{host}]" if ":" in host else host) + ("" if port == 443 else f":{port}")
-    url = f"https://{authority}{path}"
+    url = f"{base}{path}"
     if len(url) > process_supervision.INPUT_LIMIT_BYTES:
         raise ArmResourceError("INVALID_OBSERVATION")
     return url.encode("ascii")
@@ -343,14 +353,19 @@ def _https_origin(url: str, *, code: str = "INVALID_OBSERVATION") -> tuple[str, 
 def _cloud_arm_origin(endpoint: object) -> tuple[str, int]:
     """The host and port of the cloud's ARM endpoint, which names only an `https` host and its port.
 
-    A list sends each request as an absolute `https` URL on this origin, and Azure CLI attaches the
-    cloud's ARM token only when the endpoint names the same origin. An `http` endpoint, or one with a
-    path or query, which Azure CLI puts before any relative request path, fails before any request.
+    An `http` endpoint, or one with a path or query, which Azure CLI puts before any relative request
+    path, fails before any request.
     """
     origin = _https_origin(endpoint, code="INVALID_ENDPOINT")
     if urlsplit(endpoint).path not in ("", "/") or "?" in endpoint:
         raise ArmResourceError("INVALID_ENDPOINT")
     return origin
+
+
+def _cloud_arm_endpoint(endpoint: object) -> _Endpoint:
+    """The checked ARM endpoint, spelled as configured without its trailing slash, as Azure CLI joins a path to it."""
+    origin = _cloud_arm_origin(endpoint)
+    return _Endpoint(endpoint.rstrip("/"), origin)
 
 
 class _Listing:
@@ -380,11 +395,11 @@ class _Listing:
 
     def run(self, verified_parent: ArmResourceObservation | None) -> ListResult:
         definition = self.definition
-        # Every request goes to this origin as an absolute URL, so it is checked before any request.
-        origin = self._cloud_origin()
-        parent_id = self._parent_id(verified_parent, origin)
+        # Every request goes to this endpoint as an absolute URL, so it is checked before any request.
+        endpoint = self._cloud_endpoint()
+        parent_id = self._parent_id(verified_parent, endpoint)
         collection = f"{self.parent.resource_id}/{definition.collection_path}"
-        payload = _request(origin, f"{collection}?api-version={definition.child_api_version}")
+        payload = _request(endpoint.base, f"{collection}?api-version={definition.child_api_version}")
         seen: set[str] = set()
         tokens: set[str] = set()
         items: list[tuple[str, Mapping[str, object]]] = []
@@ -400,14 +415,14 @@ class _Listing:
             # The parent's call counts whether or not it ran, so pages never exceed the rest.
             if self.pages >= definition.budget.calls - 1:
                 raise ArmResourceError("READ_INCOMPLETE")
-            payload = self._next_payload(next_link, collection, tokens, origin)
+            payload = self._next_payload(next_link, collection, tokens, endpoint)
         items.sort(key=lambda entry: entry[0])
         return ListResult(
             parent_id=parent_id, items=tuple(item for _, item in items), calls=self.calls,
             pages=self.pages, output_bytes=self.output_bytes,
         )
 
-    def _parent_id(self, verified: ArmResourceObservation | None, origin: tuple[str, int]) -> str:
+    def _parent_id(self, verified: ArmResourceObservation | None, endpoint: _Endpoint) -> str:
         definition, parent = self.definition, self.parent
         if (
             isinstance(verified, ArmResourceObservation)
@@ -416,7 +431,9 @@ class _Listing:
             and ascii_fold(verified.resource_type) == ascii_fold(definition.parent_type)
         ):
             return verified.resource_id
-        document = self._rest(_request(origin, f"{parent.resource_id}?api-version={definition.parent_api_version}"))
+        document = self._rest(
+            _request(endpoint.base, f"{parent.resource_id}?api-version={definition.parent_api_version}"),
+        )
         if not isinstance(document, dict):
             raise ArmResourceError("INVALID_OBSERVATION")
         returned, kind, name = document.get("id"), document.get("type"), document.get("name")
@@ -437,16 +454,15 @@ class _Listing:
             raise ArmResourceError("INVALID_OBSERVATION")
         return returned
 
-    def _next_payload(
-        self, next_link: str, collection: str, tokens: set[str], origin: tuple[str, int],
-    ) -> bytes:
-        if _https_origin(next_link) != origin:
+    def _next_payload(self, next_link: str, collection: str, tokens: set[str], endpoint: _Endpoint) -> bytes:
+        # The server's authority counts only as an origin. The request goes to the endpoint as configured.
+        if _https_origin(next_link) != endpoint.origin:
             raise ArmResourceError("INVALID_OBSERVATION")
         parts = urlsplit(next_link)
         if ascii_fold(parts.path) != ascii_fold(collection):
             raise ArmResourceError("INVALID_OBSERVATION")
         # The server's own spelling of the path and query goes on, checked first against the input rules.
-        payload = _request(origin, f"{parts.path}?{parts.query}")
+        payload = _request(endpoint.base, f"{parts.path}?{parts.query}")
         try:
             pairs = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=True)
         except ValueError:
@@ -463,17 +479,17 @@ class _Listing:
         tokens.add(token)
         return payload
 
-    def _cloud_origin(self) -> tuple[str, int]:
+    def _cloud_endpoint(self) -> _Endpoint:
         configuration = _configuration(self.tool, self.environment)
-        origin = self.reader._cloud_origin(configuration)
-        if origin is None:
+        endpoint = self.reader._cloud_endpoint(configuration)
+        if endpoint is None:
             document = self._call([self.tool, "cloud", "show", "--output", "json", "--only-show-errors"], None)
             endpoints = document.get("endpoints") if isinstance(document, dict) else None
-            endpoint = endpoints.get("resourceManager") if isinstance(endpoints, dict) else None
+            configured = endpoints.get("resourceManager") if isinstance(endpoints, dict) else None
             # This list goes on with what its own lookup found, whatever another thread keeps.
-            origin = _cloud_arm_origin(endpoint)
-            self.reader._keep_cloud_origin(configuration, origin)
-        return origin
+            endpoint = _cloud_arm_endpoint(configured)
+            self.reader._keep_cloud_endpoint(configuration, endpoint)
+        return endpoint
 
     def _rest(self, payload: bytes) -> object:
         return self._call(
