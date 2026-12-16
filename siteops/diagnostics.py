@@ -299,6 +299,10 @@ _RESOURCE_SUMMARIES = {
     "not-logged-in": "The current Azure CLI session is not signed in.",
     "subscription-missing": "The subscription is not visible to the current Azure account.",
     "cancelled": "The resource read was cancelled.",
+    "throttled": "Azure throttled the resource read.",
+    "server-error": "Azure reported a server error for the resource read.",
+    "tls-verification-disabled": "Azure CLI TLS certificate verification is turned off.",
+    "invalid-endpoint": "The active Azure CLI cloud's Resource Manager endpoint is not a supported HTTPS address.",
     "failed": "The resource read failed.",
     "subscription-mismatch": "The resource conflicts with the Site subscription.",
     "resource-group-mismatch": "The resource conflicts with the required resource group.",
@@ -315,6 +319,25 @@ _RESOURCE_GUIDANCE = {
     "subscription-missing": (
         "The subscription is not visible to the account signed in to Azure CLI. "
         "Use an identity with read access to the required subscription."
+    ),
+    "timeout": (
+        "The read changed nothing. Check network access to Azure, then retry. If Azure is throttling reads, "
+        "wait a few minutes before you retry."
+    ),
+    "throttled": "The read changed nothing. Wait a few minutes, then run the command again.",
+    "server-error": "The read changed nothing. Run the command again later.",
+    "tls-verification-disabled": (
+        "The read did not start. Unset AZURE_CLI_DISABLE_CONNECTION_VERIFICATION, which turns off TLS "
+        "certificate verification for any nonempty value, including 0 and false. Behind a proxy that "
+        "inspects TLS, set REQUESTS_CA_BUNDLE to a CA bundle that also holds the proxy's certificate, as "
+        "https://learn.microsoft.com/cli/azure/use-azure-cli-successfully-troubleshooting#work-behind-a-proxy "
+        "describes. Then run the command again."
+    ),
+    "invalid-endpoint": (
+        "The read did not start. Run `az cloud show` and check `endpoints.resourceManager`. It must be an HTTPS "
+        "address that names only a host and optionally a port, such as https://management.azure.com/. Run "
+        "`az cloud set --name <cloud>` to select a cloud that has such an endpoint, or "
+        "`az cloud update --endpoint-resource-manager <address>` to correct it. Then run the command again."
     ),
     "nothing-to-read": (
         "Supply a declared resource ID with `--input` or `--input-file`, or omit `--read-resources`."

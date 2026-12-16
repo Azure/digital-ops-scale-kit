@@ -1,6 +1,8 @@
 """Every Azure CLI call stops its whole process tree at its deadline, limit or interrupt."""
 
+import contextlib
 import ctypes
+import errno
 import io
 import json
 import os
@@ -18,6 +20,7 @@ import pytest
 
 from siteops import arm_resources_azure_cli, process_supervision
 from siteops.arm_resources import ArmResourceError
+from siteops.azure_cli_errors import Command
 from siteops.compilation import TemplateCompilationSession
 from siteops.diagnostics import OTHER_FAILURE, ProviderFailure
 from siteops.executor import ENGINE_TIMEOUT_SENTINEL, AzCliExecutor, _run_local_az
@@ -86,6 +89,13 @@ def _launcher_arguments(beat: Path, lifetime: float, streams: str = "held") -> l
     return ["-c", LAUNCHER, CHILD, str(beat), str(lifetime), streams]
 
 
+# A synthetic ARM request, as a list call passes it to Azure CLI on stdin.
+REQUEST = (
+    b"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/group-1/providers/"
+    b"Microsoft.Kubernetes/connectedClusters/cluster-1?api-version=2026-05-01"
+)
+
+
 def _call_site(site: str, argv: list[str], timeout: int, tmp_path: Path):
     """Run `argv` through one production Azure CLI call site and return its outcome."""
     if site == "deployment":
@@ -103,7 +113,9 @@ def _call_site(site: str, argv: list[str], timeout: int, tmp_path: Path):
         except subprocess.TimeoutExpired as error:
             return error
     try:
-        return arm_resources_azure_cli._run_az(argv, timeout=timeout)
+        if site == "resource-list":
+            return arm_resources_azure_cli._run_az(argv, command=Command.REST, timeout=timeout, input=REQUEST)
+        return arm_resources_azure_cli._run_az(argv, command=Command.SDK, timeout=timeout)
     except ArmResourceError as error:
         return error
 
@@ -122,7 +134,7 @@ def _timed_out(site: str, outcome) -> bool:
     return isinstance(outcome, ArmResourceError) and outcome.code == "TIMEOUT"
 
 
-SITES = ["deployment", "extension-probe", "compiler", "resource-read"]
+SITES = ["deployment", "extension-probe", "compiler", "resource-read", "resource-list"]
 
 
 @pytest.mark.parametrize("site", SITES)
@@ -159,12 +171,193 @@ def test_a_completed_call_ends_a_child_that_released_the_pipes(site, heartbeat, 
     assert not _beats(heartbeat, within=1.5), "the child outlived the call"
 
 
+class _DebugEvent(ctypes.Structure):
+    # DEBUG_EVENT: its code, process and thread IDs, then a union of at most 160 bytes, 8 byte aligned.
+    _fields_ = [
+        ("code", ctypes.c_uint32), ("pid", ctypes.c_uint32), ("tid", ctypes.c_uint32), ("union", ctypes.c_uint64 * 20),
+    ]
+
+
+class _JobProcessIds(ctypes.Structure):
+    _fields_ = [("assigned", ctypes.c_uint32), ("listed", ctypes.c_uint32), ("ids", ctypes.c_size_t * 8)]
+
+
+def _process_kernel():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.QueryInformationJobObject.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    return kernel
+
+
+class _HeldExit(threading.Thread):
+    """Debug a process, so that once it begins to exit, it cannot end until `released` is set."""
+
+    def __init__(self, pid):
+        super().__init__(daemon=True)
+        self.pid, self.error = pid, None
+        self.attached, self.released = threading.Event(), threading.Event()
+
+    def run(self):
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.WaitForDebugEvent.argtypes = [ctypes.POINTER(_DebugEvent), ctypes.c_uint32]
+        kernel.ContinueDebugEvent.argtypes = [ctypes.c_uint32] * 3
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        if not kernel.DebugActiveProcess(self.pid):
+            self.error = ctypes.get_last_error()
+            self.attached.set()
+            return
+        kernel.DebugSetProcessKillOnExit(False)
+        event, pending, until = _DebugEvent(), None, time.monotonic() + 60
+
+        def resume(event):
+            breakpoint_hit = event.code == 1 and event.union[0] & 0xFFFFFFFF == 0x80000003
+            if event.code in (3, 6) and event.union[0]:
+                # The file handles of a process start and a module load belong to the debugger.
+                kernel.CloseHandle(event.union[0])
+            status = 0x00010002 if event.code != 1 or breakpoint_hit else 0x80010001
+            kernel.ContinueDebugEvent(event.pid, event.tid, status)
+            return breakpoint_hit
+
+        while time.monotonic() < until:
+            if pending is not None and self.released.is_set():
+                code = pending.code
+                resume(pending)
+                pending = None
+                if code == 5:
+                    return
+            if pending is not None or not kernel.WaitForDebugEvent(ctypes.byref(event), 20):
+                time.sleep(0.01 if pending is not None else 0)
+                continue
+            if not self.attached.is_set():
+                # Every event up to the break that attaching causes, so the process runs on.
+                if resume(event):
+                    self.attached.set()
+                continue
+            pending = _DebugEvent.from_buffer_copy(event)
+
+
+@contextlib.contextmanager
+def _a_job_whose_child_cannot_end_until_released(heartbeat):
+    """A job whose launcher has exited and whose beating child is held by a debugger once it begins to exit."""
+    kernel = _process_kernel()
+    job = process_supervision.WindowsJob()
+    launcher = subprocess.Popen(
+        [PYTHON, *_launcher_arguments(heartbeat, 0, "detached")], stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **job.popen_options(),
+    )
+    held, child = None, None
+    try:
+        job.assign_and_resume(launcher)
+        launcher.wait(30)
+        listed = _JobProcessIds()
+        assert kernel.QueryInformationJobObject(job._handle, 3, ctypes.byref(listed), ctypes.sizeof(listed), None)
+        assert listed.listed == 1, "the job should hold only the launcher's child"
+        child = kernel.OpenProcess(0x00100000 | 0x1000, False, listed.ids[0])
+        held = _HeldExit(listed.ids[0])
+        held.start()
+        assert held.attached.wait(30) and held.error is None, f"could not debug the child: {held.error}"
+        yield job, launcher, child, held
+    finally:
+        if held is not None:
+            held.released.set()
+            held.join(30)
+        if child:
+            kernel.WaitForSingleObject(child, 10_000)
+            kernel.CloseHandle(child)
+        job.close()
+
+
+def _ended(process_handle) -> bool:
+    return _process_kernel().WaitForSingleObject(process_handle, 0) == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
+def test_a_windows_stop_returns_once_every_process_in_its_job_has_ended(heartbeat):
+    with _a_job_whose_child_cannot_end_until_released(heartbeat) as (job, launcher, child, held):
+        threading.Timer(0.3, held.released.set).start()
+        started = time.monotonic()
+        job.stop(launcher)
+        assert _ended(child), "the stop returned while the child it ended had not ended"
+        assert time.monotonic() - started >= 0.25
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
+def test_a_windows_stop_that_cannot_see_every_process_end_says_so(heartbeat, monkeypatch):
+    monkeypatch.setattr(process_supervision, "STOP_SECONDS", 0.5)
+    with _a_job_whose_child_cannot_end_until_released(heartbeat) as (job, launcher, child, _held):
+        with pytest.raises(process_supervision.ProcessSupervisionError) as error:
+            job.stop(launcher)
+        assert not _ended(child)
+    assert str(error.value) == f"Site Ops could not confirm that the process and {process_supervision.TREE_SCOPE} stopped."
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
+def test_a_windows_stop_that_ctrl_c_interrupts_after_its_list_closes_what_it_opened(
+    heartbeat, monkeypatch, python_sigint,
+):
+    kernel = process_supervision._kernel32()
+    real_open, opened = kernel.OpenProcess, []
+    monkeypatch.setattr(kernel, "OpenProcess", lambda *arguments: opened.append(real_open(*arguments)) or opened[-1])
+    job = process_supervision.WindowsJob()
+    launcher = subprocess.Popen(
+        [PYTHON, *_launcher_arguments(heartbeat, 0, "detached")], stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **job.popen_options(),
+    )
+    try:
+        job.assign_and_resume(launcher)
+        launcher.wait(30)
+        open_members = job._open_members
+
+        def interrupted_handoff():
+            # Ctrl+C as the list hands its handles to the stop.
+            listed = open_members()
+            signal.raise_signal(signal.SIGINT)
+            return listed
+
+        job._open_members = interrupted_handoff
+        with pytest.raises(KeyboardInterrupt):
+            job.stop(launcher)
+        information = ctypes.c_ulong()
+        assert opened and all(handle for handle in opened)
+        still_open = [handle for handle in opened if ctypes.windll.kernel32.GetHandleInformation(
+            ctypes.c_void_p(handle), ctypes.byref(information),
+        )]
+        for handle in still_open:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+        assert still_open == [], "the stop left a handle it opened"
+    finally:
+        job.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
+def test_closing_a_windows_job_closes_a_handle_its_stop_kept():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    job = process_supervision.WindowsJob()
+    # As if an interrupt kept the stop from closing a handle it opened.
+    handle = kernel.OpenProcess(0x00100000, False, os.getpid())
+    job._members.append(handle)
+    job.close()
+    information = ctypes.c_ulong()
+    still_open = kernel.GetHandleInformation(ctypes.c_void_p(handle), ctypes.byref(information))
+    if still_open:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+    assert not still_open and job._members == []
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
 def test_repeated_windows_calls_reuse_their_native_types(monkeypatch):
     def call():
         process_supervision.run([PYTHON, "-c", "pass"], timeout=30, env=None, stdout_limit=64, stderr_limit=64)
 
     call()
+    loads = process_supervision._kernel32.cache_info().misses
     declared = []
     pointer, library = ctypes.POINTER, ctypes.WinDLL
     monkeypatch.setattr(ctypes, "POINTER", lambda kind: declared.append(kind) or pointer(kind))
@@ -173,11 +366,12 @@ def test_repeated_windows_calls_reuse_their_native_types(monkeypatch):
         call()
     # ctypes keeps every pointer type it makes, so a type declared per call would stay for the process.
     assert declared == []
-    assert process_supervision._kernel32.cache_info().misses == 1
+    # Calls that start at once on several threads can each load them first, so only later loads count.
+    assert process_supervision._kernel32.cache_info().misses == loads
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launchers")
-@pytest.mark.parametrize("site", ["deployment", "compiler"])
+@pytest.mark.parametrize("site", ["deployment", "compiler", "resource-list"])
 def test_a_batch_launcher_timeout_ends_the_program_it_started(site, heartbeat, tmp_path):
     # The shape of `az.cmd`: the command interpreter waits for the Python it starts.
     child = tmp_path / "child.py"
@@ -280,6 +474,7 @@ class _HeldPipe:
 
 class _Launcher:
     pid = 2**22 + 11
+    stdin = None
 
     def __init__(self):
         self.stdout, self.stderr = _HeldPipe(), _HeldPipe()
@@ -311,7 +506,8 @@ class _Tree:
         self.stopped = True
         if self.fails:
             raise process_supervision.ProcessSupervisionError("The tree did not stop.")
-        process.returncode = -9
+        if process.returncode is None:
+            process.returncode = -9
         process.stdout.close()
         process.stderr.close()
 
@@ -402,6 +598,7 @@ class _Finished:
     """A launcher that exited at once with empty output."""
 
     pid = 2**22 + 13
+    stdin = None
 
     def __init__(self):
         self.stdout, self.stderr = io.BytesIO(), io.BytesIO()
@@ -1095,9 +1292,11 @@ def test_every_azure_cli_call_site_uses_the_supervised_runner(tmp_path, monkeypa
     _call_site("extension-probe", ["az", "extension", "show"], 20, tmp_path)
     _call_site("compiler", ["az", "version"], 300, tmp_path)
     _call_site("resource-read", ["az", "resource", "show"], 60, tmp_path)
+    _call_site("resource-list", ["az", "rest", "--url", "@-"], 60, tmp_path)
 
     assert [argv for argv, _ in calls] == [
         ["az", "group", "show"], ["az", "extension", "show"], ["az", "version"], ["az", "resource", "show"],
+        ["az", "rest", "--url", "@-"],
     ]
     for _, options in calls:
         assert options["tool"] == "Azure CLI"
@@ -1105,7 +1304,10 @@ def test_every_azure_cli_call_site_uses_the_supervised_runner(tmp_path, monkeypa
     text = process_supervision.TEXT_OUTPUT_LIMIT_BYTES
     assert [(options["timeout"], options["stdout_limit"], options["stderr_limit"]) for _, options in calls] == [
         (60, text, text), (20, text, text), (300, text, text), (60, 2 * 1024 * 1024, 32 * 1024),
+        (60, 2 * 1024 * 1024, 32 * 1024),
     ]
+    # Only the list passes input, and only on stdin.
+    assert [options.get("input") for _, options in calls] == [None, None, None, None, REQUEST]
 
 
 def test_tool_output_decodes_as_utf8_with_universal_newlines():
@@ -1122,6 +1324,544 @@ def test_a_timeout_carries_the_decoded_output_read_before_it(heartbeat):
     assert error.value.output.startswith("partial\n")
     assert heartbeat.exists(), "the launcher's child never started"
     assert not _beats(heartbeat, within=1.5)
+
+
+# Writes what it reads on stdin to stdout, byte for byte.
+ECHO = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+# Text that a command interpreter or a shell would read as syntax.
+COMMAND_SYNTAX = b'/x?a=%PATH%&b=^!"|<>&c=%%1 $(id) `id`\r\n'
+
+
+@pytest.mark.parametrize("payload", [
+    pytest.param(COMMAND_SYNTAX, id="command-syntax"),
+    pytest.param(bytes(range(256)) * 32, id="at-the-limit"),
+])
+def test_input_reaches_the_child_byte_for_byte(payload):
+    completed = process_supervision.run(
+        [PYTHON, "-c", ECHO], timeout=TIMEOUT, env=None, stdout_limit=64 * 1024, stderr_limit=1024,
+        input=payload,
+    )
+    assert completed == process_supervision.Completed(0, payload, b"")
+    assert len(payload) <= process_supervision.INPUT_LIMIT_BYTES == 8 * 1024
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows batch launchers")
+def test_input_reaches_the_program_behind_a_batch_launcher(tmp_path):
+    # The shape of `az.cmd`: the command interpreter passes its stdin to the Python it starts.
+    child = tmp_path / "echo.py"
+    child.write_text(ECHO, encoding="utf-8")
+    launcher = tmp_path / "az.cmd"
+    launcher.write_text(f'@echo off\n"{PYTHON}" "{child}" %*\n', encoding="utf-8")
+    completed = process_supervision.run(
+        [str(launcher), "rest", "--url", "@-"], timeout=TIMEOUT, env=None, stdout_limit=1024,
+        stderr_limit=1024, tool="Azure CLI", input=COMMAND_SYNTAX,
+    )
+    assert completed == process_supervision.Completed(0, COMMAND_SYNTAX, b"")
+
+
+@pytest.mark.parametrize("payload", [
+    pytest.param(b"x" * (8 * 1024 + 1), id="over-the-limit"),
+    pytest.param("/x?a=1", id="text"),
+    pytest.param(bytearray(b"/x?a=1"), id="bytearray"),
+])
+def test_input_over_its_limit_or_not_bytes_starts_nothing(monkeypatch, payload):
+    admitted, started = [], []
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: admitted.append(True))
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: started.append(args))
+    with pytest.raises(ValueError) as error:
+        process_supervision.run(["az"], timeout=5, env=None, stdout_limit=64, stderr_limit=64, input=payload)
+    assert str(error.value) == "Process input must be bytes of at most 8 KiB."
+    assert admitted == [] and started == []
+
+
+def test_no_input_keeps_an_empty_stdin(monkeypatch):
+    stdin = []
+    popen = subprocess.Popen
+
+    def record(*args, **kwargs):
+        stdin.append(kwargs["stdin"])
+        return popen(*args, **kwargs)
+
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", record)
+    completed = process_supervision.run(
+        [PYTHON, "-c", "import sys; print(len(sys.stdin.buffer.read()))"],
+        timeout=TIMEOUT, env=None, stdout_limit=64, stderr_limit=1024,
+    )
+    assert stdin == [subprocess.DEVNULL]
+    assert completed.returncode == 0 and completed.stdout.strip() == b"0"
+
+
+@pytest.mark.parametrize("status", [0, 3])
+@pytest.mark.parametrize("size", [64, 8 * 1024], ids=["small", "at-the-limit"])
+def test_a_child_that_exits_without_reading_keeps_its_exit_status(status, size):
+    # 8 KiB is more than a Windows pipe holds, so that write meets a closed pipe.
+    for _ in range(20):
+        completed = process_supervision.run(
+            [PYTHON, "-c", "import sys; sys.exit(int(sys.argv[1]))", str(status)],
+            timeout=TIMEOUT, env=None, stdout_limit=64, stderr_limit=1024, input=b"x" * size,
+        )
+        assert completed == process_supervision.Completed(status, b"", b"")
+
+
+# Starts CHILD with the heartbeat argv[2] and this launcher's stdin, but not
+# its output pipes, then exits once the child beats without reading stdin.
+STDIN_HOLDING_LAUNCHER = r"""
+import os, subprocess, sys, time
+subprocess.Popen(
+    [sys.executable, "-c", sys.argv[1], sys.argv[2]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+started = time.monotonic() + 30
+while not os.path.exists(sys.argv[2]) and time.monotonic() < started:
+    time.sleep(0.05)
+print("launched", flush=True)
+"""
+
+
+def test_a_descendant_holding_stdin_does_not_hold_the_call(heartbeat):
+    started = time.monotonic()
+    completed = process_supervision.run(
+        [PYTHON, "-c", STDIN_HOLDING_LAUNCHER, CHILD, str(heartbeat)],
+        timeout=30, env=None, stdout_limit=1024, stderr_limit=1024, tool="Azure CLI",
+        input=b"x" * process_supervision.INPUT_LIMIT_BYTES,
+    )
+    elapsed = time.monotonic() - started
+
+    assert completed == process_supervision.Completed(0, b"launched" + os.linesep.encode(), b"")
+    assert heartbeat.exists(), "the launcher's child never started"
+    # It returned once the launcher exited and its output ended, not at its 30 second timeout.
+    assert elapsed < 20
+    assert not _beats(heartbeat, within=1.5), "the child outlived the call"
+
+
+def _recorded_threads(monkeypatch) -> list[threading.Thread]:
+    """Record every thread the supervisor creates."""
+    created = []
+
+    class Recorded(threading.Thread):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(process_supervision, "threading", SimpleNamespace(**{**vars(threading), "Thread": Recorded}))
+    return created
+
+
+def _recorded_write_and_stop(monkeypatch) -> list[tuple]:
+    """Record each stdin write as it starts and returns, and the start of the stop, in order."""
+    events = []
+    write_then_close, stop = process_supervision._write_then_close, process_supervision._stop
+
+    class Recorded:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def write(self, data):
+            events.append(("write", len(data)))
+            try:
+                return self.stream.write(data)
+            finally:
+                events.append(("returned",))
+
+        def close(self):
+            self.stream.close()
+
+    def recorded_write(data, stream, failed):
+        write_then_close(data, Recorded(stream), failed)
+
+    def stopping(*args, **kwargs):
+        events.append(("stop",))
+        return stop(*args, **kwargs)
+
+    monkeypatch.setattr(process_supervision, "_write_then_close", recorded_write)
+    monkeypatch.setattr(process_supervision, "_stop", stopping)
+    return events
+
+
+def _assert_the_write_waited_for_the_stop(events):
+    assert events[0] == ("write", process_supervision.INPUT_LIMIT_BYTES)
+    if os.name == "nt":
+        # A Windows pipe holds 4 KiB, so the write still waited when the stop began, and ended with the tree.
+        assert events[1:3] == [("stop",), ("returned",)]
+
+
+def test_a_child_that_never_reads_times_out_and_its_writer_ends(monkeypatch):
+    threads = _recorded_threads(monkeypatch)
+    events = _recorded_write_and_stop(monkeypatch)
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        process_supervision.run(
+            [PYTHON, "-c", "import time; time.sleep(60)"], timeout=TIMEOUT, env=None, stdout_limit=64,
+            stderr_limit=64, input=b"x" * process_supervision.INPUT_LIMIT_BYTES,
+        )
+    assert TIMEOUT - 0.1 <= time.monotonic() - started < TIMEOUT + process_supervision.STOP_SECONDS + 3
+    _assert_the_write_waited_for_the_stop(events)
+    # Two readers and the writer, and the writer ended with the tree.
+    assert len(threads) == 3 and not any(thread.is_alive() for thread in threads)
+
+
+class _Stdin:
+    """A stdin pipe whose writes `accept` answers, recording what it accepts and its close."""
+
+    def __init__(self, accept):
+        self.accept, self.received, self.closed = accept, bytearray(), False
+
+    def write(self, data):
+        accepted = self.accept(bytes(data))
+        if accepted:
+            self.received.extend(bytes(data)[:accepted])
+        return accepted
+
+    def close(self):
+        self.closed = True
+
+
+def test_a_writer_that_cannot_start_fails_the_call_and_closes_every_pipe(monkeypatch):
+    launcher = _Finished()
+    launcher.stdin = _Stdin(len)
+    launcher.stdout, launcher.stderr = _ClosedPipe(), _ClosedPipe()
+    tree = _SignalledTree(None)
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: launcher)
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
+
+    class Refused(threading.Thread):
+        def start(self):
+            # A loaded host refuses the writer's thread.
+            if self._args[1] is launcher.stdin:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(process_supervision, "threading", SimpleNamespace(**{**vars(threading), "Thread": Refused}))
+    with pytest.raises(process_supervision.ProcessSupervisionError) as error:
+        process_supervision.run(
+            ["az"], timeout=5, env=None, stdout_limit=64, stderr_limit=64, tool="Azure CLI", input=REQUEST,
+        )
+    assert str(error.value) == "Site Ops could not pass the input to Azure CLI."
+    assert tree.events[0] == "stopped"
+    assert launcher.stdin.closed and launcher.stdout.closed and launcher.stderr.closed
+    assert launcher.stdin.received == b""
+
+
+@pytest.mark.parametrize(("failure", "fails"), [
+    pytest.param(BrokenPipeError(errno.EPIPE, "Broken pipe"), False, id="closed-pipe"),
+    pytest.param(OSError(errno.EINVAL, "Invalid argument"), False, id="closed-pipe-on-windows"),
+    pytest.param(OSError(errno.EIO, "Input/output error"), True, id="io-error"),
+    pytest.param(ValueError("I/O operation on closed file."), True, id="unusable-stream"),
+])
+def test_write_failures_other_than_a_closed_pipe_fail_the_call(monkeypatch, failure, fails):
+    launcher = _Launcher()
+
+    def refuse(_data):
+        if not fails:
+            # The process exited without reading, which closed its pipes.
+            launcher.returncode = 0
+            launcher.stdout.close()
+            launcher.stderr.close()
+        raise failure
+
+    launcher.stdin = _Stdin(refuse)
+    tree = _Tree(launcher)
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: launcher)
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
+
+    def call():
+        return process_supervision.run(
+            ["az"], timeout=30, env=None, stdout_limit=64, stderr_limit=64, tool="Azure CLI", input=REQUEST,
+        )
+
+    if fails:
+        # The process keeps running, so only the failed write ends the call.
+        with pytest.raises(process_supervision.ProcessSupervisionError) as error:
+            call()
+        assert str(error.value) == "Site Ops could not pass the input to Azure CLI."
+    else:
+        assert call() == process_supervision.Completed(0, b"", b"")
+    assert tree.stopped and launcher.stdin.closed
+
+
+class _WatchedStopTree(_Tree):
+    """A tree whose stop a writer can wait for."""
+
+    def __init__(self, process, **options):
+        super().__init__(process, **options)
+        self.stopping = threading.Event()
+
+    def stop(self, process):
+        self.stopping.set()
+        super().stop(process)
+
+
+def _late_writer(launcher, tree, failure, *, exits=True):
+    """A stdin whose write ends only once the stop began, so it fails after the call's last check."""
+
+    def accept(_data):
+        if exits:
+            # The launcher exits and closes its output first, so the call's loop ends before the write.
+            launcher.returncode = 0
+            launcher.stdout.close()
+            launcher.stderr.close()
+        assert tree.stopping.wait(10)
+        if isinstance(failure, BaseException):
+            raise failure
+        return failure
+
+    return _Stdin(accept)
+
+
+@pytest.mark.parametrize(("failure", "fails"), [
+    pytest.param(OSError(errno.EIO, "Input/output error"), True, id="io-error"),
+    pytest.param(ValueError("I/O operation on closed file."), True, id="unusable-stream"),
+    pytest.param(0, True, id="nothing-written"),
+    pytest.param(None, True, id="no-count"),
+    pytest.param(BrokenPipeError(errno.EPIPE, "Broken pipe"), False, id="closed-pipe"),
+])
+def test_a_write_that_fails_while_the_stop_waits_for_it_fails_the_call(monkeypatch, failure, fails):
+    launcher = _Launcher()
+    tree = _WatchedStopTree(launcher)
+    launcher.stdin = _late_writer(launcher, tree, failure)
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: launcher)
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
+
+    def call():
+        return process_supervision.run(
+            ["az"], timeout=30, env=None, stdout_limit=64, stderr_limit=64, tool="Azure CLI", input=REQUEST,
+        )
+
+    if fails:
+        with pytest.raises(process_supervision.ProcessSupervisionError) as error:
+            call()
+        assert str(error.value) == "Site Ops could not pass the input to Azure CLI."
+    else:
+        # A process that exits without reading its input keeps its exit status.
+        assert call() == process_supervision.Completed(0, b"", b"")
+    assert tree.stopped and launcher.stdin.closed
+
+
+@pytest.mark.parametrize("outcome", ["unconfirmed", "stopping", "timeout"])
+def test_a_late_write_failure_leaves_a_stronger_outcome_in_place(monkeypatch, outcome):
+    launcher = _Launcher()
+    tree = _WatchedStopTree(launcher, fails=outcome == "unconfirmed")
+    launcher.stdin = _late_writer(launcher, tree, OSError(errno.EIO, "Input/output error"), exits=outcome != "timeout")
+    if outcome == "stopping":
+        stop = tree.stop
+
+        def stop_while_site_ops_stops(process):
+            monkeypatch.setattr(process_supervision._TREES, "stopping", True)
+            stop(process)
+
+        tree.stop = stop_while_site_ops_stops
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: launcher)
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
+    expected = {
+        "unconfirmed": (
+            process_supervision.ProcessSupervisionError,
+            f"Site Ops could not confirm that Azure CLI and {process_supervision.TREE_SCOPE} stopped.",
+        ),
+        "stopping": (process_supervision.ProcessSupervisionError, "Site Ops is stopping, so it ended Azure CLI."),
+        "timeout": (subprocess.TimeoutExpired, None),
+    }[outcome]
+    with pytest.raises(expected[0]) as error:
+        process_supervision.run(
+            ["az"], timeout=0.5 if outcome == "timeout" else 30, env=None, stdout_limit=64, stderr_limit=64,
+            tool="Azure CLI", input=REQUEST,
+        )
+    if expected[1] is not None:
+        assert str(error.value) == expected[1]
+    assert tree.stopping.is_set()
+
+
+def test_a_short_write_is_completed():
+    stream, failed = _Stdin(lambda data: min(len(data), 5)), threading.Event()
+    payload = bytes(range(256)) * 3
+    process_supervision._write_then_close(payload, stream, failed)
+    assert bytes(stream.received) == payload
+    assert not failed.is_set() and stream.closed
+
+
+def test_a_writer_the_stop_cannot_end_leaves_the_call_unconfirmed_and_its_stdin_its_own(monkeypatch):
+    monkeypatch.setattr(process_supervision, "STOP_SECONDS", 0.2)
+    launcher, released = _Launcher(), threading.Event()
+
+    def held(data):
+        # The launcher exits, and a process its tree cannot stop holds stdin unread.
+        launcher.returncode = 0
+        launcher.stdout.close()
+        launcher.stderr.close()
+        released.wait(10)
+        return len(data)
+
+    launcher.stdin = _Stdin(held)
+    tree = _Tree(launcher)
+    threads = _recorded_threads(monkeypatch)
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: launcher)
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
+    try:
+        with pytest.raises(process_supervision.ProcessSupervisionError) as error:
+            process_supervision.run(
+                ["az"], timeout=30, env=None, stdout_limit=64, stderr_limit=64, tool="Azure CLI", input=REQUEST,
+            )
+        assert str(error.value) == (
+            f"Site Ops could not confirm that Azure CLI and {process_supervision.TREE_SCOPE} stopped."
+        )
+        # Only the writer closes the stream it may still be writing to.
+        assert tree.stopped and threads[2].is_alive() and not launcher.stdin.closed
+    finally:
+        released.set()
+    threads[2].join(5)
+    assert launcher.stdin.closed
+
+
+def test_output_past_its_limit_ends_a_writer_the_child_left_waiting(monkeypatch):
+    threads = _recorded_threads(monkeypatch)
+    events = _recorded_write_and_stop(monkeypatch)
+    # It overflows only once a byte of the input has reached it, so the write is under way by then. It reads
+    # that one byte alone, as a buffered read would take all the pipe holds and let the write finish.
+    overflow = (
+        "import os, sys, time\n"
+        "if os.read(0, 1):\n"
+        "    sys.stdout.buffer.write(b'x' * 4096); sys.stdout.flush(); time.sleep(60)\n"
+    )
+    with pytest.raises(process_supervision.OutputLimitError) as error:
+        process_supervision.run(
+            [PYTHON, "-c", overflow], timeout=TIMEOUT, env=None, stdout_limit=64, stderr_limit=1024,
+            input=b"x" * process_supervision.INPUT_LIMIT_BYTES,
+        )
+    assert error.value.stream == "standard output" and error.value.limit == 64
+    _assert_the_write_waited_for_the_stop(events)
+    assert len(threads) == 3 and not any(thread.is_alive() for thread in threads)
+
+@pytest.mark.parametrize("answer", [0, None])
+def test_a_write_that_accepts_nothing_fails(answer):
+    stream, failed = _Stdin(lambda _data: answer), threading.Event()
+    process_supervision._write_then_close(REQUEST, stream, failed)
+    assert failed.is_set() and stream.closed
+
+
+def test_stdin_closes_when_the_deadline_passes_before_the_launcher_runs(monkeypatch):
+    launcher = _Launcher()
+    launcher.stdin = _Stdin(len)
+
+    class HeldBack(_Tree):
+        def assign_and_resume(self, _process, _deadline=None, **_options):
+            raise process_supervision.DeadlinePassed()
+
+    tree = HeldBack(launcher)
+    threads = _recorded_threads(monkeypatch)
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: launcher)
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
+    with pytest.raises(subprocess.TimeoutExpired):
+        process_supervision.run(["az"], timeout=5, env=None, stdout_limit=64, stderr_limit=64, input=REQUEST)
+    assert tree.stopped and threads == []
+    assert launcher.stdin.closed and launcher.stdin.received == b""
+
+
+def test_an_interrupt_before_the_resume_writes_nothing(monkeypatch):
+    launcher = _Finished()
+    launcher.stdin = _Stdin(len)
+    launcher.stdout, launcher.stderr = _ClosedPipe(), _ClosedPipe()
+
+    class Interrupted(_SignalledTree):
+        def assign_and_resume(self, _process, _deadline=None, **_options):
+            raise KeyboardInterrupt
+
+    tree = Interrupted(None)
+    threads = _recorded_threads(monkeypatch)
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", lambda *args, **kwargs: launcher)
+    monkeypatch.setattr(process_supervision, "process_tree", lambda: tree)
+    with pytest.raises(KeyboardInterrupt):
+        process_supervision.run(["az"], timeout=5, env=None, stdout_limit=64, stderr_limit=64, input=REQUEST)
+    assert tree.events[0] == "stopped" and threads == []
+    assert launcher.stdin.closed and launcher.stdout.closed and launcher.stderr.closed
+    assert launcher.stdin.received == b""
+
+
+@pytest.mark.parametrize(("action", "refused"), [
+    pytest.param(signal.SIG_DFL, True, id="default"),
+    pytest.param(lambda _signum, _frame: None, True, id="handler"),
+    pytest.param(None, True, id="handler-outside-python"),
+    pytest.param(signal.SIG_IGN, False, id="ignored"),
+])
+def test_input_is_refused_unless_sigpipe_is_ignored(monkeypatch, action, refused):
+    broken_pipe = getattr(signal, "SIGPIPE", 13)
+
+    def getsignal(signum):
+        return action if signum == broken_pipe else signal.getsignal(signum)
+
+    # Replaces only the supervisor's name, so this runs on every platform.
+    monkeypatch.setattr(
+        process_supervision, "signal", SimpleNamespace(**{**vars(signal), "SIGPIPE": broken_pipe, "getsignal": getsignal}),
+    )
+    admitted = []
+
+    def admit():
+        admitted.append(True)
+        return _SignalledTree(None)
+
+    def start(*_args, **_kwargs):
+        launcher = _Finished()
+        launcher.stdin = _Stdin(len)
+        return launcher
+
+    monkeypatch.setattr(process_supervision, "process_tree", admit)
+    monkeypatch.setattr(process_supervision.subprocess, "Popen", start)
+
+    def call(payload):
+        return process_supervision.run(
+            ["az"], timeout=5, env=None, stdout_limit=64, stderr_limit=64, tool="Azure CLI", input=payload,
+        )
+
+    if refused:
+        with pytest.raises(process_supervision.ProcessSupervisionError) as error:
+            call(REQUEST)
+        assert str(error.value) == (
+            "Site Ops cannot pass input to Azure CLI while SIGPIPE is not ignored, because a closed pipe "
+            "would end Site Ops. Ignore SIGPIPE first."
+        )
+        assert admitted == []
+    else:
+        assert call(REQUEST) == process_supervision.Completed(0, b"", b"")
+        assert admitted == [True]
+    # A call without input does not depend on SIGPIPE.
+    assert call(None) == process_supervision.Completed(0, b"", b"")
+
+
+# Passes input as Python starts, with SIGPIPE at its default action, with a
+# handler, then ignored again.
+INPUT_BY_SIGPIPE = r"""
+import signal, sys
+from siteops import process_supervision
+
+
+def call():
+    try:
+        return process_supervision.run(
+            [sys.executable, "-c", sys.argv[1]],
+            timeout=60, env=None, stdout_limit=1024, stderr_limit=1024, tool="Azure CLI", input=b"/request",
+        ).stdout.decode()
+    except process_supervision.ProcessSupervisionError as error:
+        return str(error)
+
+
+outcomes = [call()]
+for action in (signal.SIG_DFL, lambda signum, frame: None, signal.SIG_IGN):
+    signal.signal(signal.SIGPIPE, action)
+    outcomes.append(call())
+print("\n".join(outcomes))
+"""
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGPIPE"), reason="POSIX SIGPIPE")
+def test_site_ops_passes_input_while_sigpipe_is_ignored_as_python_leaves_it():
+    root = Path(__file__).resolve().parents[1]
+    environment = {**os.environ, "PYTHONPATH": os.pathsep.join([str(root), *site.getsitepackages()])}
+    completed = subprocess.run(
+        [PYTHON, "-c", INPUT_BY_SIGPIPE, ECHO], env=environment, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=120,
+    )
+    refusal = (
+        "Site Ops cannot pass input to Azure CLI while SIGPIPE is not ignored, because a closed pipe "
+        "would end Site Ops. Ignore SIGPIPE first."
+    )
+    assert completed.stdout.splitlines() == ["/request", refusal, refusal, "/request"], completed.stderr
 
 
 def test_a_posix_tree_stop_signals_the_session_and_confirms_the_launcher(monkeypatch):

@@ -2165,6 +2165,7 @@ class TestAzureCliUserAgent:
     def test_every_azure_cli_call_site_carries_the_run_values(self, tmp_workspace, tmp_path, monkeypatch):
         from siteops import arm_resources_azure_cli
         from siteops.arm_resources import ArmResourceError
+        from siteops.azure_cli_errors import Command
         from siteops.compilation import TemplateCompilationSession
 
         monkeypatch.delenv("AZURE_HTTP_USER_AGENT", raising=False)
@@ -2209,7 +2210,7 @@ class TestAzureCliUserAgent:
                     assert compiler.resolve_bicep_compiler().version is not None
                 with patch.object(arm_resources_azure_cli.subprocess, "Popen", resource_reader):
                     with pytest.raises(ArmResourceError):
-                        arm_resources_azure_cli._run_az(["az", "resource", "show"])
+                        arm_resources_azure_cli._run_az(["az", "resource", "show"], command=Command.SDK)
         finally:
             executor.close()
             with _arc_port_lock:

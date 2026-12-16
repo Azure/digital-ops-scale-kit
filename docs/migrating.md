@@ -287,6 +287,36 @@ These need action only in uncommon cases.
   Sigstore trusted roots, as `gh attestation trusted-root` prints them. Site
   Ops still checks the signing material each time it verifies content. See
   [use a custom policy](projects.md#use-a-custom-policy).
+- `This read did not start. It needs Azure CLI's TLS certificate verification`:
+  resource reads no longer run with Azure CLI's TLS certificate verification
+  turned off, so the Site values they derive never come from a connection
+  whose certificate went unchecked. `inputs --read-resources`, and `plan`
+  or `deploy` with a resource ID answer, stop before the read while
+  `AZURE_CLI_DISABLE_CONNECTION_VERIFICATION` has a nonempty value, including
+  `0` and `false`. Unset it. Behind a proxy that inspects TLS, set
+  `REQUESTS_CA_BUNDLE` to a CA bundle that also holds the proxy's certificate,
+  as
+  [Work behind a proxy](https://learn.microsoft.com/cli/azure/use-azure-cli-successfully-troubleshooting#work-behind-a-proxy)
+  describes. The code is
+  [`inputs.resource.tls-verification-disabled`](diagnostics.md#inputsresourcetls-verification-disabled).
+- `This read did not start. It needs the active Azure CLI cloud's Resource Manager endpoint`:
+  a read that Azure CLI refuses to send to a Resource Manager endpoint
+  without HTTPS now names the cloud setting that stopped it, and how to fix
+  it. `inputs --read-resources`, and `plan` or `deploy` with a resource ID
+  answer, report `inputs.resource.invalid-endpoint` in place of
+  `inputs.resource.failed` when `endpoints.resourceManager` in
+  `az cloud show` is a plain HTTP address. Run `az cloud set --name <cloud>`
+  to select a cloud that has an HTTPS endpoint, or
+  `az cloud update --endpoint-resource-manager <address>` to correct it. If
+  your automation matches `inputs.resource.failed`, match this code too. See
+  [invalid endpoints](diagnostics.md#inputsresourceinvalid-endpoint).
+- `inputs.resource.throttled` and `inputs.resource.server-error`: a read that
+  Azure throttles or fails with a server error has its own code, so output and
+  CI logs say to wait or to run the command again later.
+  `inputs --read-resources`, and `plan` or `deploy` with a resource ID answer,
+  report these codes in place of `inputs.resource.failed`. If your automation
+  matches `inputs.resource.failed`, match these too. See
+  [throttled reads](diagnostics.md#inputsresourcethrottled).
 - `found a duplicate key '='`: YAML reads a bare `=` key and a quoted `"="`
   key as the same key, so Site Ops now refuses a file with both rather than
   keep one of them silently. Keep one.
@@ -1052,6 +1082,9 @@ Find text from the message in the first column, then follow the link.
 | `AIO release 2512 is deprecated` or `AIO release 2602 is deprecated` | v1.0.0b8 | [AIO releases 2512 and 2602](#aio-releases-2512-and-2602) |
 | `Run the installer as your own user, without sudo.`, `with bash, not source.`, `not by dot-sourcing it or through Invoke-Expression.`, `A positional parameter cannot be found that accepts argument`, `Warning: new terminals run`, `CPython 3.14.7 could not be downloaded.` or `Cache paths need trusted ownership and access controls.` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `The trusted-root snapshot must be JSON Lines`, `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `The artifact proof names a runner class`, `Missing required input`, `contains an unresolved or unsupported template`, `may have reached Azure`, `DeploymentQuotaExceeded`, `because it wrote more than 64 MiB to` or `Workspace pin not found` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
+| `This read did not start. It needs Azure CLI's TLS certificate verification` or `inputs.resource.tls-verification-disabled` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
+| `This read did not start. It needs the active Azure CLI cloud's Resource Manager endpoint` or `inputs.resource.invalid-endpoint` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
+| `inputs.resource.throttled` or `inputs.resource.server-error` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `ModuleNotFoundError: No module named 'packaging'` or `Site Ops engine and template releases do not match.` | v1.0.0b7 | [Install the v1.0.0b7 engine](#install-the-v100b7-engine) |
 | `Azure CLI 2.70.0 or newer is required` or `A required local tool is unavailable` | v1.0.0b7 | [Azure CLI and local tools](#azure-cli-and-local-tools) |
 | `Noninteractive deployment requires --yes` | v1.0.0b7 | [Deployment confirmation](#deployment-confirmation) |

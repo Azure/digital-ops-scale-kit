@@ -627,6 +627,39 @@ def test_redacted_resource_failure_does_not_reveal_id_or_target(
     assert "rg-first" not in output.out + output.err
 
 
+@pytest.mark.parametrize(
+    ("read_error", "remedy"),
+    [
+        ("TIMEOUT", "If Azure is throttling reads"),
+        ("THROTTLED", "Wait a few minutes"),
+        ("SERVER_ERROR", "again later"),
+        ("TLS_VERIFICATION_DISABLED", "including 0 and false"),
+        ("INVALID_ENDPOINT", "az cloud show"),
+    ],
+)
+def test_redacted_resource_failure_keeps_its_remedy(
+    guided_workspace, tmp_path, monkeypatch, capsys, read_error, remedy,
+):
+    workspace = _resource_workspace(guided_workspace)
+    answers = _resource_answers(tmp_path / "answers.yaml")
+    monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "1")
+
+    class Reader:
+        identity = SimpleNamespace(name="azure-cli", version=None)
+
+        def read(self, ref, *, facts=frozenset()):
+            raise ArmResourceError(read_error)
+
+    with patch("siteops.cli.new_arm_reader", return_value=Reader()):
+        assert _invoke([
+            "-w", str(workspace), "plan", _manifest(workspace),
+            "--describe", "--input-file", str(answers), "--output", "json",
+        ]) == 1
+    diagnostic = json.loads(capsys.readouterr().out)["diagnostics"][0]
+    assert diagnostic["code"] == f"inputs.resource.{read_error.lower().replace('_', '-')}"
+    assert remedy in json.dumps(diagnostic)
+
+
 @pytest.mark.parametrize("command", ["inputs", "plan", "deploy"])
 @pytest.mark.parametrize(
     ("read_error", "expected_exit"), [("CANCELLED", 130), ("FORBIDDEN", 1)],
@@ -690,6 +723,11 @@ def test_guided_resource_read_failure_stops_before_plan_or_execution(
         ("NOT_LOGGED_IN", "Run `az login`"),
         ("FORBIDDEN", "read access"),
         ("SUBSCRIPTION_MISSING", "not visible to the account signed in to Azure CLI"),
+        ("TIMEOUT", "If Azure is throttling reads"),
+        ("THROTTLED", "Wait a few minutes"),
+        ("SERVER_ERROR", "again later"),
+        ("TLS_VERIFICATION_DISABLED", "did not start"),
+        ("INVALID_ENDPOINT", "az cloud show"),
     ],
 )
 def test_resource_read_failure_shows_its_remedy(

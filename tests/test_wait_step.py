@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from siteops.azure_cli_errors import SERVER_ERROR_CODES, THROTTLING_CODES, Command
 from siteops.executor import (
     DEFAULT_WAIT_POLL_AZ_TIMEOUT_SECONDS,
     WAIT_MAX_CONSECUTIVE_ERRORS,
@@ -224,12 +225,26 @@ class TestClassifyAzError:
             ("ERROR: (GatewayTimeout) The gateway did not receive a response in time.", "transient"),
             ("Code: RequestTimeout\nMessage: The request was not completed in time.", "transient"),
             ("ERROR: (SubscriptionRequestsThrottled) Please try again after '6' seconds.", "transient"),
+            # AKS's resource provider names a throttled request `Throttled`.
+            ("ERROR: (Throttled) Please try again after '6' seconds.", "transient"),
+            # A code counts only where it leads the first error record, never in details or on a later line.
+            ("ERROR: (OperationNotAllowed) Too many requests.\n\t(TooManyRequests) Retry later.", "unknown"),
+            ("ERROR: Deployment failed.\nCode: Throttled\nMessage: Retry later.", "unknown"),
+            ('ERROR: {"error": {"code": "Throttled", "message": "Retry later."}}', "transient"),
+            # A message's own words are not a code, whatever the code that leads it.
+            ("ERROR: (Conflict) Another operation on the resource was throttled.", "unknown"),
+            ("ERROR: (InvalidParameter) The value 'ServiceUnavailable' is not allowed.", "unknown"),
+            ("Code: Conflict\nMessage: Requests were Throttled.", "unknown"),
+            ("ServiceUnavailable", "unknown"),
             # The same words inside an identifier are not those codes.
             ("ERROR: (InvalidParameter) 'retryOnInternalServerErrorCount' is not valid.", "unknown"),
+            ("ERROR: (InvalidParameter) 'isThrottledByDefault' is not valid.", "unknown"),
             ("ERROR: (InvalidParameter) 'maxBadGatewayRetries' is not valid.", "unknown"),
             ("ERROR: (InvalidParameter) 'backendGatewayTimeoutSeconds' is not valid.", "unknown"),
             ("ERROR: (InvalidParameter) 'http_RequestTimeout_ms' is not valid.", "unknown"),
             ("Command timed out after 60s", "transient"),
+            # A connection's failure, as Azure CLI 2.94.1 writes it and as a bare phrase.
+            ("ERROR: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))", "transient"),
             ("connection reset by peer", "transient"),
             ("some unrecognized failure", "unknown"),
             ("", "unknown"),
@@ -254,7 +269,12 @@ class TestClassifyAzError:
         ],
     )
     def test_classification(self, stderr, expected):
-        assert _classify_az_error(stderr) == expected
+        assert _classify_az_error(stderr, command=Command.DEPLOYMENT) == expected
+
+    @pytest.mark.parametrize("command", [Command.SDK, Command.DEPLOYMENT])
+    @pytest.mark.parametrize("code", [*THROTTLING_CODES, *SERVER_ERROR_CODES])
+    def test_every_code_a_read_reports_as_throttling_or_a_server_fault_is_transient(self, code, command):
+        assert _classify_az_error(f"ERROR: ({code}) Synthetic message.", command=command) == "transient"
 
 
 # ---------------------------------------------------------------------------
