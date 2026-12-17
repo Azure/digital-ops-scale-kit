@@ -69,7 +69,8 @@ _SUBJECTS = frozenset({
 _MODEL_FIELDS = {
     "site": frozenset({
         "apiVersion", "kind", "name", "description", "inherits", "subscription",
-        "resourceGroup", "location", "labels", "properties", "parameters", "metadata", "spec",
+        "resourceGroup", "location", "labels", "properties", "parameters", "requiredFeatures",
+        "metadata", "spec",
     }),
     "manifest": frozenset({
         "apiVersion", "kind", "name", "description", "metadata", "spec", "sites",
@@ -142,6 +143,26 @@ _CONTENT = (
      "Use the supported document apiVersion and kind."),
     ("feature-unsupported", "A Manifest requires a Site Ops feature that this engine does not support.",
      "Install the Site Ops engine that the content release names."),
+    ("site-feature-unsupported", "A Site needs a feature that the selected content or engine does not provide.",
+     "The refusal keeps content or an engine that cannot honor the Site's settings from ignoring them. For a "
+     "content feature, whose name has a dot, select a content release that provides it with `siteops project pin` "
+     "or `--source`, or update a local workspace. For an engine feature, install the Site Ops engine that the "
+     "content release names. Remove a feature only together with the settings that need it."),
+    ("site-feature-undeclared", "A Site uses a setting whose feature it does not declare.",
+     "Add the feature to the Site's `requiredFeatures`, so content that cannot honor the setting refuses the "
+     "Site. Local output names the setting and the feature. "
+     "`siteops inputs <manifest> --save-site FILE` writes it into a new Site file."),
+    ("site-path-conflict", "A Site file sets one setting under both its old and new names.",
+     "Keep the new name and remove the old one in that file."),
+    ("site-path-templated", "A Site uses a template in a parameter name, or in a value above a renamed setting, "
+     "where the content declares settings that validation checks.",
+     "Write that parameter name, or the mapping above a renamed setting, without a template, so validation sees "
+     "which setting the Site sets."),
+    ("site-too-large", "A Site, or a file it merges, holds more values than Site Ops reads, counting each use "
+     "of a YAML alias, or a value that contains itself.",
+     "Site Ops checks each Site file as it loads, so the Site fails to load, and a command that loads every "
+     "Site, such as one that selects Sites by label with `-l`, reports it even when it does not select that Site. Write "
+     "repeated values with fewer YAML aliases, and remove any alias that refers back to the value that holds it."),
     ("step-type-unsupported", "A step names a type that this engine does not support.",
      "Use a supported step type, or omit type for a deployment step. Content written for a newer "
      "Site Ops engine needs that engine."),
@@ -150,7 +171,8 @@ _CONTENT = (
 )
 _ADDENDA = {
     "unknown-field": (
-        ("site", "Put operator metadata in labels or properties."),
+        ("site", "A field that a newer Site Ops engine added needs that engine. Otherwise, put operator metadata "
+                 "in labels or properties."),
         ("manifest", "A field that a newer Site Ops engine added needs that engine."),
     ),
     "site-selector-misplaced": (
@@ -417,13 +439,27 @@ ARC_PROXY_STOP_FORCED = "warning.arc-proxy-stop-forced"
 ARC_PROXY_EXIT_UNCONFIRMED = "warning.arc-proxy-exit-unconfirmed"
 STEP_REPORTED = "warning.step-reported"
 STEP_REPORT_INVALID = "warning.step-report-invalid"
+SITE_PATH_RENAMED = "deprecation.site-path-renamed"
+SITE_PATH_NEAR_MISS = "warning.site-path-near-miss"
 _WARNINGS = (
     ("deprecation.manifest-site-selector", "manifest", "A Manifest uses the deprecated siteSelector field.",
      "Rename siteSelector to selector on the Manifest. Both spellings select the same Sites.\n"
      "Run `siteops -w <workspace> validate <manifest>` locally to see the Manifest file on stderr."),
+    (SITE_PATH_RENAMED, "site", "A Site uses a setting name that the selected content has renamed.",
+     "The old name still works, and content from before the rename reads only it. Once every pipeline that reads "
+     "the file that the local output names uses content with the new name, and Site Ops v1.0.0b8 or later when "
+     "that output names a feature, use the new name in that file, and add any feature that output names to its "
+     "requiredFeatures.\n"
+     "Run `siteops validate <manifest>` locally to see the Site file on stderr. " + _SAME_SELECTION
+     + " Leave out `--yes`, `-p` and `--describe`, which `validate` does not accept."),
     ("warning.manifest-site-repeated", "manifest", "A Manifest lists the same Site more than once.",
      "Remove the repeated Site name from sites. Site Ops deploys each Site once.\n"
      "Run `siteops -w <workspace> validate <manifest>` locally to see the Manifest and Site names on stderr."),
+    (SITE_PATH_NEAR_MISS, "site",
+     "A Site setting that no template accepts is close to a setting the selected content declares.",
+     "Correct the name. A misspelled setting is ignored.\n"
+     "Run `siteops plan <manifest>` locally to see the Site and the setting in the plan. " + _SAME_SELECTION
+     + " Leave out `--yes`, which only `deploy` accepts."),
     (CLEANUP_INCOMPLETE, None, "Site Ops could not remove some of its temporary or staging files.",
      "When no Site Ops command is running, remove the leftovers. They are usually in the Site Ops temporary "
      "directory, which is `SITEOPS_TEMP_DIR` or the system default, or in the cache's `staging` folder. A local "
@@ -835,15 +871,32 @@ def render_diagnostics(documents: Iterable[dict[str, Any]], *, indent: str = "  
 
 
 _WARNING_ATTRIBUTE = "siteops_diagnostic"
+_WARNING_SITE = "siteops_site"
 
 
-def warn(logger: logging.Logger, code: str, message: str, *args: Any) -> None:
+def warn(logger: logging.Logger, code: str, message: str, *args: Any, site: str | None = None) -> None:
     """Log a private warning and tag it with its registered public code.
 
     The message keeps its local detail on stderr. A result document publishes
-    only the registry text for `code`.
+    only the registry text for `code`. `site` names the Site the warning is
+    for, so identical warnings for several Sites can be shown once.
     """
-    logger.warning(message, *args, extra={_WARNING_ATTRIBUTE: code}, stacklevel=2)
+    extra: dict[str, Any] = {_WARNING_ATTRIBUTE: code}
+    if site is not None:
+        extra[_WARNING_SITE] = site
+    logger.warning(message, *args, extra=extra, stacklevel=2)
+
+
+def warning_code(record: logging.LogRecord) -> str | None:
+    """Return the registered code that `warn` tagged a log record with, or None."""
+    code = getattr(record, _WARNING_ATTRIBUTE, None)
+    return code if type(code) is str and code in WARNING_CODES else None
+
+
+def warning_site(record: logging.LogRecord) -> str | None:
+    """Return the Site that `warn` named for a log record, or None."""
+    site = getattr(record, _WARNING_SITE, None)
+    return site if type(site) is str else None
 
 
 class WarningRecorder(logging.Handler):
@@ -854,8 +907,8 @@ class WarningRecorder(logging.Handler):
         self._counts: Counter[str] = Counter()
 
     def emit(self, record: logging.LogRecord) -> None:
-        code = getattr(record, _WARNING_ATTRIBUTE, None)
-        if type(code) is str and code in WARNING_CODES:
+        code = warning_code(record)
+        if code is not None:
             self._counts[code] += 1
 
     def documents(self) -> list[dict[str, Any]]:

@@ -1,0 +1,8 @@
+apiVersion: siteops/v1
+kind: Manifest
+name: widget
+selector: environment=dev
+steps:
+  - name: widget
+    template: templates/widget.template.json
+    scope: resourceGroup

@@ -6,12 +6,11 @@
 from __future__ import annotations
 
 import copy
-import difflib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from siteops import yamlio
+from siteops import name_matching, yamlio
 from siteops.diagnostics import ContentError, diagnostic_from_error, public_entry, resolve_member
 from siteops.sanitize import is_redaction_enabled
 
@@ -1111,13 +1110,9 @@ def compose_sources(
                             )
                         ]
                     )
-                    closest = difflib.get_close_matches(
-                        requested,
-                        available,
-                        n=1,
-                    )
+                    closest = name_matching.suggestion(requested, available)
                     hint = (
-                        f" Closest available identity: {closest[0]}."
+                        f" Closest available identity: {closest}."
                         if closest
                         else ""
                     )

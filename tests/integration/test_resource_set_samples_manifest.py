@@ -102,24 +102,15 @@ def _deploy_with_committed_sample_selection(
     sample_resource_sets = copy.deepcopy(
         sample_site.properties["resourceSets"]
     )
-    original = {
-        id(site): copy.deepcopy(site.properties)
-        for site in sites
-    }
     for site in sites:
         site.properties["resourceSets"] = copy.deepcopy(sample_resource_sets)
 
-    try:
-        result = orchestrator.deploy(
-            manifest_path=manifest_path,
-            manifest=manifest,
-            sites=sites,
-        )
-        return _assert_deployed(result, manifest_path.parent.name)
-    finally:
-        for site in sites:
-            site.properties.clear()
-            site.properties.update(original[id(site)])
+    result = orchestrator.deploy(
+        manifest_path=manifest_path,
+        manifest=manifest,
+        sites=sites,
+    )
+    return _assert_deployed(result, manifest_path.parent.name)
 
 
 @pytest.fixture(scope="session")

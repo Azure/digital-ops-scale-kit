@@ -7,6 +7,7 @@ Covers:
 - Deployment name generation
 """
 
+import contextlib
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -53,10 +54,50 @@ class TestOrchestratorSiteLoading:
     def test_load_site_caching(self, complete_workspace):
         orchestrator = Orchestrator(complete_workspace)
 
-        site1 = orchestrator.load_site("test-site")
-        site2 = orchestrator.load_site("test-site")
+        with patch.object(orchestrator, "_load_site_data", wraps=orchestrator._load_site_data) as load:
+            site1 = orchestrator.load_site("test-site")
+            site2 = orchestrator.load_site("test-site")
 
-        assert site1 is site2  # Same object from cache
+        # Read once, and each call gets a copy of its own.
+        assert load.call_count == 1
+        assert site1 == site2 and site1 is not site2
+
+    @staticmethod
+    def _write_plant(workspace):
+        (workspace / "sites" / "plant.yaml").write_text(
+            "apiVersion: siteops/v1\nkind: Site\nname: plant\n"
+            'subscription: "00000000-0000-0000-0000-000000000000"\n'
+            "resourceGroup: rg-plant\nlocation: eastus\nlabels:\n  environment: dev\n"
+            "parameters:\n  widget:\n    mode: standard\n"
+            "properties:\n  resourceSets:\n    devices: [one]\n",
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _change(site):
+        """Write to an attribute, a top level mapping, a nested mapping and a nested list of a Site."""
+        site.location = "westus"
+        site.labels["environment"] = "prod"
+        site.parameters["widget"]["mode"] = "changed"
+        site.properties["resourceSets"]["devices"].append("extra")
+
+    def test_a_caller_that_changes_a_loaded_site_changes_no_later_load(self, tmp_workspace):
+        self._write_plant(tmp_workspace)
+        expected = Orchestrator(tmp_workspace).load_site("plant")
+        orchestrator = Orchestrator(tmp_workspace)
+        manifest = Manifest(name="test", description="", sites=["plant"], steps=[])
+        # Each first call misses its cache and each second call hits it.
+        for _ in range(2):
+            self._change(orchestrator.load_site("plant"))
+            sites = orchestrator.load_all_sites()
+            self._change(sites[0])
+            sites.clear()
+            self._change(orchestrator.resolve_sites(manifest)[0])
+            self._change(orchestrator.filter_sites({"name": ["plant"]})[0])
+        assert orchestrator.load_site("plant") == expected
+        assert orchestrator.load_all_sites() == [expected]
+        assert orchestrator.resolve_sites(manifest) == [expected]
+        assert orchestrator.filter_sites({"environment": ["dev"]}) == [expected]
 
     def test_load_site_not_found(self, tmp_workspace):
         orchestrator = Orchestrator(tmp_workspace)
@@ -319,9 +360,9 @@ class TestResolveSites:
     def test_repeated_site_name_resolves_once(self, multi_site_workspace):
         """A site named twice is deployed once.
 
-        `load_site` caches and returns the same object per site, so a repeated
-        entry would otherwise deploy concurrently against one ARM deployment
-        name, and the result map keyed by site name would keep only the last.
+        A repeated entry would otherwise deploy concurrently against one ARM
+        deployment name, and the result map keyed by site name would keep
+        only the last.
         """
         orchestrator = Orchestrator(multi_site_workspace)
         manifest = Manifest(
@@ -924,6 +965,23 @@ name: bad-site
         assert orchestrator.skipped_sites[0].name == "bad-site"
         assert orchestrator.skipped_sites[0].diagnostic.code == "content.required-field-missing"
 
+    def test_a_caller_cannot_clear_the_sites_that_failed_to_load(self, complete_workspace):
+        """Validation and planning refuse the incomplete target set, whatever a caller does to the record."""
+        (complete_workspace / "sites" / "bad-site.yaml").write_text(
+            "apiVersion: siteops/v1\nkind: Site\nname: bad-site\n"
+        )
+        manifest = complete_workspace / "manifests" / "test-manifest.yaml"
+        orchestrator = Orchestrator(complete_workspace)
+        orchestrator.load_all_sites()
+        for change in (lambda: orchestrator.skipped_sites.clear(), lambda: setattr(orchestrator, "skipped_sites", [])):
+            with contextlib.suppress(AttributeError):
+                change()
+        validation = orchestrator.validate(manifest, "environment=dev")
+        assert "plan.target-set-incomplete" in [diagnostic.code for diagnostic in validation.diagnostics]
+        plan = orchestrator.build_plan(manifest, "environment=dev")
+        assert "plan.target-set-incomplete" in [diagnostic.code for diagnostic in plan.diagnostics]
+        assert [failure.name for failure in orchestrator.skipped_sites] == ["bad-site"]
+
     def test_load_all_sites_no_warning_when_all_valid(self, tmp_workspace, capsys):
         """No stderr warning when all sites load successfully."""
         (tmp_workspace / "sites" / "site-a.yaml").write_text(
@@ -1003,9 +1061,18 @@ class TestSiteIdentityResolution:
         """A subsequent load via the other form is a cache hit, not a re-resolve."""
         self._write_site(tmp_workspace, "seattle.yaml", "contoso-edge")
         orchestrator = Orchestrator(tmp_workspace)
-        site_by_internal = orchestrator.load_site("contoso-edge")
-        site_by_stem = orchestrator.load_site("seattle")
-        assert site_by_internal is site_by_stem  # same cached instance
+        with patch.object(orchestrator, "_load_site_data", wraps=orchestrator._load_site_data) as load:
+            site_by_internal = orchestrator.load_site("contoso-edge")
+            site_by_stem = orchestrator.load_site("seattle")
+        assert load.call_count == 1
+        assert site_by_internal == site_by_stem
+
+    def test_a_manifest_that_names_a_site_two_ways_resolves_it_once(self, tmp_workspace):
+        self._write_site(tmp_workspace, "seattle.yaml", "contoso-edge")
+        self._write_site(tmp_workspace, "munich.yaml", "munich")
+        manifest = Manifest(name="test", description="", sites=["seattle", "munich", "contoso-edge"], steps=[])
+        sites = Orchestrator(tmp_workspace).resolve_sites(manifest)
+        assert [site.name for site in sites] == ["contoso-edge", "munich"]
 
     def test_unknown_identifier_raises_file_not_found(self, tmp_workspace):
         self._write_site(tmp_workspace, "seattle.yaml", "contoso-edge")
@@ -1276,10 +1343,12 @@ class TestNestedSiteDiscovery:
             tmp_workspace, Path("sites/regions/eu/munich.yaml"), "munich"
         )
         orchestrator = Orchestrator(tmp_workspace)
-        # Both forms hit the same cached site instance.
-        site_forward = orchestrator.load_site("regions/eu/munich")
-        site_backslash = orchestrator.load_site("regions\\eu\\munich")
-        assert site_forward is site_backslash
+        # Both forms hit the same cached site.
+        with patch.object(orchestrator, "_load_site_data", wraps=orchestrator._load_site_data) as load:
+            site_forward = orchestrator.load_site("regions/eu/munich")
+            site_backslash = orchestrator.load_site("regions\\eu\\munich")
+        assert load.call_count == 1
+        assert site_forward == site_backslash
 
 
 class TestAllStepsSkipped:

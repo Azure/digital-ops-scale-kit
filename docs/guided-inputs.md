@@ -9,6 +9,7 @@ separate plan command.
 |---|---|
 | Install AIO on an existing Arc cluster | [AIO installation](#install-aio-from-an-existing-cluster) |
 | Install AIO and enable Secret Sync together | [Combined installation](#install-aio-with-secret-sync) |
+| Install AIO without role assignment rights | [Skip role assignments](#skip-role-assignments) |
 | Set Arc extension configuration | [Arc extension settings](#set-arc-extension-settings) |
 | Enable Secret Sync without reinstalling AIO | [Enablement on an existing instance](#enable-secret-sync-on-an-existing-instance) |
 | Upgrade an existing instance | [Upgrade with typed inputs](#upgrade-an-existing-instance) |
@@ -29,8 +30,9 @@ assignments (`Microsoft.Authorization/roleAssignments/write`) on the schema
 registry and its storage container, and enabling Secret Sync writes them on
 the Key Vault, so for those the identity also needs Role Based Access Control
 Administrator with a condition that allows only the roles that operation
-writes.
-[Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists the roles,
+writes, or the Site skips those role assignments, as
+[skip role assignments](#skip-role-assignments) describes.
+[Assign Azure roles](ci-cd-setup.md#assign-azure-roles) lists the roles,
 where each is written, the condition and the settings that leave a grant to
 you. With v1.0.0b7, `aio-install` assigns Contributor to the AIO extension
 on the schema registry instead of Azure Device Registry Administrator, so the
@@ -207,11 +209,41 @@ a different resource group. Omit it to create a new vault. A successful
 resource read establishes those reported settings at that moment, not
 cluster readiness, federation success or secret materialization.
 
-Enablement grants vault roles only to the Secret Sync managed identity. To
-add or view the vault's secrets yourself, for example in the operations
-experience, give your account a Key Vault data role as
+Unless you skip them, enablement grants vault roles only to the Secret Sync
+managed identity. To add or view the vault's secrets yourself, for example
+in the operations experience, give your account a Key Vault data role as
 [vault access](secret-sync.md#give-your-account-access-to-the-vault)
 describes.
+
+## Skip role assignments
+
+An identity with Contributor alone can install AIO, with or without Secret
+Sync, when the Site leaves every role assignment to an administrator. Add
+`--input skipAllRoleAssignments=true`:
+
+```text
+siteops deploy aio-install --source "official@<release>" --input "cluster=<Arc-cluster-resource-ID>" --input skipAllRoleAssignments=true
+```
+
+Site Ops then adds `aio.role-assignment-control/v1` to the Site's
+`requiredFeatures`, so content without the new skips, such as v1.0.0b7,
+refuses the Site instead of creating the grants. The plan lists the skip
+under the Site's `Settings changed from their defaults:`.
+`skipAllRoleAssignments` skips every grant, the samples' and any that later
+content adds. To skip one grant that already exists under another name, use
+its own skip instead, which skips exactly the grants that
+[Assign Azure roles](ci-cd-setup.md#assign-azure-roles) lists for it and no
+other: `skipSchemaRegistryStorageRoleAssignments` for the schema registry's
+grant on its storage, `skipAioSchemaRegistryRoleAssignments` for the AIO
+extension's grant on the schema registry or, with Secret Sync,
+`skipSecretSyncKeyVaultRoleAssignments` for Secret Sync's two grants on the
+Key Vault. A skip you leave out writes nothing, so a saved Site that later
+inherits a fleet template keeps the template's skip.
+
+AIO health, schema writes and Secret Sync need the skipped roles, so an
+administrator grants them after the deployment, as
+[deploy without role assignment rights](ci-cd-setup.md#deploy-without-role-assignment-rights)
+shows.
 
 ## Set Arc extension settings
 
@@ -324,7 +356,9 @@ name. Optional `environment` and `country` values label enablement resources.
 Add `existingVault` to use your existing Key Vault, including one in another
 resource group of the same subscription. Otherwise enablement uses its
 default vault. Review that choice before updating an existing Secret Sync
-configuration.
+configuration. Add `skipAllRoleAssignments` or `skipSecretSyncKeyVaultRoleAssignments`
+when your identity cannot assign roles, or when the Secret Sync identity
+already has the vault roles.
 
 The existing content forwards instance settings and preserves the bound
 Secret Provider Class object list when no secrets are declared. Enablement
@@ -422,7 +456,12 @@ siteops --approved-source official --project ./factory plan aio-install -l name=
 ```
 
 The answer file in this example must resolve `siteName: plant-one` and
-its first cluster. The saved document is an ordinary Site. Site Ops does
+its first cluster. The saved document is an ordinary Site. When an answer
+sets a setting that needs a content feature, the saved Site lists that
+feature in `requiredFeatures`, so content that cannot honor the setting
+refuses the Site. A setting that the content renamed is saved under its new
+name, and an answer that the new name cannot take, such as text for a
+boolean, is refused before anything is written. Site Ops does
 not overwrite an existing file. When saving into the selected project
 Site inventory, it checks the new name and path against configured Sites
 before writing. Files saved inside a configured Site directory need a

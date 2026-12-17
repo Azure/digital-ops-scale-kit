@@ -139,6 +139,24 @@ def deterministic_local_tools(monkeypatch, tmp_path):
     )
 
 
+@pytest.fixture
+def stderr_log():
+    """Collect what the CLI's stderr log handler would print, with the filter `setup_logging` gives it."""
+    import io
+    import logging
+
+    from siteops import cli
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(cli._StderrWarnings())
+    logging.getLogger().addHandler(handler)
+    try:
+        yield stream
+    finally:
+        logging.getLogger().removeHandler(handler)
+
+
 @pytest.fixture(autouse=True)
 def default_non_integration_output_to_local(monkeypatch, request):
     """Keep unit and workspace output assertions independent of their host.

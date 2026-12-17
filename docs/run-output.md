@@ -281,7 +281,10 @@ Each private context remains attached to its own record.
 
 A warning reports something to correct that does not stop the command, such
 as a Manifest that still uses `siteSelector`. Warnings print on stderr while
-the command runs, with local detail such as the file path.
+the command runs, with local detail such as the file path. An unredacted
+plain `plan`, and the plan that `deploy` asks you to confirm, list the
+warnings logged while the plan is prepared under `Diagnostics:` instead, as
+[read a plain plan](plan-output.md#read-a-plain-plan) describes.
 
 With `--output json`, `validate`, `plan` and `deploy` also add each registered
 warning to the result's `diagnostics` array, after the result's own
@@ -311,7 +314,8 @@ diagnostics:
 - A result with warnings keeps its `status`, `exitCode` and process exit code.
   A valid validation, a planned result and a successful run stay successful.
 
-Plain output keeps warnings on stderr only. The GitHub Actions and Azure
+Plain output adds no warning records. It keeps warnings on stderr, apart
+from those that a plain plan lists under `Diagnostics:`. The GitHub Actions and Azure
 Pipelines templates show warning records as warning annotations and summary
 lines with their occurrence count, and the task still succeeds.
 

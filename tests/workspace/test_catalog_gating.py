@@ -10,7 +10,6 @@ empty deployments. These properties matter:
   piece can otherwise leave definitions loaded without a deployment step.
 """
 
-import copy
 import re
 from pathlib import Path
 
@@ -33,22 +32,14 @@ _CATALOG_CHAINING = "parameters/inputs/catalog.yaml"
 
 @pytest.fixture
 def selectable_site(orchestrator):
-    """A site whose `resourceSets` a test may set, restored afterwards.
+    """A site whose `resourceSets` a test may set.
 
-    `load_site` caches, so every test in this module receives the same `Site`
-    object. A test that set a selection and left it there would change what the
-    next one resolves, and the failure would depend on execution order.
-    `tests/integration/conftest.py` restores the same way and for the same
-    reason.
+    `load_site` returns a copy, so a selection one test sets never reaches
+    the next.
     """
     site = orchestrator.load_site("seattle-dev")
-    original = copy.deepcopy(site.properties)
     site.properties.setdefault("resourceSets", {})
-    try:
-        yield site
-    finally:
-        site.properties.clear()
-        site.properties.update(original)
+    return site
 
 
 def _unresolved_paths(value, path: str = "") -> list[str]:

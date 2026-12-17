@@ -13,12 +13,12 @@ import pytest
 import yaml
 
 from siteops import cli
+from siteops.content_interface import parse_content_interface
 from tests.ado_helpers import TEMPLATES
+from tests.compatibility_helpers import RELEASE, RELEASE_COMMIT
 from tests.yaml_documents import cached_safe_load
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE = "v1.0.0b7"
-RELEASE_COMMIT = "19c8fefb1080f89eba31325449c77c4f00f93890"
 BASELINE = ROOT / "tests" / "fixtures" / "compatibility" / RELEASE
 SNAPSHOT = json.loads((BASELINE / "ado-templates.json").read_text(encoding="utf-8"))
 CALLER = ROOT / "tests" / "fixtures" / "ado-consumer"
@@ -271,3 +271,28 @@ def test_sample_caller_validation_stages_accept_their_inputs(monkeypatch, capsys
     options += ["-l", arguments["selector"]] if "selector" in arguments else []
     code, document = _run(monkeypatch, capsys, CALLER / arguments["workspace"], "validate", *options)
     assert code == 0 and document["status"] == "valid", document
+
+
+def test_published_content_features_keep_their_settings():
+    """The workspace provides exactly the recorded features, and each keeps its settings and neutral values.
+
+    Older content that provides a feature admits a Site that lists it, so a setting added to a published feature
+    would be silently ignored there. A new setting goes in a new feature, which is recorded when it is added, and a
+    recorded feature is never removed.
+    """
+    record = json.loads((ROOT / "tests" / "fixtures" / "compatibility" / "content-features.json").read_text(
+        encoding="utf-8"))
+    path = ROOT / record["workspace"] / "contracts" / "content-interface.yaml"
+    interface = parse_content_interface(yaml.safe_load(path.read_text(encoding="utf-8")))
+    current = {
+        feature.name: {site_path: (type(neutral), neutral) for site_path, neutral in feature.site_paths}
+        for feature in interface.features
+    }
+    recorded = {
+        name: {site_path: (type(neutral), neutral) for site_path, neutral in feature["sitePaths"].items()}
+        for name, feature in record["features"].items()
+    }
+    assert set(current) - set(recorded) == set(), "Record each new feature in content-features.json."
+    assert set(recorded) - set(current) == set(), "Keep providing each recorded feature."
+    for name, site_paths in recorded.items():
+        assert current[name] == site_paths, name

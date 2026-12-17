@@ -100,7 +100,7 @@
           "manifests/aio-install/README.md"
         ],
         "effects": [
-          "Creates or updates AIO extensions, instance resources, custom location, ADR namespace, Schema Registry storage and role assignments.",
+          "Creates or updates AIO extensions, instance resources, custom location, ADR namespace, Schema Registry storage and role assignments, unless the Site skips them.",
           "Secret Sync enablement in this same deployment creates or updates identity, federation, vault and Secret Provider Class resources. An Edge Site scoped to the subscription needs a Site at subscription level.",
           "Deployment can incur Azure charges and leave partial changes after failure or interruption.",
           "Use the upgrade manifest to change versions in place. Reapplying installation can overwrite settings that operators manage."
@@ -173,10 +173,34 @@
             "type": "object"
           },
           {
-            "defaultBehavior": "False assigns Azure Device Registry Administrator to the AIO extension identity on the schema registry.",
-            "description": "True assigns no schema registry role, for an AIO extension identity that already has Azure Device Registry Administrator or an equivalent role there. Also set by the typed skipSchemaRegistryRoleAssignment input.",
-            "field": "parameters.skipSchemaRegistryRoleAssignment",
+            "defaultBehavior": "False assigns every role that the installation needs.",
+            "description": "True creates none of the role assignments in this workspace's Manifests and samples, for a deployment identity that cannot create role assignments. An administrator grants each role afterwards, as Deploy without role assignment rights in the CI/CD setup guide lists. A Site that sets true lists aio.role-assignment-control/v1 in requiredFeatures. Also set by the typed skipAllRoleAssignments input.",
+            "field": "parameters.skipAllRoleAssignments",
             "requirement": "optional",
+            "sensitivity": "non-sensitive",
+            "type": "boolean"
+          },
+          {
+            "defaultBehavior": "False assigns Storage Blob Data Contributor to the schema registry identity on its storage container.",
+            "description": "True assigns the schema registry no role on its storage container, for a registry identity that already has Storage Blob Data Contributor or an equivalent role there. A Site that sets true lists aio.role-assignment-control/v1 in requiredFeatures. Also set by the typed skipSchemaRegistryStorageRoleAssignments input.",
+            "field": "parameters.skipSchemaRegistryStorageRoleAssignments",
+            "requirement": "optional",
+            "sensitivity": "non-sensitive",
+            "type": "boolean"
+          },
+          {
+            "defaultBehavior": "False assigns Azure Device Registry Administrator to the AIO extension identity on the schema registry.",
+            "description": "True assigns the AIO extension no role on the schema registry, for an extension identity that already has Azure Device Registry Administrator or an equivalent role there. A Site that sets true lists aio.role-assignment-control/v1 in requiredFeatures. Also set by the typed skipAioSchemaRegistryRoleAssignments input.",
+            "field": "parameters.skipAioSchemaRegistryRoleAssignments",
+            "requirement": "optional",
+            "sensitivity": "non-sensitive",
+            "type": "boolean"
+          },
+          {
+            "defaultBehavior": "False assigns both Key Vault roles to the Secret Sync identity on the vault.",
+            "description": "With Secret Sync enabled, true assigns the Secret Sync identity no Key Vault role, for an identity that already has Key Vault Secrets User and Key Vault Reader or equivalent roles on the vault. A Site that sets true lists aio.role-assignment-control/v1 in requiredFeatures. skipRoleAssignments is its earlier name and still works. Also set by the typed skipSecretSyncKeyVaultRoleAssignments input.",
+            "field": "parameters.skipSecretSyncKeyVaultRoleAssignments",
+            "requirement": "conditional",
             "sensitivity": "non-sensitive",
             "type": "boolean"
           },
@@ -214,7 +238,7 @@
           "An existing resource group and a Kubernetes cluster connected to Azure Arc that meet the selected AIO release's requirements.",
           "Azure CLI for ARM deployment. Source template preparation requires Bicep. Verified workspace packages contain compiled ARM JSON and need no local Bicep compiler for this manifest. This manifest contains no kubectl step.",
           "Guided inputs derived from a resource ID require an explicit read by the selected Azure provider using the operator's already configured Azure identity. Source access and deployment authorization remain separate.",
-          "An authorized deployment identity, including the permissions required to create role assignments. Common guidance is Contributor plus Role Based Access Control Administrator, with a condition that allows only the roles the content assigns.",
+          "An authorized deployment identity, including the permissions required to create role assignments. Common guidance is Contributor plus Role Based Access Control Administrator, with a condition that allows only the roles the content assigns. An identity without role assignment rights sets skipAllRoleAssignments, with aio.role-assignment-control/v1 in the Site's requiredFeatures, and an administrator grants each role, as Deploy without role assignment rights in the CI/CD setup guide lists.",
           "Enabling Secret Sync requires OIDC and workload identity to be ready on the cluster beforehand."
         ],
         "removal": [
@@ -436,7 +460,7 @@
         "prerequisites": [
           "An existing AIO instance and cluster with OIDC issuer and workload identity enabled.",
           "An instance resource ID for the guided 2607/2608/2609 route, or a configured Site with the actual instance name and appropriate AIO release selection.",
-          "Permissions for identities, vault resources and role assignments as applicable."
+          "Permissions for identities, vault resources and role assignments as applicable. An identity without role assignment rights sets skipAllRoleAssignments or skipSecretSyncKeyVaultRoleAssignments, with aio.role-assignment-control/v1 in the Site's requiredFeatures, and an administrator grants the two Key Vault roles, as Deploy without role assignment rights in the CI/CD setup guide lists."
         ],
         "removal": [
           "Remove only the identities, permissions, data and synchronized resources you own. Configuration removal is not automatic cleanup."

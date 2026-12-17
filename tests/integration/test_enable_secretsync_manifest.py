@@ -16,6 +16,13 @@ from tests.integration.helpers.assertions import (
 )
 from tests.integration.helpers.azure import run_az
 from tests.integration.helpers.kube import KubectlError, kubectl_json
+from tests.integration.helpers.roles import (
+    admitted_parameters,
+    assert_content_names,
+    content_grants,
+    deployed_vault_grants,
+    published_failure,
+)
 
 pytestmark = [pytest.mark.integration]
 
@@ -122,6 +129,25 @@ class TestSecretSyncEnablement:
         for name in site_names(secretsync_result):
             step = assert_step_succeeded(secretsync_result, name, "secretsync")
             assert_output_exists(step, "federatedCredentialName")
+
+
+class TestSecretSyncRoleAssignments:
+    """Both Key Vault roles keep the names they had before the role skips existed.
+
+    Another name would make a redeploy of an existing Secret Sync fail with
+    `RoleAssignmentExists`.
+    """
+
+    def test_both_vault_roles_keep_their_deterministic_names(self, orchestrator, secretsync_result):
+        with published_failure("The Key Vault role name check"):
+            checked = 0
+            for name in site_names(secretsync_result):
+                grants = content_grants(deployed_vault_grants(secretsync_result, name),
+                                        admitted_parameters(orchestrator, name))
+                assert_content_names(grants, name)
+                checked += len(grants)
+        if not checked:
+            pytest.skip("The Sites under test skip the Key Vault roles.")
 
 
 class TestSecretSyncIdempotency:

@@ -60,6 +60,7 @@ from siteops.command_context import (
 from siteops.composition import CompositionError, report_composition_error
 from siteops.diagnostics import (
     EXECUTION_SETTING_INVALID,
+    SITE_PATH_RENAMED,
     SOURCE_UNAVAILABLE,
     ContentDiagnostic,
     ContentError,
@@ -69,6 +70,8 @@ from siteops.diagnostics import (
     is_source_code,
     recording_warnings,
     render_diagnostics,
+    warning_code,
+    warning_site,
 )
 from siteops.executor import ExecutionSettingError
 from siteops.guided_inputs import (
@@ -147,12 +150,101 @@ from siteops.workspace_package import MaterializedPackageBinding
 def setup_logging(verbose: bool = False) -> None:
     """Configure logging based on verbosity level."""
     level = logging.DEBUG if verbose else logging.INFO
+    root = logging.getLogger()
+    configured = not root.handlers
     logging.basicConfig(
         level=level,
         format="%(message)s",
     )
+    if configured:
+        for handler in root.handlers:
+            handler.addFilter(_StderrWarnings())
     if not verbose:
         logging.getLogger("siteops.executor").setLevel(logging.WARNING)
+
+
+# Registered warnings whose identical text stderr prints once per command, however many Sites share it.
+_ONCE_PER_COMMAND = frozenset({SITE_PATH_RENAMED})
+_HELD_WARNINGS: list["_PlanWarnings"] = []
+
+
+class _StderrWarnings(logging.Filter):
+    """Decide which registered warnings the stderr handler prints.
+
+    While a plain plan collects the warnings to show them itself, stderr
+    prints none. A renamed-setting warning that several Sites share prints
+    once, while the JSON result still counts each Site.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._printed: set[str] = set()
+        self._lock = threading.Lock()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        code = warning_code(record)
+        if code is None:
+            return True
+        if _HELD_WARNINGS:
+            return False
+        if code in _ONCE_PER_COMMAND:
+            message = record.getMessage()
+            with self._lock:
+                if message in self._printed:
+                    return False
+                self._printed.add(message)
+        return True
+
+
+class _PlanWarnings(logging.Handler):
+    """Registered warnings logged while a plain plan is prepared, for the plan to show."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.records: list[logging.LogRecord] = []
+        self.shown = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if warning_code(record) is not None:
+            self.records.append(record)
+
+    def lines(self) -> tuple[tuple[str, int], ...]:
+        """Return each distinct warning once, in the order first logged, with the number of Sites it names."""
+        with self.lock:
+            records = list(self.records)
+        self.shown = len(records)
+        sites: dict[str, set[str]] = {}
+        for record in records:
+            named = sites.setdefault(record.getMessage(), set())
+            site = warning_site(record)
+            if site is not None:
+                named.add(site)
+        return tuple((message, len(named)) for message, named in sites.items())
+
+
+@contextmanager
+def _plan_warnings(active: bool) -> Iterator[_PlanWarnings | None]:
+    """Hold registered warnings back from stderr while a plain plan is prepared, so the plan shows them.
+
+    Warnings that no plan showed print to stderr when the block exits.
+    """
+    if not active:
+        yield None
+        return
+    collector = _PlanWarnings()
+    logger = logging.getLogger("siteops")
+    logger.addHandler(collector)
+    _HELD_WARNINGS.append(collector)
+    try:
+        yield collector
+    finally:
+        _HELD_WARNINGS.remove(collector)
+        logger.removeHandler(collector)
+        unshown = collector.records[collector.shown:]
+        for handler in logging.getLogger().handlers:
+            if any(isinstance(item, _StderrWarnings) for item in handler.filters):
+                for record in unshown:
+                    handler.handle(record)
 
 
 @dataclass
@@ -791,6 +883,7 @@ def _write_plan_result(
     *,
     json_output: bool,
     projection: PlanProjection,
+    warnings: _PlanWarnings | None = None,
 ) -> None:
     if json_output:
         print(
@@ -805,7 +898,8 @@ def _write_plan_result(
         return
     redacted = is_redaction_enabled()
     if not redacted:
-        print(render_plain_plan(result, redacted=False), end="")
+        shown = warnings.lines() if warnings is not None else ()
+        print(render_plain_plan(result, redacted=False, warnings=shown), end="")
         return
     print(render_plain_plan(replace(result, diagnostics=()), redacted=redacted), end="")
     if result.diagnostics:
@@ -1014,6 +1108,13 @@ def _write_failure_document(args: argparse.Namespace, error: Exception) -> None:
         _write_run_result(preparation_failure_result(failed), json_output=True, projection=projection)
 
 
+def _names_explicit_site(args: argparse.Namespace) -> bool:
+    """Whether the command names its Site with a Site file or typed answers."""
+    return bool(
+        getattr(args, "site_file", None) or getattr(args, "input_file", None) or getattr(args, "input_values", None)
+    )
+
+
 def _explicit_site(
     args: argparse.Namespace, manifest_path: Path, orchestrator: Orchestrator,
 ) -> Site | None:
@@ -1039,7 +1140,7 @@ def _explicit_site(
             )
         _require_operator_file_path(site_file, args)
         site = load_direct_site(site_file)
-        _require_site_match(requirement, site.name, site.labels)
+        _require_site_match(requirement, site.name, *_requirement_labels(orchestrator, requirement, site))
         return site
     if input_file is not None:
         _require_operator_file_path(input_file, args)
@@ -1056,7 +1157,7 @@ def _explicit_site(
         contract, args, manifest_path=manifest_path, orchestrator=orchestrator,
         requirement=requirement,
     )
-    _require_site_match(requirement, site.name, site.labels)
+    _require_site_match(requirement, site.name, *_requirement_labels(orchestrator, requirement, site))
     return site
 
 
@@ -1068,6 +1169,27 @@ def _site_requirement(args: argparse.Namespace) -> dict[str, list[str]]:
         conflict = ExplicitSiteConflict("Invalid Site selector.")
         conflict.private_message = str(error)
         raise conflict from None
+
+
+def _requirement_labels(
+    orchestrator: Orchestrator,
+    requirement: dict[str, list[str]],
+    site: Site,
+    pending: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any], frozenset[str]]:
+    """Return an explicit Site's labels, and the label keys a read still supplies, as `-l` reads them.
+
+    `-l` reads labels as a selector does, so a label that the selected content
+    renamed is read under its new name too, and is pending under both names
+    while a resource read supplies it.
+    """
+    if not set(requirement) - {"name"}:
+        return site.labels, pending
+    renamed = {
+        item.path.removeprefix("labels."): item.replacement.removeprefix("labels.")
+        for item in orchestrator.content_interface().renamed if item.path.startswith("labels.")
+    }
+    return orchestrator.selection_labels(site), pending | {renamed[key] for key in pending if key in renamed}
 
 
 def _require_site_match(
@@ -1118,8 +1240,10 @@ def _site_for_file(site: Site) -> dict[str, Any]:
         "apiVersion": "siteops/v1",
         "kind": "Site",
         "name": site.name,
-        "subscription": site.subscription,
     }
+    if site.required_features:
+        document["requiredFeatures"] = list(site.required_features)
+    document["subscription"] = site.subscription
     if site.resource_group:
         document["resourceGroup"] = site.resource_group
     document["location"] = site.location
@@ -1151,11 +1275,14 @@ def _resolve_typed_site(
     orchestrator: Orchestrator,
     requirement: dict[str, list[str]] | None = None,
 ) -> tuple[Site, dict[str, Any] | None]:
-    bound = contract.bind(values_file=args.input_file, inline=args.input_values)
+    renamed = {item.path: item.replacement for item in orchestrator.content_interface().renamed}
+    manifest = getattr(args, "manifest", None)
+    bound = contract.bind(values_file=args.input_file, inline=args.input_values, renamed=renamed,
+                          manifest=manifest if isinstance(manifest, str) else None)
     if not bound.resources:
         if getattr(args, "read_resources", False):
             raise ResourceReadError("nothing-to-read", "No active resource ID input was supplied.")
-        return contract.build_site(bound), None
+        return orchestrator.declare_needed_features(contract.build_site(bound)), None
     if getattr(args, "command", None) not in {"plan", "deploy"} and not getattr(args, "read_resources", False):
         if getattr(args, "command", None) == "validate":
             raise ResourceReadError(
@@ -1168,7 +1295,9 @@ def _resolve_typed_site(
             "read-required", "Use inputs --read-resources to preview or save a Site from resource IDs."
         )
     if requirement:
-        _require_site_match(requirement, *contract.known_identity(bound))
+        name, labels, pending = contract.known_identity(bound)
+        known = Site(name or "", "", "", "", labels=labels)
+        _require_site_match(requirement, name, *_requirement_labels(orchestrator, requirement, known, pending))
     orchestrator.load_manifest(manifest_path)
     try:
         reader = new_arm_reader()
@@ -1210,7 +1339,7 @@ def _resolve_typed_site(
                 f"Resource {_content_text(name)}: {_content_text(observations[name].resource_id)}",
                 file=sys.stderr,
             )
-    site = contract.build_site(bound, observations)
+    site = orchestrator.declare_needed_features(contract.build_site(bound, observations))
     return site, {
         "provider": {"name": reader.identity.name, "version": reader.identity.version},
         "resourceCount": len(observations),
@@ -1224,6 +1353,7 @@ def cmd_inputs(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         return 1
     try:
         manifest_name = _content_text(orchestrator.manifest_name(manifest_path))
+        orchestrator.content_interface()
         contract = load_contract(
             manifest_path,
             binding=getattr(args, "package_binding", None),
@@ -1259,6 +1389,10 @@ def cmd_inputs(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
             )
             if errors.diagnostics:
                 raise ValueError("Site validation failed: " + "; ".join(errors.local_messages()))
+            # The preview and the saved file show the Site that plan and
+            # deploy use, with each renamed setting under its new name and
+            # every feature that the written names need.
+            resolved_site = orchestrator.site_to_save(resolved_site)
         description = contract.describe()
         preview: str | None = None
         if resolved_site is not None:
@@ -1438,14 +1572,42 @@ def cmd_plan(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         _write_plan_result(result, json_output=json_output, projection=projection)
         return 1
 
+    with _plan_warnings(not json_output and not is_redaction_enabled()) as warnings:
+        return _plan_manifest(
+            args, orchestrator, manifest_path,
+            intent=intent, json_output=json_output, projection=projection, warnings=warnings,
+        )
+
+
+def _plan_manifest(
+    args: argparse.Namespace,
+    orchestrator: Orchestrator,
+    manifest_path: Path,
+    *,
+    intent: PlanIntent,
+    json_output: bool,
+    projection: PlanProjection,
+    warnings: _PlanWarnings | None,
+) -> int:
+    """Prepare and write the plan for a selected Manifest, with the warnings preparation logged."""
     selector = getattr(args, "selector", None)
+    if _names_explicit_site(args):
+        # Read first, so an invalid interface is refused as validation refuses it, not as an input failure.
+        try:
+            orchestrator.content_interface()
+        except (ContentError, ArtifactError) as error:
+            if json_output and not _diagnosed(error):
+                raise
+            _write_plan_result(_failure_plan(error, intent), json_output=json_output, projection=projection,
+                               warnings=warnings)
+            return 1
     try:
         explicit_site = _explicit_site(args, manifest_path, orchestrator)
     except (OSError, ValueError, yaml.YAMLError) as error:
         if json_output and not _diagnosed(error, reading_content=True):
             raise
         result = _explicit_site_failure(args, error, intent=intent)
-        _write_plan_result(result, json_output=json_output, projection=projection)
+        _write_plan_result(result, json_output=json_output, projection=projection, warnings=warnings)
         return 130 if _is_cancelled_read(error) else 1
     try:
         site_options = {"sites": [explicit_site]} if explicit_site is not None else {}
@@ -1483,6 +1645,7 @@ def cmd_plan(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         result,
         json_output=json_output,
         projection=projection,
+        warnings=warnings,
     )
     return 0 if result.status is PlanStatus.PLANNED else 1
 
@@ -1777,6 +1940,16 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         _write_run_result(result, json_output=json_output, projection=projection)
         return result.exit_code
 
+    if _names_explicit_site(args):
+        # Read first, so an invalid interface is refused as validation refuses it, not as an input failure.
+        try:
+            orchestrator.content_interface()
+        except (ContentError, ArtifactError) as error:
+            if json_output and not _diagnosed(error):
+                raise
+            result = preparation_failure_result(_failure_plan(error, PlanIntent.EXECUTABLE))
+            _write_run_result(result, json_output=json_output, projection=projection)
+            return result.exit_code
     try:
         explicit_site = _explicit_site(args, manifest_path, orchestrator)
     except (OSError, ValueError, yaml.YAMLError) as error:
@@ -1800,27 +1973,32 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
 
     # Preparation: everything that can refuse the deployment before anything
     # is submitted. Its expected errors produce an invalid result.
+    confirming = not getattr(args, "yes", False)
     try:
         _progress(args)(ProgressEvent(
             kind=ProgressEventKind.PHASE_STARTED, phase=ProgressPhase.PREPARATION,
         ))
         site_options = {"sites": [explicit_site]} if explicit_site is not None else {}
-        with _preparation_heartbeat(args):
-            prepared = orchestrator.build_plan(
-                manifest_path,
-                selector=getattr(args, "selector", None),
-                parallel_override=getattr(args, "parallel", None),
-                intent=PlanIntent.EXECUTABLE,
-                **site_options,
-            )
-        if not prepared.executable:
-            raise PlanNotExecutableError(prepared)
-        orchestrator.check_execution(prepared)
-        if not getattr(args, "yes", False) and prepared.plan.targets:
-            _require_interactive_deployment(args)
-            rendered = render_plain_plan(
-                prepared, redacted=False, width=terminal.line_width(sys.stderr),
-            )
+        with _plan_warnings(confirming and not is_redaction_enabled()) as warnings:
+            with _preparation_heartbeat(args):
+                prepared = orchestrator.build_plan(
+                    manifest_path,
+                    selector=getattr(args, "selector", None),
+                    parallel_override=getattr(args, "parallel", None),
+                    intent=PlanIntent.EXECUTABLE,
+                    **site_options,
+                )
+            if not prepared.executable:
+                raise PlanNotExecutableError(prepared)
+            orchestrator.check_execution(prepared)
+            confirming = confirming and bool(prepared.plan.targets)
+            if confirming:
+                _require_interactive_deployment(args)
+                rendered = render_plain_plan(
+                    prepared, redacted=False, width=terminal.line_width(sys.stderr),
+                    warnings=warnings.lines() if warnings is not None else (),
+                )
+        if confirming:
             print("\n".join(_content_text(line) for line in rendered.split("\n")), file=sys.stderr, end="")
             print("Deploy this plan? [y/N] ", file=sys.stderr, end="", flush=True)
             if sys.stdin.readline().strip().casefold() not in {"y", "yes"}:
@@ -2143,8 +2321,10 @@ def _site_document(site: Site) -> dict[str, Any]:
         "apiVersion": "siteops/v1",
         "kind": "Site",
         "name": site.name,
-        "subscription": site.subscription,
     }
+    if site.required_features:
+        resolved["requiredFeatures"] = list(site.required_features)
+    resolved["subscription"] = site.subscription
     if site.resource_group:
         resolved["resourceGroup"] = site.resource_group
     resolved["location"] = site.location
@@ -2232,8 +2412,10 @@ def cmd_sites(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
             return 1
         # Use filter_sites for parity with deploy: trusted-file fast
         # path resolves path-form names like `regions/eu/munich-dev`.
+        # Labels match as the Site files write them, since `sites`
+        # inspects Site files without opening content.
         try:
-            sites = orchestrator.filter_sites(selector)
+            sites = orchestrator.filter_sites(selector, as_written=True)
         except (ValueError, FileNotFoundError) as e:
             # `sites` is the command an operator reaches for to find out why a
             # site was rejected, so it has to report that rather than raise
@@ -2368,6 +2550,10 @@ def cmd_sites(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
                 continue
 
         print(f"  {_content_text(site.name)}")
+        if site.required_features:
+            print(f"    requiredFeatures:{_origin_suffix(prov, 'requiredFeatures')}")
+            for feature in site.required_features:
+                print(f"      - {_yaml_value(feature)}")
         print(f"    subscription:   {_yaml_value(site.subscription)}{_origin_suffix(prov, 'subscription')}")
         if site.resource_group:
             print(

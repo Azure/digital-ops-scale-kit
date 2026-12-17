@@ -389,6 +389,21 @@ def test_missing_device_reference_is_rejected(contract, tmp_path):
     assert "_siteops.external.devices" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(("device", "hint"), [
+    ("opc-ua-connector-2", None),
+    ("opc-ua-conector-0", "Closest available identity: devices[name='opc-ua-connector-0']."),
+])
+def test_a_missing_reference_names_only_the_identity_it_misspells(contract, tmp_path, device, hint):
+    """A different number is another device, so a digit tie names none rather than the first."""
+    devices = [_device("opc-ua-connector-0"), _device("opc-ua-connector-1")]
+    with pytest.raises(CompositionError) as excinfo:
+        compose_sources(contract, [
+            _source(tmp_path, "devices.yaml", {"devices": devices}, "devices"),
+            _source(tmp_path, "assets.yaml", {"assets": [_asset(device=device)]}, "assets"),
+        ])
+    assert (hint in str(excinfo.value)) if hint else ("Closest available identity" not in str(excinfo.value))
+
+
 def test_reference_whitespace_is_rejected_instead_of_normalized(
     contract,
     tmp_path,

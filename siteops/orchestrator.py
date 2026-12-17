@@ -50,7 +50,10 @@ from siteops.composition import (
     merge_contracts,
     report_composition_error,
 )
+from siteops.content_interface import ContentInterface, local_interface_path, read_content_interface
 from siteops.diagnostics import (
+    SITE_PATH_NEAR_MISS,
+    SITE_PATH_RENAMED,
     ContentDiagnostic,
     ContentError,
     DiagnosticCollector,
@@ -91,6 +94,7 @@ from siteops.models import (
     ParameterSource,
     SelectorParseError,
     Site,
+    SiteLayer,
     WaitStep,
     _normalize_site_identifier,
     _read_manifest_spec,
@@ -101,6 +105,8 @@ from siteops.models import (
     parse_selector,
     property_path_segments,
     read_property_path,
+    read_site_features,
+    without_site_features,
 )
 from siteops.planning import (
     STEP_OUTPUT_PATTERN,
@@ -175,8 +181,23 @@ from siteops.sanitize import (
     scrub_site_for_output,
     site_name_for_output,
 )
+from siteops.site_admission import (
+    SITE_TOO_LARGE,
+    Admission,
+    admit_site,
+    bounded_site_value,
+    changed_settings,
+    selection_labels,
+    site_near_misses,
+    written_site,
+)
 from siteops.step_reports import publish_step_warnings
-from siteops.workspace_package import MaterializedPackageBinding
+from siteops.workspace_compatibility import (
+    CONTENT_INTERFACE_FEATURE,
+    CONTENT_INTERFACE_PATH,
+    MAX_REQUIRED_FEATURES,
+)
+from siteops.workspace_package import MaterializedPackageBinding, workspace_payload_path
 
 logger = logging.getLogger(__name__)
 
@@ -222,6 +243,21 @@ def _freeze_cache_state(value: Any) -> Any:
 def _cache_state_digest(value: Any) -> str:
     frozen = repr(_freeze_cache_state(value)).encode("utf-8")
     return hashlib.sha256(frozen).hexdigest()
+
+
+def _site_state_digest(site: Site) -> str:
+    """Identify a Site by every value and file that admission reads."""
+    return _cache_state_digest((
+        site.name, site.subscription, site.resource_group, site.location, site.labels,
+        site.properties, site.parameters, site.required_features, site._layers, site._renamed,
+    ))
+
+
+def _own_admission(admission: Admission) -> Admission:
+    """Return the admission with its own copy of the admitted Site, which no other holder can change."""
+    if admission.site is None:
+        return admission
+    return replace(admission, site=copy.deepcopy(admission.site))
 
 
 # A template whose closing delimiter is intact but whose opening one is not,
@@ -1069,13 +1105,19 @@ class Orchestrator:
         # Memo of the deduped site list returned by `load_all_sites`.
         self._all_sites_cache: list[Site] | None = None
         # Sites that failed to load on the last `load_all_sites`, as
-        # `(name, reportable_error)`. Empty until that runs.
-        self.skipped_sites: list[SiteLoadFailure] = []
+        # `(name, reportable_error)`. Empty until that runs. Read through
+        # `skipped_sites`, which no caller can change.
+        self._skipped_sites: tuple[SiteLoadFailure, ...] = ()
         # Memo of `_load_inherited_data(path)` keyed by resolved path,
         # used only when no provenance dict is being recorded. With N
         # sites sharing one template, the template would otherwise be
         # parsed N times. Returns are deepcopied to keep callers safe.
-        self._inherited_data_cache: dict[Path, dict[str, Any]] = {}
+        self._inherited_data_cache: dict[Path, tuple[dict[str, Any], tuple[SiteLayer, ...]]] = {}
+        self._content_interface: ContentInterface | None = None
+        self._content_interface_lock = threading.Lock()
+        # Admission outcomes keyed by each Site's values and files.
+        self._admissions: dict[str, Admission] = {}
+        self._admission_lock = threading.Lock()
         self._extra_trusted_sites_dirs = self._normalize_extra_sites_dirs(
             extra_trusted_sites_dirs or []
         )
@@ -1144,10 +1186,13 @@ class Orchestrator:
 
         A supplied model is admitted like a loaded file, and an acquired one
         may need only features that its package declares, which package
-        admission already checked against this engine.
+        admission already checked against this engine. The content's interface
+        is read here too, so content with an invalid one is refused by every
+        command that admits a Manifest.
         """
         features = manifest.needed_features()
         admit_manifest_features(features, manifest.source_path)
+        self.content_interface()
         if self._materialized_package is None:
             return
         missing = sorted(
@@ -1158,6 +1203,38 @@ class Orchestrator:
                 f"The selected manifest needs Site Ops feature(s) {', '.join(missing)}, "
                 "which its package does not declare."
             )
+
+    def content_interface(self) -> ContentInterface:
+        """Read the selected content's interface once, from the package or the local workspace.
+
+        Absent means the content provides no features. An invalid document
+        raises rather than reading as absent, and is read again on the next
+        call. Loading a Site never reads it.
+
+        Raises:
+            ContentError: The document is invalid.
+            ArtifactError: A package carries the document without requiring
+                the feature that reads it.
+        """
+        with self._content_interface_lock:
+            if self._content_interface is not None:
+                return self._content_interface
+            if self._materialized_package is not None:
+                metadata = self._materialized_package.inspection.metadata
+                relative = workspace_payload_path(metadata.workspace_root, CONTENT_INTERFACE_PATH)
+                path = None
+                if any(entry.path == relative for entry in metadata.files):
+                    if CONTENT_INTERFACE_FEATURE not in metadata.required_features:
+                        raise ArtifactError(
+                            f"A package that carries a content interface must require {CONTENT_INTERFACE_FEATURE}."
+                        )
+                    path = self._materialized_package.require_authored_file(
+                        CONTENT_INTERFACE_PATH, label="Content interface",
+                    )
+            else:
+                path = local_interface_path(self.workspace)
+            self._content_interface = read_content_interface(path)
+            return self._content_interface
 
     def _content_file(self, reference: str, *, label: str) -> Path:
         if self._materialized_package is not None:
@@ -1672,13 +1749,59 @@ class Orchestrator:
             f"declared in {child_path}. Searched:\n  - {searched}"
         )
 
+    def _site_file_layer(self, data: Any, path: Path) -> tuple[Any, SiteLayer]:
+        """Check one Site file's size and features and return its data for the merge without them.
+
+        The file is read under the value limit before any merge, provenance
+        walk or listing reads it, so a file that holds more than 100,000
+        values, counting each use of a YAML alias, or a value that contains
+        itself, fails to load with `content.site-too-large`, naming the file.
+
+        `requiredFeatures` is unioned across a Site's files rather than replaced
+        like other lists, so each file's list is read in that file's own shape
+        and the union is restored once every file has merged.
+        """
+        origin = self._origin_label(path)
+        data = bounded_site_value(data, origin, path)
+        features = read_site_features(data, origin, source=path)
+        layer = SiteLayer(origin, copy.deepcopy(data) if isinstance(data, dict) else {}, features, path)
+        return without_site_features(data), layer
+
+    def _attach_site_features(
+        self,
+        name: str,
+        merged: dict[str, Any],
+        layers: Iterable[SiteLayer],
+        prov: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        """Restore the union of every file's `requiredFeatures` in the merged document's shape."""
+        layers = tuple(layers)
+        union = tuple(dict.fromkeys(feature for layer in layers for feature in layer.features))
+        if len(union) > MAX_REQUIRED_FEATURES:
+            raise ContentError(
+                f"Site '{name}' lists more than 64 features across its files. List at most 64 in total.",
+                code="content.invalid-type", subject="site", schema_field="requiredFeatures",
+            )
+        if not union:
+            return merged
+        if "spec" in merged:
+            # A malformed envelope is reported when the Site is built.
+            if not isinstance(merged["spec"], dict):
+                return merged
+            merged["spec"]["requiredFeatures"] = list(union)
+        else:
+            merged["requiredFeatures"] = list(union)
+        if prov is not None:
+            prov["requiredFeatures"] = ", ".join(layer.origin for layer in layers if layer.features)
+        return merged
+
     def _load_inherited_data(
         self,
         path: Path,
         seen: list[Path] | None = None,
         prov: dict[str, str] | None = None,
         sources: list[str] | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], tuple[SiteLayer, ...]]:
         """Load inherited site template with support for chained inheritance.
 
         Resolves the `inherits` field recursively, merging parent data first.
@@ -1699,11 +1822,13 @@ class Orchestrator:
                 bypasses the memo for the same reason `prov` does.
 
         Returns:
-            Merged data from inheritance chain (with metadata fields stripped)
+            Merged data from the inheritance chain, with metadata fields and
+            `requiredFeatures` stripped, and each file's layer in merge order.
 
         Raises:
             FileNotFoundError: If inherited file doesn't exist
-            ValueError: If circular inheritance is detected or kind is invalid
+            ValueError: If circular inheritance is detected, kind is invalid,
+                or a file's `requiredFeatures` is malformed or needs a later engine
         """
         if seen is None:
             seen = []
@@ -1715,11 +1840,13 @@ class Orchestrator:
             raise ValueError(f"Circular inheritance detected: {cycle_path}")
         seen.append(normalized)
 
-        # Cache hit returns a deep copy so callers may mutate freely.
+        # The cache keeps its own copy of the data and layers, and a hit
+        # returns a deep copy of both, so callers may mutate freely.
         # Skip cache when prov is supplied because each provenance call
         # mutates the caller's prov dict and is not idempotent.
         if prov is None and sources is None and normalized in self._inherited_data_cache:
-            return copy.deepcopy(self._inherited_data_cache[normalized])
+            cached, cached_layers = self._inherited_data_cache[normalized]
+            return copy.deepcopy(cached), copy.deepcopy(cached_layers)
 
         if not path.exists():
             raise FileNotFoundError(f"Inherited file not found: {path}")
@@ -1737,13 +1864,15 @@ class Orchestrator:
                 f"Cannot inherit from kind '{kind}' in {path}. "
                 f"Inherits parents must be SiteTemplate."
             )
+        data, layer = self._site_file_layer(data, path)
 
         # Handle chained inheritance
         if "inherits" in data:
             parent_path = self._resolve_inherits(path, data["inherits"])
-            parent_data = self._load_inherited_data(
+            parent_data, parent_layers = self._load_inherited_data(
                 parent_path, seen, prov=prov, sources=sources
             )
+            layers = (*parent_layers, layer)
             # Recorded after the parent, so the list reads in merge order.
             if sources is not None:
                 sources.append(self._origin_label(path))
@@ -1758,6 +1887,7 @@ class Orchestrator:
             else:
                 data = self._deep_merge(parent_data, child_data)
         else:
+            layers = (layer,)
             # Remove metadata fields from leaf template
             leaf_data = {k: v for k, v in data.items() if k not in ("kind", "apiVersion")}
             if sources is not None:
@@ -1771,17 +1901,17 @@ class Orchestrator:
                 data = leaf_data
 
         if prov is None and sources is None:
-            self._inherited_data_cache[normalized] = copy.deepcopy(data)
+            self._inherited_data_cache[normalized] = (copy.deepcopy(data), copy.deepcopy(layers))
 
         logger.debug("Loaded inherited Site data." if is_redaction_enabled() else f"Loaded inherited data from: {path}")
-        return data
+        return data, layers
 
     def _load_site_data(
         self,
         name: str,
         prov: dict[str, str] | None = None,
         sources: list[str] | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], tuple[SiteLayer, ...]]:
         """Load and merge site data with inheritance and overlay support.
 
         Merge order (later overrides earlier):
@@ -1807,6 +1937,9 @@ class Orchestrator:
         not findable through any of the workspace indexes (built from the
         base file). Use `inherits:` or rename the base file instead.
 
+        `requiredFeatures` is the one list that every file adds to rather
+        than replaces, so a child cannot drop a feature its parent needs.
+
         Args:
             name: Site name (filename without extension).
             prov: Optional provenance dict. When supplied, every leaf key
@@ -1814,15 +1947,17 @@ class Orchestrator:
                 value won. The outer merge of inherited data uses plain
                 `_deep_merge` so attributions from the chain walk
                 survive (the inherited dict was already attributed
-                inside `_load_inherited_data`).
+                inside `_load_inherited_data`). `requiredFeatures` is
+                attributed to every file that lists a feature.
 
         Returns:
-            Merged site data dictionary.
+            Merged site data, and each file's layer in merge order.
 
         Raises:
             FileNotFoundError: If no trusted dir or sites.local/ has the file.
             ValueError: If inheritance creates a cycle, references invalid
-                kind, or an overlay tries to set `name`/`metadata.name`.
+                kind, an overlay tries to set `name`/`metadata.name`, or a
+                file's `requiredFeatures` is malformed or needs a later engine.
         """
         site_dirs = [
             *self._trusted_sites_dirs,
@@ -1830,6 +1965,7 @@ class Orchestrator:
         ]
 
         merged_data: dict[str, Any] = {}
+        layers: list[SiteLayer] = []
         found = False
         is_base_file = True  # First file found establishes the inheritance chain
 
@@ -1841,14 +1977,16 @@ class Orchestrator:
                         data = _normalize_null_site_mappings(
                             yamlio.load(f) or {}
                         )
+                    data, layer = self._site_file_layer(data, path)
 
                     # Process inheritance only on the first file found (the base)
                     if is_base_file and "inherits" in data:
                         inherits_path = self._resolve_inherits(path, data["inherits"])
                         # Initialize seen list with current file to detect self-reference
-                        inherited_data = self._load_inherited_data(
+                        inherited_data, inherited_layers = self._load_inherited_data(
                             inherits_path, seen=[path.resolve()], prov=prov, sources=sources
                         )
+                        layers.extend(inherited_layers)
                         # Merge inherited into the working dict WITHOUT
                         # re-attribution. The per-leaf provenance for
                         # inherited keys was already set during the chain
@@ -1896,6 +2034,7 @@ class Orchestrator:
                     # merge order: parents first, then this file, then overlays.
                     if sources is not None:
                         sources.append(self._origin_label(path))
+                    layers.append(layer)
 
                     if prov is not None:
                         merged_data = self._deep_merge_provenance(
@@ -1919,7 +2058,8 @@ class Orchestrator:
             where += " or sites.local/"
             raise FileNotFoundError(f"Site '{name}' not found in {where}")
 
-        return merged_data
+        merged_data = self._attach_site_features(name, merged_data, layers, prov)
+        return merged_data, tuple(layers)
 
     def _origin_label(self, path: Path) -> str:
         """Return a stable configuration-root-relative label for a Site source.
@@ -1998,12 +2138,12 @@ class Orchestrator:
         canonical_id = self._canonical_site_id(site_path)
         default_name = site_path.stem
         prov: dict[str, str] = {}
-        merged_data = self._load_site_data(canonical_id, prov=prov)
+        merged_data, layers = self._load_site_data(canonical_id, prov=prov)
         _validate_resource(merged_data, "Site", site_path)
         # Built from merged data, so validation covers a key an overlay
         # contributed as well as one the base file carries.
         try:
-            site = Site.from_data(merged_data, source=name, default_name=default_name)
+            site = Site.from_data(merged_data, source=name, default_name=default_name, layers=layers)
         except ValueError as e:
             raise ContentError(
                 self._name_the_files_behind(canonical_id, str(e)),
@@ -2076,13 +2216,25 @@ class Orchestrator:
             name: Basename, relative path, OR internal `name:` value.
 
         Returns:
-            Fully resolved Site instance.
+            Fully resolved Site instance. Each call returns a new copy of
+            the cached Site, so a caller can change it without changing
+            what a later call returns.
 
         Raises:
             ValueError: If the site file is invalid, missing required
                 fields, references a non-existent inherited file, or two
                 files in the workspace would resolve to the same name.
             FileNotFoundError: If no form matches.
+        """
+        return copy.deepcopy(self._cached_site(name))
+
+    def _cached_site(self, name: str) -> Site:
+        """Load a site as `load_site` does, returning the cached instance itself.
+
+        The cache holds one instance under each name it knows for a Site, so
+        callers in this class compare instances to tell two names of one Site
+        from two Sites. Nothing may change it. A Site that leaves this class
+        is a copy.
         """
         # Normalize path-form identifiers (forward-slash separators) so
         # the cache lookup is consistent across `regions/eu/munich` and
@@ -2120,7 +2272,7 @@ class Orchestrator:
             )
 
         # Load and merge site data (handles inheritance + local overlay)
-        merged_data = self._load_site_data(canonical_id)
+        merged_data, layers = self._load_site_data(canonical_id)
 
         # Validate merged data
         _validate_resource(merged_data, "Site", site_path)
@@ -2128,7 +2280,7 @@ class Orchestrator:
         # Built from merged data, so validation covers a key an overlay
         # contributed as well as one the base file carries.
         try:
-            site = Site.from_data(merged_data, source=name, default_name=default_name)
+            site = Site.from_data(merged_data, source=name, default_name=default_name, layers=layers)
         except ValueError as e:
             raise ContentError(
                 self._name_the_files_behind(canonical_id, str(e)),
@@ -2217,20 +2369,22 @@ class Orchestrator:
 
         Memoized for the orchestrator's lifetime. The result is a stable
         snapshot of every site once the workspace finishes loading.
-        Subsequent commands like `explain_no_match` reuse it.
+        Subsequent commands like `explain_no_match` reuse it. Each call
+        returns a new list of new copies, so a caller can change the list
+        or a Site in it without changing what a later call returns.
 
         Returns:
             List of all Site instances found (with merged configuration).
         """
         if self._all_sites_cache is not None:
-            return self._all_sites_cache
+            return copy.deepcopy(self._all_sites_cache)
 
         sites: list[Site] = []
         skipped = []
 
         for name in self._get_all_site_names():
             try:
-                site = self.load_site(name)
+                site = self._cached_site(name)
                 sites.append(site)
             except (ValueError, yaml.YAMLError, OSError) as e:
                 skipped.append(SiteLoadFailure(
@@ -2240,9 +2394,19 @@ class Orchestrator:
         # Recorded so a caller can fail on it. A site that does not load is one
         # the operator expected to deploy to, so a run that silently continues
         # against a smaller fleet is reporting success for work it did not do.
-        self.skipped_sites = list(skipped)
+        self._skipped_sites = tuple(skipped)
         self._all_sites_cache = sites
-        return sites
+        return copy.deepcopy(sites)
+
+    @property
+    def skipped_sites(self) -> tuple[SiteLoadFailure, ...]:
+        """The Sites that failed to load on the last `load_all_sites`, with why.
+
+        Validation and planning refuse a selected target set that these leave
+        incomplete. The value is a tuple and has no setter, so no caller can
+        clear the record they read.
+        """
+        return self._skipped_sites
 
     def load_parameters(self, path: Path) -> dict[str, Any]:
         """Load parameters from a YAML/JSON file with caching.
@@ -2317,6 +2481,7 @@ class Orchestrator:
         Returns:
             Value with all site templates resolved
         """
+        site = site.reference_view()
         if isinstance(value, str):
             if OPTIONAL_LABEL_VALUE_PATTERN.search(value):
                 raise ValueError("Optional label references require a complete parameter mapping value.")
@@ -2665,7 +2830,7 @@ class Orchestrator:
 
         property_path = match.group(1)
         found, values = self._resolve_property_path_with_presence(
-            site.properties,
+            site.reference_view().properties,
             property_path,
         )
         if not found:
@@ -2770,6 +2935,8 @@ class Orchestrator:
                 "labels": site.labels,
                 "properties": site.properties,
                 "parameters": site.parameters,
+                # A renamed setting still resolves through its old name.
+                "renamed": site._renamed,
         }
         key = (
             manifest_key,
@@ -3038,13 +3205,20 @@ class Orchestrator:
 
         Use this for a single step. `build_plan()` and `execute_plan()` cover a
         whole manifest. The step must belong to `manifest`, and each prior-step
-        output reference must have supplied outputs.
+        output reference must have supplied outputs. The Site is admitted
+        against the selected content first, as planning admits it.
+
+        Raises:
+            ContentError: The selected content refuses the Site, or the Site
+                or a file it merges holds more than 100,000 values or a value
+                that contains itself.
         """
         if step not in manifest.steps:
             raise ValueError(
                 f"Step '{step.name}' is not part of manifest "
                 f"'{manifest.name}'."
             )
+        site = self.admitted_site(site)
         step_index = manifest.steps.index(step)
         prior_names = {
             prior.name for prior in manifest.steps[:step_index]
@@ -3137,6 +3311,7 @@ class Orchestrator:
         """
         if not condition:
             return True
+        site = site.reference_view()
         if isinstance(condition, AnyCondition):
             return any(
                 self._evaluate_condition(expression, site)
@@ -3320,17 +3495,39 @@ class Orchestrator:
 
         return groups
 
-    def filter_sites(self, selector: dict[str, list[str]]) -> list[Site]:
+    def selection_labels(self, site: Site) -> dict[str, Any]:
+        """Return a Site's labels as `-l` and a Manifest `selector:` read them.
+
+        A selector reads labels as the selected content does, so a label the
+        content renamed matches under its new name, whichever name the Site
+        sets. The Site is admitted only to read them, with no warning and
+        nothing recorded, since a selector reads Sites it does not target.
+        """
+        return selection_labels(site, self.content_interface())
+
+    def _selects(self, site: Site, selector: dict[str, list[str]], *, as_written: bool = False) -> bool:
+        """Whether a parsed selector matches a Site, reading labels as the content does unless `as_written`."""
+        if as_written or set(selector) <= {"name"}:
+            return site.matches_selector(selector)
+        return replace(site, labels=self.selection_labels(site)).matches_selector(selector)
+
+    def filter_sites(self, selector: dict[str, list[str]], *, as_written: bool = False) -> list[Site]:
         """Apply a parsed selector to the workspace's sites.
 
         Resolves `name=` keys via the trusted-file fast path (path-form,
         basename, or internal name) and falls back to a full-sweep
         attribute match for the remaining selector keys. Used by both
         `resolve_sites` (manifest deploy) and `cmd_sites` (CLI listing)
-        so the two commands accept identical selector grammar.
+        so the two commands accept identical selector grammar. Labels are
+        read as the selected content reads them (`selection_labels`), so a
+        label selector reads the content interface first, even when the
+        workspace has no Sites. With `as_written`, as `siteops sites`
+        inspects Sites without opening content, labels are matched as the
+        Site files write them.
 
         Args:
             selector: Parsed selector dict (from `parse_selector`).
+            as_written: Match labels as the Site files write them.
 
         Returns:
             Matching Site instances. When the selector has a `name` key,
@@ -3339,6 +3536,8 @@ class Orchestrator:
             returned once. Other selectors return the underlying
             `load_all_sites()` order without an additional sort.
         """
+        if not as_written and set(selector) - {"name"}:
+            self.content_interface()
         # When the operator explicitly names sites via `name=X` (or
         # repeated `name=X,name=Y`), route every name whose filename
         # exists in a trusted sites/ directory through load_site() so
@@ -3361,7 +3560,7 @@ class Orchestrator:
             for n in requested_names:
                 if self._find_trusted_site_file(n) is not None:
                     site = self.load_site(n)
-                    if not other_selector or site.matches_selector(other_selector):
+                    if not other_selector or self._selects(site, other_selector, as_written=as_written):
                         trusted_results.append(site)
                 else:
                     untrusted_names.append(n)
@@ -3372,7 +3571,7 @@ class Orchestrator:
                 sweep_selector = {**selector, "name": untrusted_names}
                 fallback = [
                     s for s in self.load_all_sites()
-                    if s.matches_selector(sweep_selector)
+                    if self._selects(s, sweep_selector, as_written=as_written)
                 ]
                 seen = {s.name for s in trusted_results}
                 for s in fallback:
@@ -3382,7 +3581,7 @@ class Orchestrator:
             trusted_results.sort(key=lambda s: s.name)
             return trusted_results
         all_sites = self.load_all_sites()
-        return [s for s in all_sites if s.matches_selector(selector)]
+        return [s for s in all_sites if self._selects(s, selector, as_written=as_written)]
 
     def resolve_sites(self, manifest: Manifest, cli_selector: str | None = None) -> list[Site]:
         """Resolve sites from manifest, applying selectors.
@@ -3437,7 +3636,7 @@ class Orchestrator:
             duplicates: list[str] = []
             for name in manifest.sites:
                 try:
-                    site = self.load_site(name)
+                    site = self._cached_site(name)
                 except FileNotFoundError:
                     missing.append(name)
                     continue
@@ -3445,7 +3644,7 @@ class Orchestrator:
                     duplicates.append(name)
                     continue
                 seen.add(id(site))
-                sites.append(site)
+                sites.append(copy.deepcopy(site))
             if missing:
                 names = ", ".join(missing)
                 raise FileNotFoundError(
@@ -3466,7 +3665,7 @@ class Orchestrator:
         if manifest.site_selector:
             all_sites = self.load_all_sites()
             selector = parse_selector(manifest.site_selector)
-            return [s for s in all_sites if s.matches_selector(selector)]
+            return [s for s in all_sites if self._selects(s, selector)]
 
         return []
 
@@ -3523,9 +3722,11 @@ class Orchestrator:
                         f"another selector key filtered it out."
                     )
             else:
-                values_in_ws = sorted(
-                    {str(s.labels[key]) for s in all_sites if key in s.labels}
-                )
+                values_in_ws = sorted({
+                    str(labels[key])
+                    for labels in (self.selection_labels(s) for s in all_sites)
+                    if key in labels
+                })
                 requested_str = ",".join(requested)
                 if not values_in_ws:
                     parts.append(
@@ -3546,6 +3747,102 @@ class Orchestrator:
         return (
             f"CLI selector `-l {cli_selector}` matched no Sites. " + " ".join(parts)
         )
+
+    def _admit(self, site: Site) -> Admission:
+        """Admit one Site against the selected content, once for this orchestrator's life.
+
+        The outcome is cached by the Site's values and files, so a Site that
+        validation, planning and inputs each admit logs its renamed settings
+        once, even when callers on several threads admit it together. The
+        key is the Site as admission reads it, so an admitted Site shares
+        the entry of the Site it came from, and a hit gives what admission
+        would. The key and the admitted values come from one private copy,
+        taken before either is read, in which each mapping sits at one
+        path, and every return is a new copy. So a caller that changes the
+        Site it passed in, even while this runs, or the Site it received,
+        changes no later admission. A Site too large to copy is refused with
+        its diagnostic and no cache entry.
+        """
+        interface = self.content_interface()
+        try:
+            written = written_site(site, interface)
+        except ContentError as error:
+            return Admission(None, (error.diagnostic,))
+        key = _site_state_digest(written)
+        with self._admission_lock:
+            cached = self._admissions.get(key)
+            if cached is None:
+                admission = admit_site(written, interface, interface.feature_names)
+                self._admissions[key] = admission
+        if cached is not None:
+            return _own_admission(cached)
+        for message in admission.renamed:
+            warn(
+                logger, SITE_PATH_RENAMED,
+                "A Site uses a setting name that the selected content renamed. The old name still works, and "
+                "content from before the rename reads only it. Once every pipeline that reads the Site uses content "
+                "with the new name, and Site Ops v1.0.0b8 or later when local output names a feature, use the new "
+                "name, and run `siteops validate` locally without redaction to see the file and any feature to add."
+                if is_redaction_enabled() else message,
+                site=written.name,
+            )
+        return _own_admission(admission)
+
+    def admitted_site(self, site: Site) -> Site:
+        """Return a Site as validation admits it, with each renamed setting under its new name.
+
+        Raises:
+            ContentError: The selected content refuses the Site, or the Site
+                or a file it merges holds more than 100,000 values, counting
+                each use of a YAML alias, or a value that contains itself.
+                The error carries the first diagnostic.
+        """
+        admission = self._admit(site)
+        if admission.site is None:
+            first = admission.diagnostics[0]
+            raise ContentError(first.private_detail, diagnostic=first)
+        return admission.site
+
+    def declare_needed_features(self, site: Site) -> Site:
+        """Add the features that a Site written from typed answers needs for the settings it sets.
+
+        The Site is read as one document of its own values, as a saved file
+        is read. A feature is added only when content without it would treat
+        one of those settings differently, which includes a renamed setting
+        that the Site carries under its new name. Validation still reports
+        every other problem.
+        """
+        interface = self.content_interface()
+        written = replace(site, _layers=(), _renamed=())
+        needed = admit_site(written, interface, interface.feature_names).needed
+        if not needed:
+            return site
+        return replace(site, required_features=(*site.required_features, *needed))
+
+    def site_to_save(self, site: Site) -> Site:
+        """Return the Site that `inputs` previews and saves for typed answers.
+
+        The Site is admitted, carries each renamed setting under its new name
+        and lists the features its written names need. It is then admitted
+        again as the file it becomes. A renamed setting keeps its released
+        meaning for any value, while its new name takes the listed type, so
+        an answer that is valid under the old name can be refused here.
+
+        Raises:
+            ContentError: The selected content refuses the Site, or would
+                refuse it as written. The error carries the first diagnostic.
+        """
+        saved = self.declare_needed_features(self.admitted_site(site))
+        interface = self.content_interface()
+        diagnostics = admit_site(replace(saved, _layers=(), _renamed=()), interface, interface.feature_names).diagnostics
+        if diagnostics:
+            first = diagnostics[0]
+            raise ContentError(
+                "The Site written with each renamed setting under its new name would be refused. "
+                + first.private_detail,
+                diagnostic=first,
+            )
+        return saved
 
     def validate(
         self,
@@ -3657,6 +3954,16 @@ class Orchestrator:
                 errors = errors.add(
                     "No Sites matched the specified criteria", code="plan.targeting.empty", subject="targeting",
                 )
+
+        admitted_sites = []
+        for site in sites:
+            admission = self._admit(site)
+            errors = errors.extend(admission.diagnostics)
+            # Like a Site that fails to load, a Site past the value limit is left out of the checks that read it.
+            if admission.site is None and any(item.code == SITE_TOO_LARGE for item in admission.diagnostics):
+                continue
+            admitted_sites.append(admission.site or site)
+        sites = admitted_sites
 
         # Validate manifest-level parameter files
         if sites:
@@ -4029,9 +4336,17 @@ class Orchestrator:
         manifest: Manifest,
         site: Site,
     ) -> dict[Path, str]:
-        """Map selected composition files to what chose them."""
+        """Map selected composition files to what chose them.
+
+        The configured Site is admitted before the comparison, as the plan's
+        Site was, so a renamed setting is not mistaken for a value supplied
+        at run time. It is admitted only to compare, so it logs no warning of
+        its own.
+        """
         try:
             loaded_site, provenance = self.load_site_with_provenance(site.name)
+            interface = self.content_interface()
+            loaded_site = admit_site(loaded_site, interface, interface.feature_names).site or loaded_site
             runtime_override = (
                 loaded_site.properties != site.properties
                 or loaded_site.parameters != site.parameters
@@ -4920,6 +5235,48 @@ class Orchestrator:
             diagnostics,
         )
 
+    def _warn_site_near_misses(
+        self,
+        sites: list[Site],
+        targets: list[PreparedTarget],
+        operation_templates: dict[OperationIdentity, PreparedTemplateUnit | CompilationFailure],
+    ) -> None:
+        """Warn once for each Site key that looks like a misspelled setting the content declares.
+
+        A key that a template in the Site's plan accepts is quiet. A Site
+        whose target preparation failed is skipped, and so is one whose
+        executed deployment step did not compile, since the parameters its
+        templates accept are unknown. A Site with no deployment step to run
+        has no template to accept a top level parameter, so only its other
+        settings are checked.
+        """
+        interface = self.content_interface()
+        if not interface.listed_paths and not interface.renamed:
+            return
+        site_by_name = {site.name: site for site in sites}
+        for target in targets:
+            site = site_by_name.get(target.name)
+            units = [
+                operation_templates.get(operation.identity)
+                for operation in target.operations
+                if operation.disposition is PlanDisposition.EXECUTE
+                and isinstance(operation.details, DeploymentOperation)
+            ]
+            if (
+                site is None or target.diagnostics
+                or not all(isinstance(unit, PreparedTemplateUnit) for unit in units)
+            ):
+                continue
+            accepted = frozenset(name for unit in units for name in unit.parameter_names) if units else None
+            for message in site_near_misses(site, interface, accepted):
+                warn(
+                    logger, SITE_PATH_NEAR_MISS,
+                    "A Site setting that no template accepts is close to a setting the selected content declares. "
+                    "A misspelled setting is ignored. Run `siteops plan` locally without redaction to see the Site "
+                    "and the setting."
+                    if is_redaction_enabled() else message,
+                )
+
     def _validate_plan_composition_coverage(
         self,
         manifest: Manifest,
@@ -5317,9 +5674,14 @@ class Orchestrator:
         """Build one immutable plan without printing or deploying.
 
         Both intents validate the same loaded inputs. Executable intent
-        additionally acquires template schemas and local capabilities.
+        additionally acquires template schemas and local capabilities. Each
+        Site the caller passes is copied once, first, so validation and the
+        plan read the same values even if the caller changes its Site
+        meanwhile.
         """
         explicit_target = sites is not None
+        if sites is not None:
+            sites = [copy.deepcopy(site) for site in sites]
         try:
             self._validate_materialized_package()
             manifest_path = self._require_manifest_path(manifest_path)
@@ -5388,6 +5750,10 @@ class Orchestrator:
         )
         if errors.diagnostics:
             return self._invalid_preparation(errors.diagnostics, intent)
+        # Validation admitted each Site, so the plan reads the admitted values,
+        # with each renamed setting under its new name.
+        sites = [self._admit(site).site or site for site in sites]
+        interface = self.content_interface()
         plan_steps = tuple(
             self._build_plan_step(step, sequence)
             for sequence, step in enumerate(manifest.steps, 1)
@@ -5504,6 +5870,8 @@ class Orchestrator:
                 operations=tuple(operations),
                 composition=plan_composition,
                 diagnostics=tuple(target_diagnostics),
+                features=site.required_features,
+                changed_settings=changed_settings(site, interface),
             )
             targets.append(target)
             diagnostics.extend(target_diagnostics)
@@ -5534,6 +5902,7 @@ class Orchestrator:
                 unavailable_capabilities,
             )
             diagnostics.extend(compilation_diagnostics)
+            self._warn_site_near_misses(sites, targets, operation_templates)
             targets, coverage_diagnostics = (
                 self._validate_plan_composition_coverage(
                     manifest,

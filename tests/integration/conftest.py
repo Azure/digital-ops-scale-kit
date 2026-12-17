@@ -29,7 +29,6 @@ the cluster the AIO instance was deployed onto:
     per-proxy kubeconfigs used by Site Ops deployment steps.
 """
 
-import copy
 import os
 import subprocess
 import sys
@@ -562,31 +561,23 @@ def aio_resources_result(
 
     The sets are applied to the resolved sites here rather than in the site
     template, so a default run omits every resource area and pays
-    nothing for a phase it did not select. `Orchestrator` caches and returns the same
-    `Site` objects to every fixture in the session, so the original properties
-    are restored afterwards. Without that, a later fixture would resolve a site
-    that permanently selects these sets.
+    nothing for a phase it did not select. `Orchestrator` returns a copy of
+    each Site, so the sets stay with this fixture's Sites.
     """
     manifest_path = WORKSPACE_PATH / "manifests" / "aio-resources" / "manifest.yaml"
     manifest, sites = _resolve_or_fail(orchestrator, manifest_path, selector)
 
-    original = {id(site): copy.deepcopy(site.properties) for site in sites}
     for site in sites:
         selections = site.properties.setdefault("resourceSets", {})
         for family, selected in CATALOG_SELECTIONS:
             selections[family] = [selected]
 
-    try:
-        result = orchestrator.deploy(
-            manifest_path=manifest_path,
-            manifest=manifest,
-            sites=sites,
-        )
-        return _assert_deployed(result, "aio-resources")
-    finally:
-        for site in sites:
-            site.properties.clear()
-            site.properties.update(original[id(site)])
+    result = orchestrator.deploy(
+        manifest_path=manifest_path,
+        manifest=manifest,
+        sites=sites,
+    )
+    return _assert_deployed(result, "aio-resources")
 
 
 @pytest.fixture(scope="session")
@@ -631,22 +622,17 @@ def aio_upgrade_downgrade_result(
 ) -> RunResult:
     """Select the source release again after the upgrade, which the path check refuses.
 
-    The Sites are restored afterwards, because the orchestrator returns the
-    same `Site` objects to every fixture in the session.
+    `Orchestrator` returns a copy of each Site, so the source release stays
+    with this fixture's Sites.
     """
     releases = _forward_upgrade()
     if releases is None:
         pytest.skip("Not a cross-release upgrade from a release this content ships.")
     manifest_path = WORKSPACE_PATH / "manifests" / "aio-upgrade" / "manifest.yaml"
     manifest, sites = _resolve_or_fail(orchestrator, manifest_path, selector)
-    original = {id(site): site.properties.get("aioRelease") for site in sites}
     for site in sites:
         site.properties["aioRelease"] = releases[0]
-    try:
-        return orchestrator.deploy(manifest_path=manifest_path, manifest=manifest, sites=sites)
-    finally:
-        for site in sites:
-            site.properties["aioRelease"] = original[id(site)]
+    return orchestrator.deploy(manifest_path=manifest_path, manifest=manifest, sites=sites)
 
 
 @pytest.fixture(scope="session")

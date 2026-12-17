@@ -46,10 +46,11 @@ does not name the key. See [duplicate keys](migrating.md#duplicate-keys).
 
 ## content.unknown-field
 
-Use a supported field in its correct container. A Site's operator metadata belongs
-in `labels` or `properties`. That advice does not apply to Manifest fields.
-Manifest fields, including step fields, are closed, so a field that a newer Site
-Ops engine added is refused rather than ignored. Unknown authored names are not published.
+Use a supported field in its correct container. Site and Manifest fields,
+including step fields, are closed, so a field that a newer Site Ops engine
+added is refused rather than ignored, and it needs that engine. Otherwise, a
+Site's operator metadata belongs in `labels` or `properties`. Unknown authored
+names are not published.
 See [Site fields](site-configuration.md#what-a-site-file-is-checked-against).
 
 ## content.site-selector-misplaced
@@ -63,6 +64,24 @@ deprecated Manifest alias. Renaming a Site field alone does not repair it.
 
 Use the type required by the configuration schema. Quote labels and other fields
 that must be text. See [Site fields](site-configuration.md#what-a-site-file-is-checked-against).
+
+A Site's `requiredFeatures` takes a list of feature names, at most 64 unique
+names across the Site's files. A name is lowercase, starts with a letter and
+ends in a version, such as `step-reports/v1`, with a dotted namespace for a
+content feature, such as `aio.role-assignment-control/v1`. Local output names
+the file. See [required features](site-configuration.md#required-features).
+
+The same code refuses content whose
+[content interface](content-interface.md),
+`contracts/content-interface.yaml`, is invalid. Correct the document. Content
+with an invalid interface is refused, never read as having none.
+
+It also refuses a Site file that sets a setting the content interface lists to
+`null` or to another type than the setting takes, or that sets a key above
+such a setting to a value other than a mapping or `null`. Local output names
+the file. Remove a `null` to inherit the value, or set the type the setting
+takes, such as `true` or `false` without quotes for a boolean, or a mapping
+above it.
 
 ## content.required-value-empty
 
@@ -122,6 +141,78 @@ this Site Ops engine does not support. Install the Site Ops engine that the
 content release names. The engine refuses each file before reading its steps,
 so nothing is deployed.
 
+## content.site-feature-unsupported
+
+A Site's `requiredFeatures` lists a feature that the selected content or the
+installed Site Ops engine does not provide. The refusal is the protection:
+content or an engine without the feature would ignore the settings that need
+it, such as creating the role assignments that a skip leaves to an
+administrator. Nothing is deployed. Local output names the Site and the
+feature.
+
+- A content feature has a dot in its name, such as
+  `aio.role-assignment-control/v1`. Select a content release that provides it
+  with `siteops project pin` or `--source`, or update a local `-w` workspace.
+- An engine feature has no dot. Install the Site Ops engine that the content
+  release names. A Site that needs a newer engine fails to load, so a command
+  that loads every Site, such as one that selects Sites by label with `-l`, also
+  reports it when the Site is not selected. A content feature written
+  without its namespace reads as an engine feature, so local output then
+  reminds you of the dot.
+
+Remove a feature only together with the settings that need it. See
+[required features](site-configuration.md#required-features).
+
+## content.site-feature-undeclared
+
+A Site sets a setting that needs a content feature, and its `requiredFeatures`
+does not list that feature. Content without the feature ignores the setting,
+so a Site that relies on it lists the feature, and older content then refuses
+the Site rather than deploying without the setting. Local output names the
+Site, the setting and the feature. With the shipped AIO content, a role skip
+set to `true` needs `aio.role-assignment-control/v1`. Add the feature to the
+Site's `requiredFeatures`. A Site saved with
+`siteops inputs <manifest> --save-site FILE` lists the features its answers
+need. A Site that sets a setting to the value it has when left out, such as
+`false` for a skip, needs no feature. See
+[required features](site-configuration.md#required-features).
+
+## content.site-path-conflict
+
+One Site file sets a setting under both its old and its new name, which is
+refused even when the values are equal. Local output names the file. Keep the
+new name and remove the old one in that file. See
+[renamed settings](content-interface.md#renamed-settings).
+
+## content.site-path-templated
+
+A Site file names a parameter with a template, such as
+`"{{ site.labels.roleSkip }}": true`, in a mapping that holds, or leads to, a
+setting the selected content declares or renamed. For the shipped AIO content,
+that is the top level of `parameters`. Deployment resolves the name later, so
+validation could not tell whether the Site sets a setting that needs a
+feature, or a renamed one. Local output names the file and the parameter.
+Write that parameter name without a template. A template in a name nested
+outside those mappings still works, such as one under `siteRoles` with the
+shipped AIO content. The same code refuses a key above a nested renamed
+setting set to a template, such as `oldBox: "{{ site.properties.box }}"` for
+`parameters.oldBox.val`, since the rename cannot carry a value that resolves
+only at deployment. Write that mapping without a template. See
+[templates in a parameter name](site-configuration.md#templates-in-a-parameter-name).
+
+## content.site-too-large
+
+A Site, or a file it merges, holds more than 100,000 values, counting each
+use of a YAML alias, or a mapping or list that contains itself. Site Ops
+reads each Site file in bounded memory and time as it loads, before it
+merges the file with its parents and overlays or lists its values, so the
+Site fails to load. A command that loads every Site, such as one that
+selects Sites by label with `-l`, also reports it when the Site is not selected.
+Validation refuses a Site built in Python past the limit the same way.
+Local output names the file, or the Site when it has no file. Write repeated
+values with fewer YAML aliases, and remove any alias that refers back to the
+value that holds it.
+
 ## content.step-type-unsupported
 
 A step's `type` is not one the installed Site Ops engine supports. Correct the
@@ -148,11 +239,55 @@ Rename `siteSelector` to `selector` on the Manifest. Both spellings select the
 same Sites. A Manifest that declares both is rejected. Run `validate` locally
 to see the Manifest file in the command log on stderr.
 
+## deprecation.site-path-renamed
+
+A Site sets a setting under a name that the selected content has renamed. The
+old name still works and keeps its meaning: Site Ops carries the value under
+the new name, and a `{{ site.* }}` reference to the old name still reads it.
+Each selected Site warns once for each renamed setting it uses, on
+`validate`, `plan` and `deploy`, and a JSON result counts each Site. Sites
+that share the warning's text, such as Sites that inherit the setting from
+one template, print it once, and a plain plan labels it with the number of
+Sites. Content from before the rename reads only the old name, so once every
+pipeline that reads the file that the local output names uses content with
+the new name, use the new name in that file. When the local output also names
+a feature, wait as well for Site Ops v1.0.0b8 or later in each of those
+pipelines, since an earlier engine refuses a Site that lists one. A run that selects Sites by label with
+`-l` reads every Site file in its Site directories, so that includes
+pipelines that do not deploy the Site. For a label, rename it in your
+selectors first, since a selector that names the old label stops matching a
+Site once its file uses the new name. When the local output also names a
+feature, add it to that file's `requiredFeatures`, since the new name with
+that value needs it. Run
+`validate` locally, with the options that chose the content and Sites, to see
+the Site file in the command log on stderr. A file
+that sets both names is refused with
+[`content.site-path-conflict`](#contentsite-path-conflict).
+
 ## warning.manifest-site-repeated
 
 Remove the repeated name from the Manifest's `sites` list. Site Ops deploys each
 Site once. Run `validate` locally to see the Manifest and Site names in the
 command log on stderr.
+
+## warning.site-path-near-miss
+
+A Site sets a key that misspells a setting that the selected content declares
+in its [content interface](content-interface.md): a different case, a trailing
+`s`, or typing errors that keep every word of the name, at most one in a word
+of 4 to 7 letters, two in a longer word, and only a swap of two letters in a
+3 letter word. A key that leaves out, adds or rewords a word, or changes a
+number, does not warn, since it can mean another setting, so check that the
+plan lists each setting you set under `Settings changed from their defaults:`.
+When two to four settings are equally close, the warning names them all. A misspelled setting
+is ignored, so correct the name. `plan` and `deploy` check once templates
+compile, and warn once for each Site and key. A top level parameter warns
+only when a deployment step runs for the Site and none of its templates
+accepts the key.
+A Site whose preparation or template compilation failed is not checked.
+`validate` and `plan --describe` compile no templates and do not check. Run
+`plan` locally, with the options that chose the content and Sites, to see the
+Site, the key and the suggested name under the plan's `Diagnostics:`.
 
 ## warning.cleanup-incomplete
 
@@ -501,6 +636,15 @@ The current identity is not authorized for the requested operation.
 Check the identity and its access at the required Azure scope. For unknown
 work, confirm the provider state before another deployment.
 The admitted structured Azure code is `AuthorizationFailed`.
+
+When the denied action is `Microsoft.Authorization/roleAssignments/write`,
+the content writes role assignments that the identity may not write.
+[AuthorizationFailed](troubleshooting.md#authorizationfailed) shows the
+condition that delegates only those roles. With the shipped AIO content, to
+have an administrator grant them instead, set `skipAllRoleAssignments: true`
+with `aio.role-assignment-control/v1` in the Site's `requiredFeatures`, as
+[deploy without role assignment rights](ci-cd-setup.md#deploy-without-role-assignment-rights)
+shows.
 
 ## provider.template-invalid
 
