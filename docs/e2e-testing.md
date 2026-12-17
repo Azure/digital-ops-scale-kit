@@ -70,7 +70,7 @@ No Site file specific to Azure is committed. The E2E Site is rendered at run tim
 |------|---------------|----------|-------------|
 | ephemeral (default) | In an `aio` run without `resource-group` or a pool, the workflow creates and deletes it for each run. | `Owner`, or `Contributor` plus constrained Role Based Access Control Administrator, at subscription level. | Routine CI validation, fully automated. |
 | persistent | Operator supplies an existing RG. Only resources created during the run are deleted (snapshot delta). The cluster itself is always a fresh k3s on the runner. | The same roles on the RG. | Restricted subscriptions where roles at subscription level are not acceptable. Matrices with several AIO releases are serialized in the shared RG. |
-| pool | In an `aio` run with an empty `resource-group` and the `E2E_SITE_RESOURCE_GROUPS` secret set, each cell runs as a persistent run on the pool member assigned to its attempt. | The same roles on each member. | Persistent runs in parallel, up to the number of members. Release acceptance uses the pool for its Site cases with its own cleanup, as [Choose ephemeral or persistent resource groups](#choose-ephemeral-or-persistent-resource-groups) describes. |
+| pool | In an `aio` run with an empty `resource-group` and the `E2E_SITE_RESOURCE_GROUPS` secret set, each cell runs as a persistent run on the pool member assigned to its run and attempt. | The same roles on each member. | Persistent runs in parallel, up to the number of members. Release acceptance uses the pool for its Site cases with its own cleanup, as [Choose ephemeral or persistent resource groups](#choose-ephemeral-or-persistent-resource-groups) describes. |
 
 AIO deployments assign roles, for example on the schema registry and Key Vault, so the SP needs role assignment rights as well as `Contributor`. [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) shows the condition that limits Role Based Access Control Administrator to those roles. The OPC UA solution phase also assigns Azure Event Hubs Data Sender to the AIO extension, and its [Event Hub check](#check-that-opc-ua-telemetry-reaches-the-event-hub) assigns Azure Event Hubs Data Receiver to the SP.
 
@@ -449,14 +449,17 @@ With a pool, every pool member, the Site group, both fleet groups and the
 stops before any cell or the release acceptance fleet starts. Fleet groups
 serve only fleet runs, so in every mode the Site group and the
 `resource-group` input must differ from both fleet groups. Without a pool, the
-other checks are unchanged. Each cell takes the member assigned to its attempt
-and holds that member's lock through cleanup, so cells run in parallel up to
-the number of members and further cells wait in a queue. A rerun of a failed
-cell moves to the next member. A cell runs at most 10 attempts. An eleventh
-stops before it uses a member, so start a new run instead. With one member,
-cells run one after another on it, and a rerun uses the same member. A member
-starts empty. To keep a resource in it, tag the resource
-`siteops-e2e-baseline=true`. The workflow never writes that tag. A cell
+other checks are unchanged. The workflow's run number selects the member that
+a run starts on, so consecutive runs start on consecutive members. The cells
+of one run take the members that follow, in pool order, and the order wraps
+from the last member to the first. Each cell holds its member's lock through
+cleanup. Cells run in parallel up to the number of members, and a cell whose
+member is busy, in its own run or another, waits in a queue. A rerun keeps its
+run number, so a rerun of a failed cell moves to the next member. A cell runs
+at most 10 attempts. An eleventh stops before it uses a member, so start a new
+run instead. With one member, cells run one after another on it, and a rerun
+uses the same member. A member starts empty. To keep a resource in it, tag the
+resource `siteops-e2e-baseline=true`. The workflow never writes that tag. A cell
 refuses a member that holds any other resource, or a deployment that is still
 running or reports an unknown state, so a member whose cleanup failed or was
 cut off stays out of use until it is emptied. A source or published pool cell

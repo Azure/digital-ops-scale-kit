@@ -16,7 +16,7 @@
 #   - pool:                 With an empty `resource-group` and the
 #                           E2E_SITE_RESOURCE_GROUPS secret set, each cell runs
 #                           as a persistent run on the pool member assigned to
-#                           its attempt and holds that member's lock.
+#                           its run and attempt and holds that member's lock.
 #
 # The E2E site itself is rendered at runtime via scripts/render-e2e-site.py
 # into $RUNNER_TEMP/e2e-sites/ and picked up by the orchestrator through
@@ -691,6 +691,7 @@ jobs:
           OPCUA_MODES: ${{ needs.prep.outputs.opcua-modes }}
           MAX_PARALLEL: ${{ needs.prep.outputs.max-parallel }}
           RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           import hashlib, json, os, re
           name = re.compile(r"[A-Za-z0-9._()-]{0,89}[A-Za-z0-9_()-]")
@@ -726,12 +727,15 @@ jobs:
               )
           values = {}
           if members and not development:
-              # Each retry of a cell takes the next member, so a rerun lands on another group.
+              # Consecutive run numbers start on consecutive members, and each retry of a cell takes the next
+              # member. A rerun keeps its run number, so every attempt reads the same assignments.
               cells = [f"{release}|{mode}|{opcua}" for release in json.loads(os.environ["VERSIONS"])
                        for mode in json.loads(os.environ["SECRET_SYNC_MODES"])
                        for opcua in json.loads(os.environ["OPCUA_MODES"])]
+              run_number = int(os.environ["RUN_NUMBER"])
               assignments = {
-                  cell: {str(attempt): key(members[(index + attempt - 1) % len(members)]) for attempt in range(1, 11)}
+                  cell: {str(attempt): key(members[(run_number + index + attempt - 1) % len(members)])
+                         for attempt in range(1, 11)}
                   for index, cell in enumerate(cells)
               }
               values = {"groups": "persistent", "pool": "true", "members": json.dumps(assignments, separators=(",", ":")),
