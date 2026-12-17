@@ -45,6 +45,13 @@ from tests.integration.helpers.kube import (
 from tests.integration.helpers.mqtt import mqtt_subscriber_pod_manifest
 from tests.integration.helpers.opcua import dump_opc_ua_connector_status
 from tests.integration.helpers.releases import load_aio_release
+from tests.integration.helpers.roles import (
+    admitted_parameters,
+    assert_content_names,
+    content_grants,
+    deployed_event_hubs_grant,
+    published_failure,
+)
 
 pytestmark = [pytest.mark.integration]
 
@@ -296,6 +303,27 @@ class TestOpcUaSolutionEventHubReader:
             pytest.skip("No Site under test sends oven telemetry, so none needs a reader.")
         for name, access in event_hub_readers.items():
             assert isinstance(access, ReaderAccess), f"Site '{site_name_for_output(name)}': {access}"
+
+
+class TestOpcUaSolutionRoleAssignment:
+    """The sample's Azure Event Hubs Data Sender keeps the name it had before the role skips existed.
+
+    Another name would make a redeploy of an existing sample fail with
+    `RoleAssignmentExists`.
+    """
+
+    def test_the_sender_role_keeps_its_deterministic_name(
+        self, orchestrator, aio_install_result, opc_ua_solution_result
+    ):
+        with published_failure("The sample role name check"):
+            checked = 0
+            for name in site_names(opc_ua_solution_result):
+                grant = deployed_event_hubs_grant(name, aio_install_result, opc_ua_solution_result)
+                grants = content_grants([grant], admitted_parameters(orchestrator, name))
+                assert_content_names(grants, name)
+                checked += len(grants)
+        if not checked:
+            pytest.skip("The Sites under test skip the sample's role.")
 
 
 class TestOpcUaSolutionSimulator:

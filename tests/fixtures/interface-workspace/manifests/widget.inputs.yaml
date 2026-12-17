@@ -1,0 +1,32 @@
+apiVersion: siteops.inputs/v1
+kind: SiteInputContract
+siteDefaults:
+  labels:
+    environment: dev
+inputs:
+  - name: siteName
+    type: string
+    description: Site identity.
+    sitePath: name
+  - name: subscription
+    type: string
+    description: Subscription identity.
+    sitePath: subscription
+  - name: resourceGroup
+    type: string
+    description: Resource group.
+    sitePath: resourceGroup
+  - name: location
+    type: string
+    description: Deployment region.
+    sitePath: location
+  - name: skipAllWidgetGrants
+    type: boolean
+    required: false
+    description: Leave every widget grant to the operator.
+    sitePath: parameters.skipAllWidgetGrants
+  - name: skipWidgetGrant
+    type: boolean
+    required: false
+    description: Leave the vault widget grant to the operator, under its released name.
+    sitePath: parameters.skipWidgetGrant

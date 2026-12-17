@@ -34,8 +34,9 @@ Error: Manifest not found. Did you mean 'aio-install' (manifests/aio-install/man
 ```
 
 **Cause**: No manifest in the selected workspace or release has that name or
-path. When a manifest name is close, Site Ops suggests it. Redacted output
-omits the suggestion.
+path. When the name misspells one manifest's name, Site Ops suggests it. A
+name with another word, such as `aio-uninstall`, gets no suggestion.
+Redacted output omits the suggestion.
 
 **Solution**: Use the suggested name, list the manifests with
 `siteops browse`, or pass an explicit path such as
@@ -414,10 +415,16 @@ Error: Inline inputs contain an unknown input 'clster'. Did you mean 'cluster'?
 
 **Cause**: An `--input NAME=VALUE` name, or a name under `values:` in an
 `--input-file` (reported as `Input values contain ...`), is not declared by
-the manifest. Redacted output omits the name and the suggestion.
+the manifest. Site Ops suggests a declared name only when the typed name
+misspells it and keeps each of its words, and names two to four when they
+are equally close. A shortened or reworded name, such as
+`skipVaultRoleAssignments`, gets no suggestion, since the words it leaves
+out can name a broader input. Redacted output omits the name and the
+suggestion.
 
-**Solution**: Use the suggested name, or run `siteops inputs MANIFEST` to list
-the declared inputs.
+**Solution**: Use the suggested name, or run the `siteops inputs` command
+that the message names, with the options that chose the content, to list the
+declared inputs and what each one does.
 
 ### "Missing required input" or "so Site Ops can read the cluster's"
 
@@ -576,15 +583,21 @@ at that scope:
 
 - `Microsoft.Authorization/roleAssignments/write` or
   `Microsoft.Authorization/roleAssignments/delete`: the operation assigns or
-  removes roles, as `aio-install` does, and Secret Sync enablement and the
-  OPC UA solution sample do unless their skip setting is set. Delegate Role
+  removes roles, as `aio-install`, Secret Sync enablement and the OPC UA
+  solution sample do unless the Site's skip settings leave those grants to
+  you. Delegate Role
   Based Access Control Administrator with a condition that allows only the
   roles that operation writes. The condition limits this delegation to those
   roles, so a role that it omits is denied the same way. When
-  [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists an omitted
+  [Assign Azure roles](ci-cd-setup.md#assign-azure-roles) lists an omitted
   role for that operation, add it to the condition. Where the role table there
-  names a setting for that role, you can instead set that setting and grant
-  every role that the setting leaves to you. Role assignments are additive, so
+  names a setting for that role, you can instead set that setting and have an
+  administrator grant every role that the setting leaves to you. When the
+  identity cannot get role assignment rights at all, set
+  `skipAllRoleAssignments: true` with `aio.role-assignment-control/v1` in the
+  Site's `requiredFeatures`, as
+  [deploy without role assignment rights](ci-cd-setup.md#deploy-without-role-assignment-rights)
+  shows. Role assignments are additive, so
   Owner or User Access Administrator on the deployment identity would defeat
   the condition. Do not grant either as a workaround.
 - A resource write in a deployment at the Site's resource group: Contributor
@@ -594,6 +607,49 @@ at that scope:
 With v1.0.0b7, `aio-install` assigns Contributor to the AIO extension on the
 schema registry instead of Azure Device Registry Administrator, so the
 condition allows Contributor's ID in its place.
+
+### "RoleAssignmentExists"
+
+**Cause**: Each role assignment that the content writes has a fixed name, so
+a later deployment updates its own assignment rather than adding another.
+Azure refuses it when the principal already holds that role at that scope
+under another assignment, such as one an administrator granted, or one left
+after a Site dropped a skip.
+
+**Solution**: Keep the existing assignment, and leave that grant to it: set
+the failing step's setting on the Site, then review a new plan and deploy
+again. A skip set to `true` also needs `aio.role-assignment-control/v1` in
+the Site's `requiredFeatures`, which the typed `--input` adds. Check that the
+new plan lists the setting under the Site's
+`Settings changed from their defaults:`. A Site key that differs from it by a
+word, such as `skipSchemaRegistryRoleAssignments`, is not that setting and
+is ignored without a warning.
+
+| Failing step | Role it writes | Setting |
+|---|---|---|
+| `schema-registry` | Storage Blob Data Contributor, to the schema registry on its storage container | `skipSchemaRegistryStorageRoleAssignments: true` |
+| `schema-registry-role` | Azure Device Registry Administrator, to the AIO extension on the schema registry | `skipAioSchemaRegistryRoleAssignments: true` |
+| `secretsync` | Key Vault Secrets User and Key Vault Reader, to the Secret Sync managed identity on the Key Vault | `skipSecretSyncKeyVaultRoleAssignments: true` |
+| `opc-ua-solution` | Azure Event Hubs Data Sender, to the AIO extension on the sample's Event Hubs namespace | `createRoleAssignment: false` |
+
+`skipAllRoleAssignments: true` skips all of them, and any grant that later
+content adds. Each other setting skips only the grants in its own row, never
+another grant on the same kind of resource, as
+[Assign Azure roles](ci-cd-setup.md#assign-azure-roles) states with the role
+IDs. Each `skip` setting names the identity that receives the grant and then
+the resource the grant is on, in the order the "Role it writes" column reads:
+the `schema-registry` step's grant, to the schema registry on its storage
+container, is `skipSchemaRegistryStorageRoleAssignments`, and the
+`schema-registry-role` step's grant, to the AIO extension on the schema
+registry, is `skipAioSchemaRegistryRoleAssignments`.
+
+`skipSecretSyncKeyVaultRoleAssignments` skips both Key Vault grants, and a
+refused assignment proves only that one of them exists. Before you rely on
+it, check that the Secret Sync managed identity holds both Key Vault Secrets
+User and Key Vault Reader on the vault, and have an administrator grant
+whichever is missing.
+[Deploy without role assignment rights](ci-cd-setup.md#deploy-without-role-assignment-rights)
+shows how to find the principal and scope and confirm the grants.
 
 ### A `kubectl` step fails with "is forbidden"
 

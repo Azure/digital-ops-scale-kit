@@ -129,7 +129,7 @@ def _pytest_junit(root, files):
     results = root / "results.xml"
     subprocess.run(
         [sys.executable, "-m", "pytest", "tests", "-q", "-c", "pytest.ini", "--rootdir", ".", "-p", "no:cacheprovider",
-         f"--junitxml={results}"],
+         f"--junitxml={results}", f"--basetemp={root / 'basetemp'}"],
         cwd=root, capture_output=True, text=True, timeout=120,
     )
     return results

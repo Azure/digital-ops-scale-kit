@@ -73,10 +73,14 @@ shared label such as `environment=dev`. It can include clusters that already
 run AIO, and deploying `aio-install` again can overwrite their settings.
 
 Continue only when the plan prints `Executable: yes`. Summarize the plan
-with one line for each Site (name, resource group, region, AIO release),
-then the plan's Operations line. End your reply with this line, in plain
-text: "Reply deploy to run this plan." Do not ask through a question tool
-or form. Then end your turn. Do not deploy in this turn.
+with one line for each Site (name, resource group, region, AIO release, and
+each role grant that runs as written or skipped, read per step and setting
+as step 6 of the deploy-aio skill describes), then each line under a Site's
+`Settings changed from their defaults:`, every warning under
+`Diagnostics:`, including one that starts `Warning (N Sites):` and any lines
+that continue it, and the plan's Operations line. End your reply with this
+line, in plain text: "Reply deploy to run this plan." Do not ask through a
+question tool or form. Then end your turn. Do not deploy in this turn.
 
 ## 5. Deploy after confirmation
 
@@ -88,5 +92,7 @@ siteops --approved-source <source> --project "<project>" deploy aio-install -l n
 ```
 
 Report the result for each Site, then continue with step 8 of the deploy-aio
-skill for each cluster. The saved Sites and the pin remain in the project,
-so a later upgrade can reuse them with the upgrade-aio skill.
+skill for each cluster. For each Site whose plan skipped a grant, an
+administrator checks that Site's skipped grants and supplies whichever is
+missing, before any health check. The saved Sites and the pin remain in the
+project, so a later upgrade can reuse them with the upgrade-aio skill.

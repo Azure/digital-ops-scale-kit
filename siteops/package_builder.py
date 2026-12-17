@@ -44,11 +44,16 @@ from siteops.compilation import (
     VersionProvenance,
     resolve_tool_from_path,
 )
+from siteops.content_interface import read_content_interface
 from siteops.diagnostics import ContentError
 from siteops.guided_inputs import GuidedInputError, contract_path, declares_string_map
 from siteops.models import DeploymentStep, Manifest, _parse_manifest_spec
 from siteops.runtime import RuntimePaths
-from siteops.workspace_compatibility import require_engine_version
+from siteops.workspace_compatibility import (
+    CONTENT_INTERFACE_FEATURE,
+    CONTENT_INTERFACE_PATH,
+    require_engine_version,
+)
 
 logger = logging.getLogger(__name__)
 CompilationSessionFactory = Callable[[], TemplateCompilationSession]
@@ -304,6 +309,30 @@ def _manifest_features(workspace_path: Path, manifests: tuple[str, ...]) -> set[
     return features
 
 
+def _content_interface_features(root: Path, workspace: str, paths: tuple[str, ...]) -> set[str]:
+    """Return the package feature that a content interface needs, after checking the document.
+
+    An invalid interface stops the build before any template compiles.
+    """
+    prefix = "" if workspace == "." else workspace + "/"
+    found = False
+    for path in paths:
+        if path.startswith(prefix) and package.is_content_interface_path(path[len(prefix):]):
+            found = True
+    if not found:
+        return set()
+    try:
+        read_content_interface(checked_path(root, prefix + CONTENT_INTERFACE_PATH))
+    except ContentError as error:
+        failure = ArtifactError(
+            "The workspace's content interface is invalid. Output without redaction names the problem.",
+            code=error.diagnostic.code,
+        )
+        failure.private_message = str(error)
+        raise failure from None
+    return {CONTENT_INTERFACE_FEATURE}
+
+
 def _package_features(
     snapshot: Path,
     workspace: str,
@@ -316,6 +345,7 @@ def _package_features(
     found = (
         _manifest_features(workspace_path, manifests)
         | _input_contract_features(snapshot, workspace, manifests, paths)
+        | _content_interface_features(snapshot, workspace, paths)
         | {package.COMPILED_TEMPLATE_FEATURE}
     )
     return (*dict.fromkeys(requested), *sorted(found - set(requested)))
@@ -595,9 +625,9 @@ def build_package(
     establishes it separately. This function creates no provenance assertion
     and never overwrites an existing output. The package records the
     requested features with those its Manifests declare or need by their
-    syntax, its input contracts need, and its format needs.
-    `require_features` receives those features before any template compiles,
-    and can refuse them by raising.
+    syntax, its input contracts and content interface need, and its format
+    needs. `require_features` receives those features before any template
+    compiles, and can refuse them by raising.
     """
     require_engine_version(siteops_range, engine_version)
     require_node(snapshot, directory=True)

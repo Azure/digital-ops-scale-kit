@@ -85,3 +85,13 @@ inputs:
     format: nonEmpty
     description: Optional country label and tag for enablement resources.
     sitePath: labels.country
+  - name: skipAllRoleAssignments
+    type: boolean
+    required: false
+    description: Create none of the role assignments in this workspace's Manifests and samples. Set true when the deployment identity cannot create role assignments. An administrator grants each role afterwards, as Deploy without role assignment rights in the CI/CD setup guide lists.
+    sitePath: parameters.skipAllRoleAssignments
+  - name: skipSecretSyncKeyVaultRoleAssignments
+    type: boolean
+    required: false
+    description: Assign the Secret Sync identity no Key Vault role. Set true only when it already has Key Vault Secrets User and Key Vault Reader, or equivalent roles, on the vault.
+    sitePath: parameters.skipSecretSyncKeyVaultRoleAssignments

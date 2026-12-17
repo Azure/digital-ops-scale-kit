@@ -126,9 +126,27 @@ selected, an `Execution:` line shows how many Sites deploy at once:
 `one Site at a time`, `all Sites at once` or `up to N Sites at once`.
 A `Selector:` line follows the heading when you pass `-l`.
 
+Under each Site, `Required features:` lists the Site's `requiredFeatures`.
+`Settings changed from their defaults:` lists, one per line, each setting in
+the content's [content interface](content-interface.md) that the admitted
+Site, from its files or typed answers, sets to a value other than its neutral
+one, such as `parameters.skipAllRoleAssignments: true`. A value is shown in
+JSON form, so a string is quoted. A mapping key that is not text, such as a
+date, shows as its text, and so does a number that JSON cannot hold, such as
+`.inf`. A mapping whose keys then read the same, such as `2` and `"2"`, shows
+as a list of key and value pairs, so no entry is lost. Check that the line
+lists each setting you meant to change, with its value. A key that differs
+from a declared setting by a word, such as
+`skipSchemaRegistryRoleAssignments`, is not that setting and is ignored
+without a warning. Neither line appears when the Site has nothing to list.
+
 A plan without `--describe` replaces the `Plan shape only.` lines with `Status:`,
 `Executable:` and `Submission:` lines. Problems found while planning are
-listed under `Diagnostics:`, each labeled `Error:` or `Warning:`. When no plan
+listed under `Diagnostics:`, each labeled `Error:` or `Warning:`. Warnings
+logged while the plan is prepared, such as for a renamed or misspelled Site
+setting, are listed there too, rather than on stderr. A warning that several
+Sites share is shown once and labeled `Warning (N Sites):`. The plan that
+`deploy` asks you to confirm shows the same list. When no plan
 can be prepared, the output is `Deployment plan is unavailable.` followed by
 those labeled lines.
 
@@ -178,7 +196,7 @@ Two projections are available:
 
 | Projection | Intended destination | Detail |
 |---|---|---|
-| `local-private` | An authorized local terminal or private file | Site, operation, path, condition, composition, and deferred reference detail |
+| `local-private` | An authorized local terminal or private file | Site, operation, path, condition, composition, and deferred reference detail, and each Site's required features and changed settings |
 | `publishable` | CI logs, summaries, artifacts, and reports | Aggregate counts and typed diagnostics with fixed guidance |
 
 Choose one explicitly when needed:
@@ -207,6 +225,12 @@ The publishable projection omits:
 It is constructed from an allowlist rather than by redacting the
 `local-private` document.
 
+In `local-private`, each target carries `requiredFeatures`, the Site's list,
+and `changedSettings`, with a `path` and a `value` for each setting that the
+plain plan lists under `Settings changed from their defaults:`. Both are
+empty lists when the Site has nothing to list. The publishable projection
+carries neither, since a setting's value can identify a resource.
+
 When redaction is enabled, plain plans render the same allowlisted fields as
 the publishable JSON projection. They show status, intent, aggregate activity,
 and typed diagnostics rather than manifest names, descriptions, individual
@@ -219,7 +243,14 @@ publication projection. Do not combine the two streams into a plan artifact.
 
 ## Parameter values
 
-Structured plan output never serializes parameter values.
+Structured plan output never serializes parameter values, with one exception:
+`changedSettings` in `local-private`. It holds the admitted Site's effective
+value for each content interface setting that differs from its neutral value,
+whichever source set it: a Site file, a parent the Site inherits, a
+`sites.local` overlay, or typed `--input` answers without a Site file. A
+renamed setting is listed under its new name. The value comes from the Site,
+never from a resolved template parameter, which parameter files and
+expressions produce.
 
 The `local-private` projection can list a parameter name, whether its value is
 known or deferred, and the outputs of prior operations that it reads. Each descriptor

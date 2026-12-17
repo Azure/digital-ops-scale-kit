@@ -56,7 +56,7 @@ Before you start, have:
   role assignments (`Microsoft.Authorization/roleAssignments/write`), so the
   account needs Contributor there, and Role Based Access Control
   Administrator with a condition that allows only the roles it writes.
-  [Assign Azure roles](docs/ci-cd-setup.md#3-assign-azure-roles) shows the
+  [Assign Azure roles](docs/ci-cd-setup.md#assign-azure-roles) shows the
   condition. With v1.0.0b7, `aio-install` assigns Contributor to the AIO
   extension on the schema registry instead of Azure Device Registry
   Administrator, so the condition allows Contributor's ID in its place.

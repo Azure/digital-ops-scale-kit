@@ -47,6 +47,7 @@ FULL_ENV = {
     "E2E_LOCATION": "eastus2",
     "E2E_ENABLE_SECRET_SYNC": "true",
     "E2E_OPCUA_MODE": "Stable",
+    "E2E_ROLE_ASSIGNMENT_MODE": "managed",
 }
 
 

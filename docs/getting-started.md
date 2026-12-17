@@ -28,8 +28,8 @@ You need:
 - Permission to deploy: Contributor at the deployment scope. Content that
   writes role assignments, such as `aio-install`, also needs Role Based
   Access Control Administrator with a condition that allows only the roles
-  it writes. [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) lists
-  the roles and the condition.
+  it writes. [Assign Azure roles](ci-cd-setup.md#assign-azure-roles) lists
+  the roles, the condition and the Site settings that leave a grant to you.
 
 Deployment creates or updates resources and can incur Azure charges. Choose a
 subscription and cluster you are authorized to use and keep track of the resources you create

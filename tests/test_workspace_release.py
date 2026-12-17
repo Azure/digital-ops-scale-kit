@@ -568,6 +568,36 @@ def test_default_preview_declares_the_complete_workspace_path():
     assert "--max-filesize 134217728" in script and "--tlsv1.2" in script
 
 
+class _StopBeforeCompiling(Exception):
+    pass
+
+
+def test_the_default_preview_lists_every_feature_the_workspace_package_records(tmp_path):
+    """The producer refuses a declaration that lacks a feature it infers, before any template compiles, so
+    the preview must list the workspace's features, the content interface's included."""
+    from siteops import package_builder
+
+    declaration = json.loads((ROOT / ".github/release-examples/workspace-preview/release.json").read_bytes())
+    request = WorkspaceBuild.from_document(declaration["workspaces"][0])
+    recorded = []
+
+    def require(features):
+        recorded.extend(features)
+        request.require_listed_features(features)
+
+    def stop():
+        raise _StopBeforeCompiling
+
+    with pytest.raises(_StopBeforeCompiling):
+        package_builder.build_package(
+            ROOT, tmp_path / "package.zip", workspace=request.workspace, kit_id=request.kit_id, version="0.0.0",
+            source_revision="preview", siteops_range=request.siteops_range, required_features=request.required_features,
+            compilation_session_factory=stop, require_features=require,
+        )
+    assert "content-interface/v1" in recorded
+    assert not (tmp_path / "package.zip").exists()
+
+
 def _workspace_job(repository, tmp_path, *, combined=False, dry_run=False):
     request = _workspace(repository)
     _write_record(repository, _declaration([request], combined=combined))

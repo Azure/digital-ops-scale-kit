@@ -12,7 +12,10 @@ Configured values come from the environment, never the command line:
 `MASK_RESOURCE_GROUPS` lists group names separated by commas, `MASK_VALUES`
 lists other names the same way, such as the Arc cluster name, `SITE_OVERRIDES`
 holds the override JSON, whose Site names and string values are masked, and
-`INTEGRATION_SELECTOR` holds the Site selector.
+`INTEGRATION_SELECTOR` holds the Site selector. `MASK_VALUES_FILE` names a file
+of more values, one a line, that the tests add as they read private names, such
+as a storage account's. The stream also masks each value added to it while it
+runs, from the next line it reads.
 
 Guaranteed: configured values are masked in their plain form under full Unicode
 case folding, so `ß` matches `SS` and the ligature `ﬁ` matches `fi`. GUIDs
@@ -202,8 +205,25 @@ def configured(environ=os.environ) -> tuple[list[str], list[str]]:
     # A selector that matches no Site appears in the fixture error.
     strings.add(environ.get("INTEGRATION_SELECTOR", "").strip())
     strings.update(re.split(r"[\s,]+", environ.get("MASK_VALUES", "")))
+    strings.update(_file_values(environ))
     strings.update(line.strip() for value in list(strings) for line in value.splitlines())
     return groups, sorted(strings)
+
+
+def _values_file(environ=os.environ) -> Path | None:
+    name = environ.get("MASK_VALUES_FILE", "")
+    return Path(name) if name.strip() else None
+
+
+def _file_values(environ=os.environ) -> list[str]:
+    """The values in the file that `MASK_VALUES_FILE` names. A file not written yet holds none."""
+    path = _values_file(environ)
+    if path is None:
+        return []
+    try:
+        return [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
+    except FileNotFoundError:
+        return []
 
 
 class Masker:
@@ -216,12 +236,22 @@ class Masker:
         # names its configured group, so a match carries that group to its placeholder.
         forms = {form: name for name in groups for form in _forms(name)}
         self.group_keys = {form.casefold(): name.casefold() for form, name in forms.items()}
-        values = {form for value in secrets for form in _forms(value)}
+        self.secrets: set[str] = set()
         # Exact matching finds what simple case folding equates, as before. Folded matching adds what only
         # full case folding equates, such as `ß` and `SS`. Both sets of matches are kept.
-        self.exact = ((_literals(values, ignore_case=True), "secret"), (_literals(forms, ignore_case=True), "group"))
-        self.folded = ((_literals({value.casefold() for value in values}, ignore_case=False), "secret"),
-                       (_literals(self.group_keys, ignore_case=False), "group"))
+        self.exact = ((None, "secret"), (_literals(forms, ignore_case=True), "group"))
+        self.folded = ((None, "secret"), (_literals(self.group_keys, ignore_case=False), "group"))
+        self.add(secrets)
+
+    def add(self, secrets) -> None:
+        """Mask more configured values from the next text on, keeping each placeholder number given so far."""
+        added = {form for value in secrets for form in _forms(value)} - self.secrets
+        if not added:
+            return
+        self.secrets |= added
+        self.exact = ((_literals(self.secrets, ignore_case=True), "secret"), self.exact[1])
+        self.folded = ((_literals({value.casefold() for value in self.secrets}, ignore_case=False), "secret"),
+                       self.folded[1])
 
     def _key(self, kind: str, folded: str) -> str:
         """The configured group that a group match names, found from the folded text it matched."""
@@ -283,8 +313,26 @@ class Masker:
         return WORKFLOW_COMMANDS.sub(r"\1 ", AGENT_COMMANDS.sub(r"\1 [", text))
 
 
-def mask_stream(source, target, mask: Masker) -> None:
+def mask_stream(source, target, mask: Masker, values: Path | None = None) -> None:
+    """Mask each line, first adding the values that the values file gained since the last line.
+
+    A value is written to the file before any output that can hold it, so the
+    line that holds it is masked. A partial last line waits for its newline.
+    """
+    read, pending = 0, b""
     for line in iter(source.readline, ""):
+        if values is not None:
+            try:
+                size = values.stat().st_size
+            except FileNotFoundError:
+                size = read
+            if size > read:
+                with values.open("rb") as handle:
+                    handle.seek(read)
+                    pending += handle.read(size - read)
+                read = size
+                *complete, pending = pending.split(b"\n")
+                mask.add(item.decode("utf-8", errors="replace").strip() for item in complete)
         target.write(mask(line))
         target.flush()
 
@@ -340,7 +388,7 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.mode == "stream":
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
-        mask_stream(sys.stdin, sys.stdout, mask)
+        mask_stream(sys.stdin, sys.stdout, mask, _values_file())
         return 0
     if not source.exists():
         print(f"The JUnit report {source.name} does not exist, so nothing was published.")

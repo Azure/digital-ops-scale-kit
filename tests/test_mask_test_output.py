@@ -10,6 +10,7 @@ import sys
 import time
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote, quote_plus
 
 import pytest
@@ -58,6 +59,7 @@ def test_published_output_masks_every_channel_and_keeps_the_difference(tmp_path,
         [
             sys.executable, "-m", "pytest", *options, "--tb=long", "-p", "no:cacheprovider",
             "--continue-on-collection-errors", "-o", "junit_logging=all", f"--junitxml={report}",
+            f"--basetemp={tmp_path / 'basetemp'}",
         ],
         cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=120, check=False,
     )
@@ -250,6 +252,54 @@ def test_a_configuration_failure_publishes_nothing_and_removes_an_earlier_report
     stream = subprocess.run([sys.executable, str(SCRIPT), "stream"], input=f"tenant {TENANT}\n", env=environment,
                             capture_output=True, text=True, timeout=60, check=False)
     assert stream.returncode == 1 and stream.stdout == "" and TENANT not in stream.stderr
+
+
+def test_values_that_the_tests_add_to_the_values_file_are_masked_in_the_report_and_the_log(tmp_path):
+    """The live role tests learn private names, such as a storage account's, only as they run, and add each to
+    the file that MASK_VALUES_FILE names before any output that can hold it."""
+    values = tmp_path / "mask-values"
+    values.write_text("plantedaccount\n", encoding="utf-8")
+    environment = {**os.environ, "MASK_VALUES_FILE": str(values)}
+    raw, published = tmp_path / "raw.xml", tmp_path / "published.xml"
+    raw.write_text("<testcase name='storageAccounts/plantedaccount'/>", encoding="utf-8")
+    subprocess.run([sys.executable, str(SCRIPT), "junit", str(raw), str(published)], env=environment,
+                   timeout=60, check=True)
+    log = subprocess.run([sys.executable, str(SCRIPT), "stream"], input="account plantedaccount\n", env=environment,
+                         capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout
+    for output in (_text(published), log):
+        assert "plantedaccount" not in output and "<secret>" in output
+
+
+def test_the_stream_masks_a_value_from_the_line_after_it_is_added(tmp_path):
+    module, _ = _masker()
+    values = tmp_path / "mask-values"
+
+    class Source:
+        """Adds a value to the file once the first line is read, as a test reads a name after a deployment."""
+
+        def __init__(self):
+            self.lines = [f"before {TENANT}\n", "account latevault\n", f"after {TENANT} latevault\n", ""]
+
+        def readline(self):
+            if len(self.lines) == 3:
+                with values.open("a", encoding="utf-8") as handle:
+                    handle.write("latevault\npartial")
+            return self.lines.pop(0)
+
+    log, mask = io.StringIO(), module.Masker()
+    module.mask_stream(Source(), log, mask, values)
+    assert log.getvalue().splitlines() == ["before <guid-1>", "account <secret>", "after <guid-1> <secret>"]
+    # A line without its newline yet is not a value.
+    assert "latevault" in mask.secrets and "partial" not in mask.secrets
+
+
+def test_an_unreadable_values_file_publishes_nothing(tmp_path):
+    raw, published = tmp_path / "raw.xml", tmp_path / "published.xml"
+    raw.write_text(f"<testcase name='{TENANT}'/>", encoding="utf-8")
+    environment = {**os.environ, "MASK_VALUES_FILE": str(tmp_path)}
+    result = subprocess.run([sys.executable, str(SCRIPT), "junit", str(raw), str(published)], env=environment,
+                            capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 1 and "nothing was published" in result.stderr and not published.exists()
 
 
 # Adversarial cases for the masker. Each case must not leave any listed value, compared without case, in
@@ -468,6 +518,8 @@ MATRIX_VALUES = {
                  ["qx3ovrA", "zz9ovrB"]),
     "selector": ("name=qx3selA.site,environment=e2e/x:zz9selB", ["qx3selA", "zz9selB"]),
     "guid": ("0b5D4c1E-2F3a-4B6c-8d9E-0f1A2b3C4d5E", ["0b5D4c1E", "0f1A2b3C4d5E"]),
+    # A line of the values file is one value, spaces and commas included.
+    "values-file": ("qx3vfaA-st\u00f6r age,acc'\u00df\"(4)+x\\\x7fzz9vfaB", ["qx3vfaA", "zz9vfaB"]),
 }
 MATRIX_ENVIRONMENT = {
     "MASK_RESOURCE_GROUPS": MATRIX_VALUES["group"][0],
@@ -475,6 +527,13 @@ MATRIX_ENVIRONMENT = {
     "SITE_OVERRIDES": json.dumps({"qkey": {"value": MATRIX_VALUES["override"][0]}}),
     "INTEGRATION_SELECTOR": MATRIX_VALUES["selector"][0],
 }
+
+
+def _matrix_environment(tmp_path) -> dict:
+    """The matrix values as the workflows configure them, with the values file written as the live tests write it."""
+    values = tmp_path / "mask-values"
+    values.write_text(MATRIX_VALUES["values-file"][0] + "\n", encoding="utf-8")
+    return {**MATRIX_ENVIRONMENT, "MASK_VALUES_FILE": str(values)}
 
 
 def _inside(encoded: str) -> str:
@@ -508,7 +567,31 @@ def test_encoded_group_names_share_the_placeholder_of_the_plain_name(encoder, ca
 def test_configured_values_are_masked_in_each_guaranteed_encoding(tmp_path, kind, encoder, case):
     value, markers = MATRIX_VALUES[kind]
     encoded = CASES[case](ENCODERS[encoder], value)
-    _assert_masked(tmp_path, MATRIX_ENVIRONMENT, _inside(encoded), [*markers, encoded], [])
+    _assert_masked(tmp_path, _matrix_environment(tmp_path), _inside(encoded), [*markers, encoded], [])
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+@pytest.mark.parametrize("encoder", sorted(ENCODERS))
+def test_a_value_the_values_file_gains_while_streaming_is_masked_in_each_guaranteed_encoding(tmp_path, encoder, case):
+    """A live role test adds a name to the values file as it runs, and the stream masks it from the next line on,
+    in every form that it masks a configured value in."""
+    module, _ = _masker()
+    value, markers = MATRIX_VALUES["values-file"]
+    values = tmp_path / "mask-values"
+    values.write_text("", encoding="utf-8")
+    encoded = CASES[case](ENCODERS[encoder], value)
+    lines = ["first\n", _inside(encoded), ""]
+
+    def readline():
+        if len(lines) == 2:
+            with values.open("a", encoding="utf-8") as handle:
+                handle.write(value + "\n")
+        return lines.pop(0)
+
+    log = io.StringIO()
+    module.mask_stream(SimpleNamespace(readline=readline), log, module.Masker(*module.configured({})), values)
+    for hidden in (*markers, encoded):
+        assert hidden.casefold() not in log.getvalue().casefold()
 
 
 # In plain form, values match under full case folding, also partly expanded.
@@ -526,7 +609,8 @@ def test_plain_values_match_under_full_case_folding(tmp_path, kind, variant):
     value, markers = MATRIX_VALUES[kind]
     written = FOLDED[variant](value)
     # The placeholder replaces exactly the value, so the text on either side stays whole.
-    _assert_masked(tmp_path, MATRIX_ENVIRONMENT, _inside(written), [*markers, written], ["before <", "> after"])
+    _assert_masked(tmp_path, _matrix_environment(tmp_path), _inside(written), [*markers, written],
+                   ["before <", "> after"])
 
 
 def test_a_group_keeps_its_placeholder_where_a_fold_maps_back_to_a_wider_character():
@@ -553,7 +637,8 @@ def test_configured_values_are_masked_whole_where_a_credential_starts_inside_the
     # A bearer token can start at the value and end inside it, and neither may split the other.
     value, markers = MATRIX_VALUES[kind]
     encoded = ENCODERS[encoder](value)
-    _assert_masked(tmp_path, MATRIX_ENVIRONMENT, _inside("bearer " + encoded), [*markers, encoded], ["before bearer "])
+    _assert_masked(tmp_path, _matrix_environment(tmp_path), _inside("bearer " + encoded), [*markers, encoded],
+                   ["before bearer "])
 
 
 # Common credential formats, masked best effort in plain, URL encoded and JSON escaped forms.
@@ -626,7 +711,8 @@ SCHEMA_ATTRIBUTES = ("tests", "failures", "errors", "skipped", "time", "timestam
 def test_a_numeric_configured_value_keeps_the_report_valid(tmp_path):
     (tmp_path / "test_numbers.py").write_text("def test_1():\n    assert 1 == 2\n", encoding="utf-8")
     raw, published = tmp_path / "raw.xml", tmp_path / "published.xml"
-    subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", f"--junitxml={raw}"], cwd=tmp_path,
+    subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", f"--junitxml={raw}",
+                    f"--basetemp={tmp_path / 'basetemp'}"], cwd=tmp_path,
                    capture_output=True, timeout=120, check=False)
     environment = {**os.environ, "MASK_VALUES": "1"}
     subprocess.run([sys.executable, str(SCRIPT), "junit", str(raw), str(published)], env=environment, timeout=60,
@@ -679,13 +765,19 @@ SECRET_INPUTS = {
                                 "secrets.E2E_SITE_RESOURCE_GROUPS, secrets.E2E_FLEET_RESOURCE_GROUPS, steps.names.outputs.rg) }}",
         # The cluster name can be an operator input, and a failed check can print an ID that contains it.
         "MASK_VALUES": "${{ steps.names.outputs.cluster }}",
+        # The live role tests add each private name they read, so the log and the report hide it.
+        "MASK_VALUES_FILE": "${{ runner.temp }}/e2e-mask-values",
         # A fixture error can carry the selector into the report.
         "INTEGRATION_SELECTOR": "name=${{ steps.names.outputs.site_name }}",
     },
-    "integration-test.yaml": {"SITE_OVERRIDES": "${{ secrets.SITE_OVERRIDES }}"},
+    "integration-test.yaml": {
+        "SITE_OVERRIDES": "${{ secrets.SITE_OVERRIDES }}",
+        # The live role tests run here too, and add each private name they read.
+        "MASK_VALUES_FILE": "${{ runner.temp }}/integration-mask-values",
+    },
 }
 RAW_REPORTS = "$RUNNER_TEMP/test-reports/"
-MASKED_ENV = ("MASK_RESOURCE_GROUPS", "MASK_VALUES", "SITE_OVERRIDES", "INTEGRATION_SELECTOR")
+MASKED_ENV = ("MASK_RESOURCE_GROUPS", "MASK_VALUES", "MASK_VALUES_FILE", "SITE_OVERRIDES", "INTEGRATION_SELECTOR")
 
 
 @pytest.mark.parametrize("name", sorted(SECRET_INPUTS))

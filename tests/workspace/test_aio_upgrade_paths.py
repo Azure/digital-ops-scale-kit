@@ -20,6 +20,8 @@ from tests.integration.helpers.extension_settings import (
     derived_aio_settings,
     release_and_site_settings,
 )
+from tests.workspace.bicep_snapshot_helpers import _bicep as _bicep
+from tests.workspace.bicep_snapshot_helpers import _snapshot, _snapshot_document
 from tests.workspace.conftest import WORKSPACE_PATH, az_path
 
 UPGRADE = Path("templates") / "aio" / "upgrade"
@@ -200,38 +202,6 @@ def _expected(rows: dict, source: str, source_train: str, name: str) -> tuple[st
     fewest = min((hops[key] for key in firsts), default=None)
     return "refused", max((key for key in firsts if hops[key] == fewest),
                           key=lambda key: _version_key(rows[key]["version"]), default="")
-
-
-def _bicep(value) -> str:
-    """Write a JSON value as a Bicep literal."""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, str):
-        return "'" + value.replace("\\", "\\\\").replace("'", "\\'").replace("${", "\\${") + "'"
-    if isinstance(value, list):
-        return "[" + ", ".join(_bicep(item) for item in value) + "]"
-    assert isinstance(value, dict), value
-    return "{" + ", ".join(f"{_bicep(key)}: {_bicep(item)}" for key, item in value.items()) + "}"
-
-
-def _snapshot(folder: Path, name: str, template: str, parameters: dict) -> subprocess.CompletedProcess:
-    lines = [f"using '{template}'"]
-    lines += [f"param {key} = {_bicep(value)}" for key, value in parameters.items()]
-    (folder / f"{name}.bicepparam").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return subprocess.run(
-        [az_path(), "bicep", "snapshot", "--file", str(folder / f"{name}.bicepparam")],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, cwd=folder,
-    )
-
-
-def _snapshot_document(folder: Path, name: str, template: str, parameters: dict) -> dict:
-    result = _snapshot(folder, name, template, parameters)
-    assert result.returncode == 0, result.stderr
-    return json.loads((folder / f"{name}.snapshot.json").read_text(encoding="utf-8"))
 
 
 @pytest.fixture(scope="module")

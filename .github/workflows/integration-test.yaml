@@ -110,6 +110,9 @@ jobs:
       - name: Run integration tests
         env:
           SITE_OVERRIDES: ${{ secrets.SITE_OVERRIDES }}
+          # The live role tests add each private name they read, such as the storage account's, so both maskers
+          # hide it.
+          MASK_VALUES_FILE: ${{ runner.temp }}/integration-mask-values
           INTEGRATION_SKIP_CLEANUP: ${{ inputs.skip-cleanup }}
           PYTEST_ARGS: ${{ steps.scope.outputs.pytest_args }}
         run: |
@@ -125,6 +128,7 @@ jobs:
         env:
           REPORT: integration-results.xml
           SITE_OVERRIDES: ${{ secrets.SITE_OVERRIDES }}
+          MASK_VALUES_FILE: ${{ runner.temp }}/integration-mask-values
         run: python3 -I -S -B scripts/mask-test-output.py junit "$RUNNER_TEMP/test-reports/$REPORT" "$REPORT"
 
       # Only a report that its masking step published is uploaded, whatever the test result.

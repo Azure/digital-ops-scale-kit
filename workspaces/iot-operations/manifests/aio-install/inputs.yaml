@@ -89,11 +89,27 @@ inputs:
     description: Install the cert-manager Arc extension.
     sitePath: properties.deployOptions.enableCertManager
     default: true
-  - name: skipSchemaRegistryRoleAssignment
+  - name: skipAllRoleAssignments
     type: boolean
-    description: Assign no schema registry role. Set true only when the AIO extension identity already has Azure Device Registry Administrator, or an equivalent role, on the schema registry.
-    sitePath: parameters.skipSchemaRegistryRoleAssignment
-    default: false
+    required: false
+    description: Create none of the role assignments in this workspace's Manifests and samples. Set true when the deployment identity cannot create role assignments. An administrator grants each role afterwards, as Deploy without role assignment rights in the CI/CD setup guide lists.
+    sitePath: parameters.skipAllRoleAssignments
+  - name: skipSchemaRegistryStorageRoleAssignments
+    type: boolean
+    required: false
+    description: Assign the schema registry no role on its storage container. Set true only when the registry identity already has Storage Blob Data Contributor, or an equivalent role, on the container.
+    sitePath: parameters.skipSchemaRegistryStorageRoleAssignments
+  - name: skipAioSchemaRegistryRoleAssignments
+    type: boolean
+    required: false
+    description: Assign the AIO extension no role on the schema registry. Set true only when its identity already has Azure Device Registry Administrator, or an equivalent role, on the schema registry.
+    sitePath: parameters.skipAioSchemaRegistryRoleAssignments
+  - name: skipSecretSyncKeyVaultRoleAssignments
+    type: boolean
+    required: false
+    when: {input: enableSecretSync, equals: true}
+    description: Assign the Secret Sync identity no Key Vault role. Set true only when it already has Key Vault Secrets User and Key Vault Reader, or equivalent roles, on the vault.
+    sitePath: parameters.skipSecretSyncKeyVaultRoleAssignments
   - name: brokerMemoryProfile
     type: string
     description: AIO broker memory profile. Review cluster capacity before selecting another profile.

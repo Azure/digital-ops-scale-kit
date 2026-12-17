@@ -91,12 +91,18 @@ roles the chosen operation writes:
   resource group also needs permission to deploy in that resource group.
 
 Mention this once, with a link to
-[Assign Azure roles](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/ci-cd-setup.md#3-assign-azure-roles),
-which lists the roles and the condition. With v1.0.0b7, also say that its
-`aio-install` assigns Contributor to the AIO extension on the schema
-registry instead of Azure Device Registry Administrator, so the condition
-allows Contributor's ID in its place. Site Ops does not check these roles
-before the deployment starts.
+[Assign Azure roles](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/ci-cd-setup.md#assign-azure-roles),
+which lists the roles and the condition. With v1.0.0b8 and later, a user
+whose identity cannot assign roles can add
+`--input skipAllRoleAssignments=true` and have an administrator grant the
+roles, as
+[deploy without role assignment rights](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/ci-cd-setup.md#deploy-without-role-assignment-rights)
+shows. With v1.0.0b7, also say that its `aio-install` assigns Contributor
+to the AIO extension on the schema registry instead of Azure Device
+Registry Administrator, so the condition allows Contributor's ID in its
+place, and that it can skip only the Key Vault grants, with
+`skipRoleAssignments`. Site Ops does not check these roles before the
+deployment starts.
 
 ## 3. Choose an approved source and release
 
@@ -278,14 +284,39 @@ operation counts from the plan output. For `aio-install`, the AIO release is
 the `aioRelease` input or its default from step 3, and Secret Sync is
 enabled when the plan marks the `secretsync` step with `+`. For
 `secretsync`, AIO keeps the release it already runs, so report it as
-unchanged.
+unchanged. List the lines under the Site's
+`Settings changed from their defaults:` under `Settings changed`, and every
+warning under the plan's `Diagnostics:` under `Warnings`, including one that
+starts `Warning (N Sites):` and any lines that continue it. Leave out a line
+that would say `none`.
+
+Each role grant belongs to one step, and a skip leaves out only its own
+grants. Report each grant whose step the plan marks with `+` as written, or
+as skipped when one of its settings is `true` under
+`Settings changed from their defaults:`:
+
+| Step | Grant | Settings that skip it |
+|---|---|---|
+| `schema-registry` | Storage Blob Data Contributor, to the schema registry on its storage container | `skipSchemaRegistryStorageRoleAssignments`, `skipAllRoleAssignments` |
+| `schema-registry-role` | Azure Device Registry Administrator, to the AIO extension on the schema registry | `skipAioSchemaRegistryRoleAssignments`, `skipAllRoleAssignments` |
+| `secretsync` | Key Vault Secrets User and Key Vault Reader, to the Secret Sync managed identity on the Key Vault | `skipSecretSyncKeyVaultRoleAssignments`, `skipAllRoleAssignments` |
 
 ```text
 Source: <source> @ <release>
 Site: <Site name> in resource group <resource group>, region <region>
 AIO release: <the release to install, or unchanged>    Secret Sync: <enabled or disabled>
+Role assignments: <each grant above that runs, as written or skipped (<setting>)>
+Settings changed: <each line under Settings changed from their defaults>
+Warnings: <each warning under Diagnostics>
 Operations: <the Operations line from the plan>
 ```
+
+The plan marks a step with `+` when it runs, not when it writes a role
+assignment. `schema-registry-role` still shows `+` when its grant is
+skipped, and then writes no role assignment. A storage or Key Vault skip
+does not skip it, so it still writes Azure Device Registry Administrator.
+When any grant is skipped, add that an administrator checks and supplies the
+skipped grants after the deployment.
 
 End your reply with this line, in plain text:
 "Reply deploy to run this plan."
@@ -320,8 +351,23 @@ confirmation.
 ## 8. Report the outcome
 
 Summarize the result line and any failed operation. A successful result
-means the deployment operations completed, not that AIO is healthy. Offer
-the AIO health check, which needs a kubeconfig context for the cluster:
+means the deployment operations completed, not that AIO is healthy.
+
+When the confirmed plan skipped a grant, Site Ops did not write it, and AIO
+health, schema writes and Secret Sync need it. A skip also leaves an
+existing grant in place, so the role may already be granted. Before any
+health check, tell the user which grants were skipped, from the plan
+summary, and that an administrator checks each one at its scope and grants
+whichever is missing. For the Key Vault, that means both Key Vault Secrets
+User and Key Vault Reader. Point them to
+[deploy without role assignment rights](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/ci-cd-setup.md#deploy-without-role-assignment-rights),
+which lists each role with the commands that find its principal and scope
+and confirm the grants. A new grant can take several minutes to take effect.
+Do not assign the roles yourself. Offer the health check after the user says
+the grants are in place.
+
+Offer the AIO health check, which needs a kubeconfig context for the
+cluster:
 
 ```text
 az iot ops check --context "<kubeconfig-context>"
@@ -330,10 +376,10 @@ az iot ops check --context "<kubeconfig-context>"
 For Secret Sync, a successful deployment does not prove that a secret
 reached the cluster. See the
 [Secret Sync reference](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/secret-sync.md)
-for functional checks. Site Ops grants vault roles only to the Secret Sync
-managed identity. Tell the user that adding or viewing the vault's secrets
-in the operations experience or the Azure portal needs a Key Vault data role
-for their own account, and point them to
+for functional checks. Unless the Site skipped them, Site Ops grants vault
+roles only to the Secret Sync managed identity. Tell the user that adding or
+viewing the vault's secrets in the operations experience or the Azure portal
+needs a Key Vault data role for their own account, and point them to
 [vault access](https://github.com/Azure/digital-ops-scale-kit/blob/main/docs/secret-sync.md#give-your-account-access-to-the-vault).
 Do not assign the role yourself. If a step failed, use the
 troubleshoot-siteops skill.

@@ -57,6 +57,8 @@ from siteops.manifest_selection import is_explicit_manifest_path, select_manifes
 from siteops.runtime import cleanup_location, describe_cleanup_error
 from siteops.workspace_compatibility import (
     COMPILED_TEMPLATE_FEATURE,
+    CONTENT_INTERFACE_FEATURE,
+    CONTENT_INTERFACE_PATH,
     SUPPORTED_FEATURES,
     require_engine_version,
     unsupported_features,
@@ -301,6 +303,19 @@ def check_configuration_filename(path: str) -> None:
         raise ArtifactError("Bicep configuration files must use the canonical filename bicepconfig.json.")
 
 
+def is_content_interface_path(relative: str) -> bool:
+    """Whether a path relative to the workspace is the content interface.
+
+    A path that differs from the canonical one only in case is refused, so a
+    file system that ignores case cannot read a document the package omits.
+    """
+    if relative.casefold() != CONTENT_INTERFACE_PATH:
+        return False
+    if relative != CONTENT_INTERFACE_PATH:
+        raise ArtifactError(f"The content interface must use the canonical path {CONTENT_INTERFACE_PATH}.")
+    return True
+
+
 def _package_dependencies(value: Any) -> PackageDependencyIdentity:
     row = _object(value, {"coverage", "templateHashes"})
     try:
@@ -469,11 +484,15 @@ class WorkspacePackage:
             raise ArtifactError("The package file inventory exceeds its limits or is empty.")
         files = []
         total = 0
+        carries_interface = False
         for value in entries:
             row = _object(value, {"path", "sha256", "size"})
             path = relative_artifact_path(row["path"])
             if workspace_root == "." or path.startswith(workspace_root + "/"):
                 check_configuration_filename(path)
+                carries_interface |= is_content_interface_path(
+                    path if workspace_root == "." else path[len(workspace_root) + 1:]
+                )
             if path == PACKAGE_NAME:
                 raise ArtifactError("The package metadata cannot include itself in its payload.")
             size = row["size"]
@@ -483,6 +502,10 @@ class WorkspacePackage:
             if total > MAX_TOTAL_BYTES:
                 raise ArtifactError("The package payload exceeds its total byte limit.")
             files.append(PayloadFile(path, _digest(row["sha256"]), size))
+        if carries_interface and CONTENT_INTERFACE_FEATURE not in required_features:
+            raise ArtifactError(
+                f"A package that carries a content interface must require {CONTENT_INTERFACE_FEATURE}."
+            )
         path_inventory([PACKAGE_NAME, *(entry.path for entry in files)], limit=MAX_NODES)
         ordered = tuple(sorted(files, key=lambda entry: entry.path))
         expected_tree = _digest(tree["digest"])

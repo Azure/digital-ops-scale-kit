@@ -21,7 +21,7 @@ The enablement template (`enable-secretsync.bicep`) creates:
 
 - Existing Azure IoT Operations instance
 - Connected cluster with **OIDC issuer** and **workload identity** enabled
-- Contributor on the deployment resource group, plus permission to create role assignments at the Key Vault scope, such as Role Based Access Control Administrator with the condition in [CI/CD setup](ci-cd-setup.md#3-assign-azure-roles). A vault in another resource group also needs Contributor on that resource group, because the role assignments deploy there. Set `skipRoleAssignments: true` only when the Secret Sync managed identity already has the required Key Vault roles.
+- Contributor on the deployment resource group, plus permission to create role assignments at the Key Vault scope, such as Role Based Access Control Administrator with the condition in [CI/CD setup](ci-cd-setup.md#assign-azure-roles). A vault in another resource group also needs Contributor on that resource group, because the role assignments deploy there. Set `skipSecretSyncKeyVaultRoleAssignments: true` only when the Secret Sync managed identity already has the required Key Vault roles, or `skipAllRoleAssignments: true` when the deployment identity cannot assign roles, and list `aio.role-assignment-control/v1` in the Site's `requiredFeatures`. See [deploy without role assignment rights](ci-cd-setup.md#deploy-without-role-assignment-rights). `skipRoleAssignments` is the earlier name of `skipSecretSyncKeyVaultRoleAssignments` and still works.
 
 ## How it works
 
@@ -399,7 +399,7 @@ The `secretsync` step outputs the identity's resource ID as `managedIdentityReso
 
 ### Role assignment conflicts
 
-Role assignments use deterministic names via `guid(keyVault.id, principalId, roleId)`, so rerunning assignments created by this template is idempotent. Assignments created elsewhere are not necessarily reused. Set `skipRoleAssignments: true` when the required grants are already configured.
+Role assignments use deterministic names via `guid(keyVault.id, principalId, roleId)`, so rerunning assignments created by this template is idempotent. Assignments created elsewhere are not necessarily reused, and an assignment of the same role to the same identity under another name fails with `RoleAssignmentExists`. Set `skipSecretSyncKeyVaultRoleAssignments: true`, with `aio.role-assignment-control/v1` in the Site's `requiredFeatures`, when the required grants are already configured.
 
 ### Key Vault RBAC not enabled
 

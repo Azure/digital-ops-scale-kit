@@ -65,7 +65,7 @@ cached storage or removes a selected entry.
 | `manifests/` | Core operations | Named directories with a manifest and operator guide, plus shared `_partials/` |
 | `parameters/` | Defaults and step bindings | Shared inputs, output chaining and release pins |
 | `resource-sets/` | Reusable workload intent | Device, asset and dataflow definitions that Sites select |
-| `contracts/` | How governed collections compose | Resource identity, reference, and provider seed rules |
+| `contracts/` | How governed collections compose, and what the content provides to Sites | Resource identity, reference, and provider seed rules, and the [content interface](content-interface.md) |
 | `templates/` | How provider resources or operations work | Bicep templates that steps deploy, modules, and content delivered to hosts |
 | `samples/` | Worked deployments | Complete sample manifests and compositions with their own prerequisites |
 

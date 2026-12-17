@@ -1,0 +1,14 @@
+{
+  "workspace": "workspaces/iot-operations",
+  "features": {
+    "aio.role-assignment-control/v1": {
+      "release": "v1.0.0b8",
+      "sitePaths": {
+        "parameters.skipAllRoleAssignments": false,
+        "parameters.skipSchemaRegistryStorageRoleAssignments": false,
+        "parameters.skipAioSchemaRegistryRoleAssignments": false,
+        "parameters.skipSecretSyncKeyVaultRoleAssignments": false
+      }
+    }
+  }
+}
