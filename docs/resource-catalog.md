@@ -188,7 +188,9 @@ parameters:
 
 The object form names which composed collections the source may contribute.
 Attach governed resource definitions at manifest level. Site and step parameter
-tiers cannot replace composed collections.
+tiers cannot replace composed collections. A composed collection keeps one name,
+so a Manifest whose contract governs a parameter that the content interface
+renames, under either name, is refused with `composition.invalid`.
 
 Secret Sync predates this mechanism and remains a directly attached
 declaration. See [secret-sync.md](secret-sync.md).

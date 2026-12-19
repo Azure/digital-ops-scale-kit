@@ -179,9 +179,11 @@ need. A Site that sets a setting to the value it has when left out, such as
 
 ## content.site-path-conflict
 
-One Site file sets a setting under both its old and its new name, which is
-refused even when the values are equal. Local output names the file. Keep the
-new name and remove the old one in that file. See
+One Site file, or one manifest or step parameter file, sets a setting under
+both its old and its new name, which is refused even when the values are
+equal. A parameter file is also refused when its names, once they resolve for
+a Site, give it both names. Local output names the file, and the Site in that
+case. Keep the new name and remove the old one in that file. See
 [renamed settings](content-interface.md#renamed-settings).
 
 ## content.site-path-templated
@@ -195,8 +197,8 @@ feature, or a renamed one. Local output names the file and the parameter.
 Write that parameter name without a template. A template in a name nested
 outside those mappings still works, such as one under `siteRoles` with the
 shipped AIO content. The same code refuses a key above a nested renamed
-setting set to a template, such as `oldBox: "{{ site.properties.box }}"` for
-`parameters.oldBox.val`, since the rename cannot carry a value that resolves
+setting set to a template, such as `oldBox: "{{ site.labels.box }}"` for
+`properties.oldBox.val`, since the rename cannot carry a value that resolves
 only at deployment. Write that mapping without a template. See
 [templates in a parameter name](site-configuration.md#templates-in-a-parameter-name).
 
@@ -205,13 +207,14 @@ only at deployment. Write that mapping without a template. See
 A Site, or a file it merges, holds more than 100,000 values, counting each
 use of a YAML alias, or a mapping or list that contains itself. Site Ops
 reads each Site file in bounded memory and time as it loads, before it
-merges the file with its parents and overlays or lists its values, so the
-Site fails to load. A command that loads every Site, such as one that
-selects Sites by label with `-l`, also reports it when the Site is not selected.
+merges the file with its parents and overlays or lists its values, and
+checks the Site that the files merge into the same way, so the Site fails
+to load. A command that loads every Site, such as one that selects Sites by
+label with `-l`, also reports it when the Site is not selected.
 Validation refuses a Site built in Python past the limit the same way.
-Local output names the file, or the Site when it has no file. Write repeated
-values with fewer YAML aliases, and remove any alias that refers back to the
-value that holds it.
+Local output names the file, the files that the Site merges, or the Site
+when it has no file. Write repeated values with fewer YAML aliases, and
+remove any alias that refers back to the value that holds it.
 
 ## content.step-type-unsupported
 
@@ -264,6 +267,23 @@ the Site file in the command log on stderr. A file
 that sets both names is refused with
 [`content.site-path-conflict`](#contentsite-path-conflict).
 
+## deprecation.parameter-path-renamed
+
+A manifest or step parameter file sets a parameter under a name that the
+selected content has renamed. The old name still works and keeps its meaning:
+Site Ops carries the value under the new name before the parameter tiers
+merge, so the documented precedence holds whichever name each file uses. Each
+parameter file warns once for each renamed parameter it sets, as written or
+once its names resolve for a Site, on `validate`, `plan` and `deploy`.
+Content from before the rename reads only the old name, so once every
+pipeline that reads the file that the local output names uses content with
+the new name, use the new name in that file. A parameter file carries no
+`requiredFeatures`, so the advice names none. Run `validate` locally, with
+the options that chose the content and Sites, to see the parameter file in
+the command log on stderr. A file that sets both names is refused with
+[`content.site-path-conflict`](#contentsite-path-conflict), and then does not
+also warn.
+
 ## warning.manifest-site-repeated
 
 Remove the repeated name from the Manifest's `sites` list. Site Ops deploys each
@@ -274,11 +294,17 @@ command log on stderr.
 
 A Site sets a key that misspells a setting that the selected content declares
 in its [content interface](content-interface.md): a different case, a trailing
-`s`, or typing errors that keep every word of the name, at most one in a word
-of 4 to 7 letters, two in a longer word, and only a swap of two letters in a
-3 letter word. A key that leaves out, adds or rewords a word, or changes a
-number, does not warn, since it can mean another setting, so check that the
-plan lists each setting you set under `Settings changed from their defaults:`.
+`s` after two letters on a setting of 3 characters or more, or typing errors in
+letters that keep every word of the name, at most one in a word of 4 to 7
+letters, two in a longer word, and only a swap of two letters in a 3 letter
+word. The edits keep every number and punctuation mark and never edit a
+version that the setting's name holds, such as `v2`. A letter that the key
+attaches to a number is edited like any other, so `registerV7` can warn for
+`registerx7`. A key that leaves out, adds or rewords a word, or changes two
+letters together at the start or end of a word other than by swapping them,
+such as `un` in `uninstall`, does not warn, since it can
+mean another setting, so check that the plan lists each setting you set under
+`Settings changed from their defaults:`.
 When two to four settings are equally close, the warning names them all. A misspelled setting
 is ignored, so correct the name. `plan` and `deploy` check once templates
 compile, and warn once for each Site and key. A top level parameter warns

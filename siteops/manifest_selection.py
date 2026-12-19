@@ -40,7 +40,7 @@ def nearest_manifest(selection: str, candidates: Iterable[tuple[str, str]]) -> t
     """Return the one manifest name that a selection misspells, with its canonical path, if any.
 
     A misspelling keeps every word, as `siteops.name_matching` defines, so `widget-uninstall` is not
-    offered `widget-install`. Equally close names suggest none.
+    offered `widget-install`, nor `widget-install` `widget-uninstall`. Equally close names suggest none.
     """
     paths: dict[str, str] = {}
     for name, path in candidates:

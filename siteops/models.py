@@ -1300,18 +1300,25 @@ class Site:
 
         Raises:
             ValueError: If file is empty, invalid, or missing required fields
+            ContentError: `content.site-too-large`, when the file holds more
+                than 100,000 values, counting each use of a YAML alias, or a
+                value that contains itself, as a configured Site file does.
 
         Note:
             This is a low-level loader. It does NOT apply `inherits:` chains
             or overlays from `sites.local/` / extras dirs. Use
             `Orchestrator.load_site(name)` for fully-resolved sites.
         """
+        # Imported here, since admission reads this module's Site model.
+        from siteops.site_admission import bounded_site_value
+
         with open(path, "r", encoding="utf-8") as f:
             data = yamlio.load(f)
 
         if not data:
             raise ValueError(f"Empty or invalid YAML file: {path}")
 
+        data = bounded_site_value(data, str(path), path)
         _validate_resource(data, "Site", path)
         return cls.from_data(data, source=path, default_name=path.stem)
 

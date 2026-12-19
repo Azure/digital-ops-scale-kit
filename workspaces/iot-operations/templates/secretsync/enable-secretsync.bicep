@@ -155,8 +155,9 @@ var resolvedSpcName = !empty(spcName)
 
 var fedCredName = 'fc-${uniqueString(connectedClusterName, customLocationName, aioInstanceName)}'
 
-// Site Ops passes a Site's old name under the new one, so both names arrive only
-// from another source, such as a step parameter file. They must then agree. The
+// Site Ops passes the old name under the new one from each Site and parameter file,
+// so both names arrive together only from a deployment outside Site Ops or from a
+// parameter name that a prior step's output supplies. They must then agree. The
 // check runs before the global skip, so a conflict is never hidden by it.
 var skipSecretSyncKeyVaultRoles = skipSecretSyncKeyVaultRoleAssignments != null && skipRoleAssignments != null && skipSecretSyncKeyVaultRoleAssignments != skipRoleAssignments
   ? fail('Set skipSecretSyncKeyVaultRoleAssignments or skipRoleAssignments, not both with different values.')

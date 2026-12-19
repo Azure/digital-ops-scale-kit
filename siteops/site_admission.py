@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import secrets
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -213,10 +214,10 @@ def written_site(site: Site, interface: ContentInterface) -> Site:
     copy drops every other record, so admission reads those values as the
     Site's own, with every check.
 
-    The copy holds each mapping and list once, as the cache key counts them,
-    so a write at one path never reaches another path that YAML aliases or
-    Python references made share it. So does its copy of each file the Site
-    merged, which the key also reads.
+    The copy holds each mapping and list once at each path, so a write at
+    one path never reaches another path that YAML aliases or Python
+    references made share it. So does its copy of each file the Site merged,
+    which admission also reads.
 
     Raises:
         ContentError: `content.site-too-large`, when the Site, or a file it
@@ -260,9 +261,15 @@ def _seal(old: tuple[str, ...], new: tuple[str, ...], depth: Any, held: Any, val
 
 
 def _frozen(value: Any) -> Any:
-    """Return a value as nested tuples that tell types apart, with each mapping's keys in a fixed order."""
+    """Return a value as nested tuples that tell types apart, with each mapping's keys in a fixed order.
+
+    A set's members take a fixed order too, since a copy of a set can iterate in another order, and so print
+    another repr, without changing its value.
+    """
     if isinstance(value, dict):
         return ("mapping", tuple(sorted(((_frozen(key), _frozen(item)) for key, item in value.items()), key=repr)))
+    if isinstance(value, (set, frozenset)):
+        return (type(value).__name__, tuple(sorted((_frozen(item) for item in value), key=repr)))
     if isinstance(value, (list, tuple)):
         return (type(value).__name__, tuple(_frozen(item) for item in value))
     return (type(value).__name__, repr(value))
@@ -331,20 +338,30 @@ def bounded_site_value(value: Any, owner: str, source: Path | None = None) -> An
 
 
 def _undo(containers: dict[str, Any], old: tuple[str, ...], new: tuple[str, ...], depth: int, held: Any) -> bool:
-    """Undo one rename that `_carry_renamed` recorded, and return False, changing nothing, when it cannot."""
+    """Undo one rename that `_carry_renamed` recorded, and return False, changing nothing, when it cannot.
+
+    What the Site held at new[:depth] goes back to its own place, so a Site
+    read back from its admitted copy keeps the order its files wrote.
+    """
     if not depth:
         # The new name kept the value its own file set, beside the old name's value.
         return write_site_value(containers, old, copy.deepcopy(held))
     if not write_site_value(containers, old, read_site_value(containers, new)):
         return False
+    if held and depth == len(new):
+        write_site_value(containers, new, copy.deepcopy(held[0]))
+        return True
     remove_site_value(containers, new)
     # Carrying the value replaced what the Site held at new[:depth], with mappings down to the new name.
-    for above in range(len(new) - 1, depth - 1, -1):
+    for above in range(len(new) - 1, depth, -1):
         if read_site_value(containers, new[:above]) != {}:
             break
         remove_site_value(containers, new[:above])
-    if held and read_site_value(containers, new[:depth]) is SITE_VALUE_ABSENT:
-        write_site_value(containers, new[:depth], copy.deepcopy(held[0]))
+    if read_site_value(containers, new[:depth]) == {}:
+        if held:
+            write_site_value(containers, new[:depth], copy.deepcopy(held[0]))
+        else:
+            remove_site_value(containers, new[:depth])
     return True
 
 
@@ -609,10 +626,11 @@ def selection_labels(site: Site, interface: ContentInterface) -> dict[str, Any]:
     Site, so a selector reaches a refused Site by the value admission gives
     it, and validation reports why it is refused. An admitted Site is read
     as its files wrote it, as admission reads it, so it is selected as the
-    Site it came from. A Site built in Python past the value limit is read
-    by its labels as written, so it fails no selection, and validation
-    refuses it once it is selected. A Site file past the limit fails to
-    load instead.
+    Site it came from. Loading refuses a Site file past the value limit, and
+    a Site whose files merge past it, so a Site that loading built is always
+    read here. Only a Site built or changed in Python can be past the limit.
+    It is read by its labels as written, so it fails no selection, and
+    validation refuses it once it is selected.
     """
     if not any(site_path_segments(item.path)[0] == "labels" for item in interface.renamed):
         return site.labels
@@ -748,3 +766,81 @@ def site_near_misses(
                 f"Site '{site.name}' sets {'.'.join((*container, key))}, {reason}. Did you mean {named}?"
             )
     return tuple(messages)
+
+
+def renamed_path_origin(site: Site, interface: ContentInterface, path: str) -> str | None:
+    """Return the file of a Site that gives a renamed setting its value, whichever name `path` uses.
+
+    Returns None when the content renamed no setting at `path`, or no file of
+    the Site sets either name.
+    """
+    item = next((entry for entry in interface.renamed if path in (entry.path, entry.replacement)), None)
+    if item is None:
+        return None
+    written = written_site(site, interface)
+    old, new = site_path_segments(item.path), site_path_segments(item.replacement)
+    layers, files = _layers(written, [old, new], [])
+    writers = [writer for writer in (_merged(files, old)[1], _merged(files, new)[1]) if writer is not None]
+    return layers[max(writers)].origin if writers else None
+
+
+def renamed_parameters(interface: ContentInterface) -> dict[str, str]:
+    """Return the new name of each renamed parameter by its old name.
+
+    The content interface lets a parameter rename name only top-level
+    parameters, so each name is one key of the merged parameters.
+    """
+    return {
+        site_path_segments(item.path)[1]: site_path_segments(item.replacement)[1]
+        for item in interface.renamed if item.path.startswith("parameters.")
+    }
+
+
+def parameter_rename_warning(reference: str, old_name: str, new_name: str, site: str | None = None) -> str:
+    """The local warning for a parameter file that sets a renamed parameter under its old name."""
+    resolved = "" if site is None else f" once its templates resolve for Site '{site}'"
+    return (
+        f"Parameter file {reference} sets {old_name}{resolved}, renamed {new_name}. The old name still works, and "
+        "content from before the rename reads only it. Once every pipeline that reads that file uses content "
+        "with the new name, use the new name in that file."
+    )
+
+
+def renamed_parameter_conflicts(
+    names: Iterable[Any], interface: ContentInterface, reference: str, source: Path | None = None,
+    site: str | None = None,
+) -> tuple[ContentDiagnostic, ...]:
+    """Refuse one parameter file whose names give a renamed parameter under both its old and its new name.
+
+    `names` are the file's top-level names, as written, or with `site` as
+    they resolve for that Site. A name that is not a string is left to the
+    merge, which refuses it with `content.invalid-type`.
+    """
+    present = {name for name in names if isinstance(name, str)}
+    resolved = "" if site is None else f" once its templates resolve for Site '{site}'"
+    return tuple(
+        ContentDiagnostic(
+            "content.site-path-conflict",
+            f"Parameter file {reference} sets {old} and its new name {new}{resolved}. Keep {new} and remove {old} "
+            "in that file.",
+            "parameters", source_path=source,
+        )
+        for old, new in renamed_parameters(interface).items() if old in present and new in present
+    )
+
+
+def carry_parameter_names(parameters: dict[Any, Any], interface: ContentInterface) -> dict[Any, Any]:
+    """Return parameters with each renamed parameter under its new name, in the order they were written.
+
+    Parameter files carry a rename before the tiers merge, as admission
+    carries one in a Site's files, so the merge reads one setting under one
+    name and keeps its documented precedence. A top-level name survives every
+    merge, so carrying it in each file gives what merging under one name
+    gives. The merged parameters carry once more after they resolve, for a
+    name that only a key with a template gives. The caller first refuses
+    parameters that set both names.
+    """
+    renamed = renamed_parameters(interface)
+    if not any(isinstance(key, str) and key in renamed for key in parameters):
+        return parameters
+    return {renamed.get(key, key) if isinstance(key, str) else key: value for key, value in parameters.items()}

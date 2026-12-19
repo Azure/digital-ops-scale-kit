@@ -60,6 +60,7 @@ from siteops.command_context import (
 from siteops.composition import CompositionError, report_composition_error
 from siteops.diagnostics import (
     EXECUTION_SETTING_INVALID,
+    PARAMETER_PATH_RENAMED,
     SITE_PATH_RENAMED,
     SOURCE_UNAVAILABLE,
     ContentDiagnostic,
@@ -164,7 +165,7 @@ def setup_logging(verbose: bool = False) -> None:
 
 
 # Registered warnings whose identical text stderr prints once per command, however many Sites share it.
-_ONCE_PER_COMMAND = frozenset({SITE_PATH_RENAMED})
+_ONCE_PER_COMMAND = frozenset({SITE_PATH_RENAMED, PARAMETER_PATH_RENAMED})
 _HELD_WARNINGS: list["_PlanWarnings"] = []
 
 

@@ -30,6 +30,16 @@ SKIPS = ("skipAllRoleAssignments", "skipSchemaRegistryStorageRoleAssignments",
     ("example.widgets-controls/v1", "example.widget-control/v1"),
     ("step-report/v1", "step-reports/v1"),
     ("test-manifes", "test-manifest"),
+    # One letter at a word's edge, or a swap inside a prefixed word, is still a typing error.
+    ("aio-nstall", "aio-install"),
+    ("aio-unintsall", "aio-uninstall"),
+    ("olcation", "location"),
+    # A trailing s after two letters, and letters around a number or a version.
+    ("resourceIds", "resourceId"),
+    ("siteIds", "siteId"),
+    ("aio-installs", "aio-install"),
+    ("widgte-v2", "widget-v2"),
+    ("widgte2", "widget2"),
 ])
 def test_a_misspelling_that_keeps_every_word_matches(typed, declared):
     assert distance(typed, declared) is not None
@@ -57,6 +67,19 @@ def test_a_misspelling_that_keeps_every_word_matches(typed, declared):
     ("aio-uninstall", "aio-install"),
     ("aksee-delete", "aksee-upgrade"),
     ("description", "subscription"),
+    # Two letters added, left out or replaced together at a word's start or end change the word, in either
+    # direction.
+    ("aio-install", "aio-uninstall"),
+    ("aio-installation", "aio-uninstallation"),
+    ("aio-uninstallation", "aio-installation"),
+    ("provision", "deprovision"),
+    ("deprovision", "provision"),
+    ("register", "unregister"),
+    ("widget-install", "widget-reinstall"),
+    ("widget-install", "widget-installer"),
+    ("widget-installer", "widget-install"),
+    ("increaseLimit", "decreaseLimit"),
+    ("internalAccess", "externalAccess"),
     # Too long, or not ASCII and not the same in another case.
     ("a" * 300, "a" * 300),
     ("lokätion", "location"),
@@ -68,6 +91,40 @@ def test_a_misspelling_that_keeps_every_word_matches(typed, declared):
 ])
 def test_anything_else_does_not_match(typed, declared):
     assert distance(typed, declared) is None
+
+
+@pytest.mark.parametrize("first,second", [
+    # A digit typed for a letter, or added.
+    ("clust3r", "cluster"),
+    ("aio-instal2", "aio-install"),
+    ("aio-install2", "aio-install"),
+    ("clus3ter", "cluster"),
+    ("deployment2-cluster", "deployment-cluster"),
+    ("deployment12", "deployment"),
+    ("deploymentv1", "deployment"),
+    # A punctuation mark typed for a letter, or added.
+    ("aio-inst_ll", "aio-install"),
+    ("aio-inst@ll", "aio-install"),
+    ("aio-inst-all", "aio-install"),
+    ("aio-install-", "aio-install"),
+    ("aio-install/", "aio-install"),
+    ("aio install", "aioinstall"),
+    # A trailing s after a number, a version, a punctuation mark or a one-letter word.
+    ("step-reports/v1s", "step-reports/v1"),
+    ("widget-v2s", "widget-v2"),
+    ("v10s", "v10"),
+    ("aio-install2s", "aio-install2"),
+    ("release-2608s", "release-2608"),
+    ("plant-opc1s", "plant-opc1"),
+    ("123s", "123"),
+    ("aio-install-s", "aio-install-"),
+    ("widget-as", "widget-a"),
+    ("stage-2as", "stage-2a"),
+])
+def test_a_number_a_version_or_a_punctuation_mark_must_already_match(first, second):
+    """4986693994: a suggestion corrects letters only, so a name that adds, leaves out or changes a number, a version
+    or a punctuation mark matches in neither direction."""
+    assert (distance(first, second), distance(second, first)) == (None, None)
 
 
 def test_names_that_differ_only_in_case_match_whatever_their_characters():
@@ -150,6 +207,14 @@ MANIFESTS = [(name, f"manifests/{name}/manifest.yaml") for name in (
 def test_a_manifest_name_is_suggested_only_for_a_misspelling(selection, expected):
     nearest = nearest_manifest(selection, MANIFESTS)
     assert (nearest[0] if nearest else None) == expected
+
+
+def test_an_install_selection_is_never_offered_an_uninstall_manifest():
+    """The inverse of `aio-uninstall`: leaving out `un` changes the action, so it is not a misspelling either."""
+    uninstall = ("aio-uninstall", "manifests/aio-uninstall/manifest.yaml")
+    assert nearest_manifest("aio-install", [uninstall]) is None
+    assert nearest_manifest("aio-instal", [("aio-install", "manifests/aio-install/manifest.yaml"), uninstall]) == (
+        "aio-install", "manifests/aio-install/manifest.yaml")
 
 
 @pytest.mark.parametrize("key,expected", [

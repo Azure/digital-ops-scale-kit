@@ -191,11 +191,28 @@ the same code and the third message, which names the file that sets the old
 name. With the feature, v1.0.0b7 refuses the Site, so keep the old name
 while any pipeline that reads the Site directory still uses v1.0.0b7. A
 v1.0.0b7 run that selects Sites by label with `-l` reads every Site there, including
-Sites it does not deploy. A file that sets both names is
-refused with
-[`content.site-path-conflict`](diagnostics.md#contentsite-path-conflict). If
-both names reach the template with different values, such as one from a step
-parameter file, the deployment fails with the last message. Keep one name.
+Sites it does not deploy.
+
+Manifest and step parameter files keep working under either name, so a
+shared default in a manifest parameter file still yields to a Site's value,
+and a step parameter file still overrides the Site, whichever name each one
+uses. That includes a name that a manifest parameter file computes from the
+Site. A step parameter file that computes the name while another source sets
+the parameter stops with `resolve to the same name`, under either name, as
+for any other parameter, or, when two keys that still compete after the merge
+compute it from the same expression, with a message that names that expression
+once. Each parameter file that sets `skipRoleAssignments`
+warns once with
+[`deprecation.parameter-path-renamed`](diagnostics.md#deprecationparameter-path-renamed).
+Rename it in that file once every pipeline that reads the file uses content
+with the new name. A parameter file needs no `requiredFeatures`. A Site file
+or parameter file that sets both names, as written or once its templates
+resolve for a Site, is refused with
+[`content.site-path-conflict`](diagnostics.md#contentsite-path-conflict).
+Site Ops does not carry a parameter name that a prior step's output supplies,
+so if both names reach the template with different values, as from a
+deployment outside Site Ops or from such an output, the deployment fails with
+the last message. Keep one name.
 
 ### Templated parameter names
 
@@ -429,11 +446,13 @@ These need action only in uncommon cases.
   that one parameter file can cause, so it refuses a file that refers to
   itself, nests deeper than 100 levels or holds more than 1,000,000 values.
 - `holds more than 100,000 values` or `contains itself`: Site Ops now reads
-  each Site file in bounded memory and time as it loads, so a Site file that
-  holds more than 100,000 values, counting each use of a YAML alias, or a
-  value that contains itself, fails to load with
+  each Site file in bounded memory and time as it loads, and the Site that
+  its files merge into, so a Site file that holds more than 100,000 values,
+  counting each use of a YAML alias, or a value that contains itself, fails
+  to load with
   [`content.site-too-large`](diagnostics.md#contentsite-too-large), as does
-  every Site that inherits it. Like any Site file that fails to load, it
+  every Site that inherits it and a Site whose parents and overlays merge
+  past that many values. Like any Site file that fails to load, it
   stops a command that selects Sites by label with `-l`, even when the Site is not
   selected. Write repeated values with fewer YAML aliases, and remove any
   alias that refers back to the value that holds it.
@@ -549,13 +568,20 @@ These need action only in uncommon cases.
   `Input '<name>' was supplied while its condition is inactive.` The code
   stays [`inputs.invalid`](diagnostics.md#inputsinvalid). Match the code
   rather than the text.
-- `Did you mean one of:`, or a suggestion that is gone: so that a suggestion
-  never names a broader or different setting, input, Manifest, feature
-  version, field or identity, Site Ops now suggests a name only when the
-  typed one reads as a typing error in it. That is a different case, a
-  trailing `s`, or typing errors that keep every word, never a change to a
-  number or a version. A name that leaves out, adds or rewords a word, such
-  as `skipVaultRoleAssignments` or `aio-uninstall`, gets no suggestion. This
+- `Did you mean one of:`, or a suggestion that is gone: Site Ops now
+  suggests a name only when the typed one reads as a typing error in it, so
+  that a suggestion is less likely to name another setting, input,
+  Manifest, feature version, field or identity. That is a different case, a
+  trailing `s` after two letters on a declared name of 3 characters or
+  more, or typing errors in letters that keep every word. The edits keep
+  every number and punctuation mark and never edit a version that the
+  declared name holds, such as `v2`. A letter that the typed name attaches
+  to a number is edited like any other, so `registerV7` can suggest
+  `registerx7`. A name that leaves out, adds or rewords a word, such as
+  `skipVaultRoleAssignments` or `aio-uninstall`, gets no suggestion, and so
+  does one that changes two letters together at the start or end of a word
+  other than by swapping them, such as `aio-install` for `aio-uninstall`.
+  A suggestion is only a hint and never selects anything. This
   covers typed inputs,
   [`warning.site-path-near-miss`](diagnostics.md#warningsite-path-near-miss),
   Manifest names, `requiredFeatures`, Manifest and Site fields, and

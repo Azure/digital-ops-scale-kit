@@ -198,6 +198,9 @@ def parse_content_interface(document: Any, source: Path | None = None) -> Conten
             raise _invalid(f"{replacement} replaces more than one deprecated Site path", source)
         if segments[0] != listed[replacement][0]:
             raise _invalid(f"{path} and its replacement must be in the same Site container", source)
+        if segments[0] == "parameters" and (len(segments) != 2 or len(listed[replacement]) != 2):
+            # The parameter tiers merge each file in turn, so only a top-level parameter keeps one name per file.
+            raise _invalid(f"{path} and its replacement must each name a top-level parameter", source)
         old_paths[path] = segments
         parsed_renamed.append(RenamedSitePath(path, replacement))
 

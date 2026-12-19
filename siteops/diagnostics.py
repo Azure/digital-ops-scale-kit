@@ -152,7 +152,7 @@ _CONTENT = (
      "Add the feature to the Site's `requiredFeatures`, so content that cannot honor the setting refuses the "
      "Site. Local output names the setting and the feature. "
      "`siteops inputs <manifest> --save-site FILE` writes it into a new Site file."),
-    ("site-path-conflict", "A Site file sets one setting under both its old and new names.",
+    ("site-path-conflict", "A Site file or parameter file sets one setting under both its old and new names.",
      "Keep the new name and remove the old one in that file."),
     ("site-path-templated", "A Site uses a template in a parameter name, or in a value above a renamed setting, "
      "where the content declares settings that validation checks.",
@@ -160,8 +160,9 @@ _CONTENT = (
      "which setting the Site sets."),
     ("site-too-large", "A Site, or a file it merges, holds more values than Site Ops reads, counting each use "
      "of a YAML alias, or a value that contains itself.",
-     "Site Ops checks each Site file as it loads, so the Site fails to load, and a command that loads every "
-     "Site, such as one that selects Sites by label with `-l`, reports it even when it does not select that Site. Write "
+     "Site Ops checks each Site file as it loads, and the Site that its files merge into, so the Site fails to "
+     "load, and a command that loads every Site, such as one that selects Sites by label with `-l`, reports it "
+     "even when it does not select that Site. Write "
      "repeated values with fewer YAML aliases, and remove any alias that refers back to the value that holds it."),
     ("step-type-unsupported", "A step names a type that this engine does not support.",
      "Use a supported step type, or omit type for a deployment step. Content written for a newer "
@@ -440,6 +441,7 @@ ARC_PROXY_EXIT_UNCONFIRMED = "warning.arc-proxy-exit-unconfirmed"
 STEP_REPORTED = "warning.step-reported"
 STEP_REPORT_INVALID = "warning.step-report-invalid"
 SITE_PATH_RENAMED = "deprecation.site-path-renamed"
+PARAMETER_PATH_RENAMED = "deprecation.parameter-path-renamed"
 SITE_PATH_NEAR_MISS = "warning.site-path-near-miss"
 _WARNINGS = (
     ("deprecation.manifest-site-selector", "manifest", "A Manifest uses the deprecated siteSelector field.",
@@ -451,6 +453,12 @@ _WARNINGS = (
      "that output names a feature, use the new name in that file, and add any feature that output names to its "
      "requiredFeatures.\n"
      "Run `siteops validate <manifest>` locally to see the Site file on stderr. " + _SAME_SELECTION
+     + " Leave out `--yes`, `-p` and `--describe`, which `validate` does not accept."),
+    (PARAMETER_PATH_RENAMED, "parameters",
+     "A parameter file uses a parameter name that the selected content has renamed.",
+     "The old name still works, and content from before the rename reads only it. Once every pipeline that reads "
+     "the file that the local output names uses content with the new name, use the new name in that file.\n"
+     "Run `siteops validate <manifest>` locally to see the parameter file on stderr. " + _SAME_SELECTION
      + " Leave out `--yes`, `-p` and `--describe`, which `validate` does not accept."),
     ("warning.manifest-site-repeated", "manifest", "A Manifest lists the same Site more than once.",
      "Remove the repeated Site name from sites. Site Ops deploys each Site once.\n"
