@@ -184,7 +184,6 @@ from siteops.sanitize import (
     site_name_for_output,
 )
 from siteops.site_admission import (
-    SITE_TOO_LARGE,
     Admission,
     admit_site,
     bounded_site_value,
@@ -193,6 +192,7 @@ from siteops.site_admission import (
     carry_parameter_names,
     changed_settings,
     parameter_rename_warning,
+    private_site_copy,
     reference_parameters,
     renamed_parameter_conflicts,
     renamed_parameters,
@@ -1726,8 +1726,9 @@ class Orchestrator:
 
         The file is read under the value limit before any merge, provenance
         walk or listing reads it, so a file that holds more than 100,000
-        values, counting each use of a YAML alias, or a value that contains
-        itself, fails to load with `content.site-too-large`, naming the file.
+        values, counting each use of a YAML alias, nests more than 100 levels
+        deep, or holds a value that contains itself, fails to load with
+        `content.site-too-large`, naming the file.
 
         `requiredFeatures` is unioned across a Site's files rather than replaced
         like other lists, so each file's list is read in that file's own shape
@@ -1802,7 +1803,8 @@ class Orchestrator:
             ValueError: If circular inheritance is detected, kind is invalid,
                 or a file's `requiredFeatures` is malformed or needs a later engine
             ContentError: `content.site-too-large`, when a file, or the
-                chain the files merge into, holds more than 100,000 values
+                chain the files merge into, holds more than 100,000 values or
+                nests more than 100 levels deep.
         """
         if seen is None:
             seen = []
@@ -1918,8 +1920,8 @@ class Orchestrator:
 
         Each file is read under the value limit as it loads, and so is the
         Site its files merge into, so a Site that holds more than 100,000
-        values only once its parents and overlays merge fails to load as one
-        file past the limit does.
+        values, or nests more than 100 levels deep, only once its parents and
+        overlays merge fails to load as one file past the limit does.
 
         Args:
             name: Site name (filename without extension).
@@ -1940,7 +1942,8 @@ class Orchestrator:
                 kind, an overlay tries to set `name`/`metadata.name`, or a
                 file's `requiredFeatures` is malformed or needs a later engine.
             ContentError: `content.site-too-large`, when a file, or what the
-                files merge into, holds more than 100,000 values.
+                files merge into, holds more than 100,000 values or nests more
+                than 100 levels deep.
         """
         site_dirs = [
             *self._trusted_sites_dirs,
@@ -3397,8 +3400,8 @@ class Orchestrator:
 
         Raises:
             ContentError: The selected content refuses the Site, or the Site
-                or a file it merges holds more than 100,000 values or a value
-                that contains itself.
+                or a file it merges holds more than 100,000 values, nests more
+                than 100 levels deep, or holds a value that contains itself.
         """
         if step not in manifest.steps:
             raise ValueError(
@@ -3952,8 +3955,9 @@ class Orchestrator:
         Raises:
             ContentError: The selected content refuses the Site, or the Site
                 or a file it merges holds more than 100,000 values, counting
-                each use of a YAML alias, or a value that contains itself.
-                The error carries the first diagnostic.
+                each use of a YAML alias, nests more than 100 levels deep, or
+                holds a value that contains itself. The error carries the
+                first diagnostic.
         """
         admission = self._admit(site)
         if admission.site is None:
@@ -4128,8 +4132,9 @@ class Orchestrator:
         for site in sites:
             admission = self._admit(site)
             errors = errors.extend(admission.diagnostics)
-            # Like a Site that fails to load, a Site past the value limit is left out of the checks that read it.
-            if admission.site is None and any(item.code == SITE_TOO_LARGE for item in admission.diagnostics):
+            # Like a Site that fails to load, a Site that admission could not copy, past the Site value limits or
+            # holding a type that no Site file holds, is left out of the checks that read it.
+            if admission.site is None and admission.name is None:
                 continue
             admitted_sites.append(admission.site or site)
         sites = admitted_sites
@@ -5898,11 +5903,16 @@ class Orchestrator:
         additionally acquires template schemas and local capabilities. Each
         Site the caller passes is copied once, first, so validation and the
         plan read the same values even if the caller changes its Site
-        meanwhile.
+        meanwhile. The copy reads the Site under the Site value limits, so a
+        Site too large, too deep, or holding a value no Site file can hold is
+        refused with its diagnostic, as validation refuses it.
         """
         explicit_target = sites is not None
         if sites is not None:
-            sites = [copy.deepcopy(site) for site in sites]
+            try:
+                sites = [private_site_copy(site) for site in sites]
+            except ContentError as error:
+                return self._invalid_preparation((error.diagnostic,), intent)
         try:
             self._validate_materialized_package()
             manifest_path = self._require_manifest_path(manifest_path)

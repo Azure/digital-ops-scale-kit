@@ -23,9 +23,11 @@ number and punctuation mark, and never edit a version it declares:
   letter is added, left out, typed for another letter or swapped. A letter
   that the typed name attaches to a number is edited like any other, so
   `registerV7` can suggest `registerx7`.
-- never two letters added, left out or replaced together at the start or end
-  of a word, other than by a swap, such as `un` in `uninstall`, `er` in
-  `installer` or `in` for `ex` in `internal`, in either direction, since
+- never two edits together at the start or end of a word, other than a
+  swap: two letters added, left out or replaced, such as `un` in
+  `uninstall`, `er` in `installer` or `in` for `ex` in `internal`, or one
+  letter replaced beside one added or left out, such as `pr` for `d` in
+  `deactivate` or `x` for `in` in `internal`, in either direction, since
   that makes another word, often the opposite action
 
 Only names of printable ASCII characters are matched by edits or a trailing
@@ -101,7 +103,8 @@ def distance(typed: str, declared: str) -> int | None:
         return 1
     limit = min(2, max(len(typed), len(declared)) // 3)
     # Each edit changes the length by at most one.
-    if limit == 0 or abs(len(folded) - len(target)) > limit or _changes_a_word_edge(typed, declared):
+    if (limit == 0 or abs(len(folded) - len(target)) > limit or _changes_a_word_edge(typed, declared)
+            or _mixes_edits_at_a_word_edge(typed, declared)):
         return None
     owners = _words(declared)
     start = (0, 0, ())
@@ -162,7 +165,8 @@ def _changes_a_word_edge(typed: str, declared: str) -> bool:
 
         def changed(start: int) -> bool:
             old, new = folded[start:start + 2], short[start:start + 2]
-            return (old.isalpha() and new.isalpha() and old[0] != new[0] and old[1] != new[1] and old != new[::-1]
+            return (len(old) == 2 and old.isalpha() and new.isalpha() and old[0] != new[0] and old[1] != new[1]
+                    and old != new[::-1]
                     and folded[:start] == short[:start] and folded[start + 2:] == short[start + 2:])
     else:
         return False
@@ -172,6 +176,31 @@ def _changes_a_word_edge(typed: str, declared: str) -> bool:
                     changed(start) for start in {word.start(), word.end() - 2} if start >= word.start()):
                 return True
     return False
+
+
+def _mixes_edits_at_a_word_edge(typed: str, declared: str) -> bool:
+    """Whether one letter replaced beside one letter added or left out, at the start or end of a word, turns one
+    name into the other.
+
+    The longer name then holds two letters where the shorter holds one
+    other letter, at the start or end of a word of either name, and the
+    names agree everywhere else. When the one letter is one of the two, a
+    single letter was added or left out, which stays a typing error.
+    """
+    shorter, longer = sorted((typed, declared), key=len)
+    if len(longer) - len(shorter) != 1:
+        return False
+    folded, short = longer.casefold(), shorter.casefold()
+    # A word's first letter, or its last two, in the longer name, and a word's first or last letter in the shorter.
+    starts = {start for name, last in ((longer, 2), (shorter, 1)) for word in _TOKEN.finditer(name)
+              if word.group()[-1].isalpha() for start in (word.start(), word.end() - last)}
+    for start in starts:
+        pair, letter = folded[start:start + 2], short[start:start + 1]
+        if (len(pair) == 2 and pair.isalpha() and letter.isalpha() and letter not in pair
+                and folded[:start] + letter + folded[start + 2:] == short):
+            return True
+    return False
+
 
 def _active(charges: tuple[tuple[int, str, str], ...], owners: list[tuple[str, int]],
             column: int) -> tuple[tuple[int, str, str], ...]:

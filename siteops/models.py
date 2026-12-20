@@ -1313,8 +1313,9 @@ class Site:
         Raises:
             ValueError: If file is empty, invalid, or missing required fields
             ContentError: `content.site-too-large`, when the file holds more
-                than 100,000 values, counting each use of a YAML alias, or a
-                value that contains itself, as a configured Site file does.
+                than 100,000 values, counting each use of a YAML alias, nests
+                more than 100 levels deep, or holds a value that contains
+                itself, as a configured Site file does.
 
         Note:
             This is a low-level loader. It does NOT apply `inherits:` chains
@@ -1360,7 +1361,8 @@ class Site:
             source: Path or label naming the file to report in an error.
             default_name: Name to use when neither shape supplies one.
             layers: Each file the data merged, in merge order. Without them,
-                the data is the Site's one layer.
+                the data is the Site's one layer, and is copied under the Site
+                value limits first, since no loader has read it.
 
         Returns:
             Site instance.
@@ -1369,7 +1371,17 @@ class Site:
             ValueError: A key is unknown, a required field is absent or empty,
                 an open container is not a mapping, or `requiredFeatures` is
                 malformed or needs a later engine.
+            ContentError: `content.site-too-large` or `content.invalid-type`,
+                when `data` without `layers` is past the Site value limits or
+                holds a type that no Site file can hold.
         """
+        if layers is None:
+            # Imported here, since admission reads this module's Site model.
+            from siteops.site_admission import bounded_site_value
+
+            data = bounded_site_value(
+                data, site_feature_label(source), source if isinstance(source, Path) else None,
+            )
         features = read_site_features(
             data, site_feature_label(source), source=source if isinstance(source, Path) else None,
         )

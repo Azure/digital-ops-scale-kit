@@ -2,20 +2,23 @@
 
 import time
 from collections import deque
+from pathlib import Path
 
 import pytest
+import yaml
 
-from siteops import name_matching
+from siteops import models, name_matching
 from siteops.manifest_selection import nearest_manifest
 from siteops.models import _suggest_known_key
 from siteops.name_matching import choices, distance, matches, suggestion
-from siteops.workspace_compatibility import feature_suggestion
+from siteops.workspace_compatibility import SUPPORTED_FEATURES, feature_suggestion
 
+ROOT = Path(__file__).resolve().parents[1]
 SKIPS = ("skipAllRoleAssignments", "skipSchemaRegistryStorageRoleAssignments",
          "skipAioSchemaRegistryRoleAssignments", "skipSecretSyncKeyVaultRoleAssignments")
 
 
-@pytest.mark.parametrize("typed,declared", [
+MISSPELLINGS = [
     ("skipallroleassignments", "skipAllRoleAssignments"),
     ("SKIPALLROLEASSIGNMENTS", "skipAllRoleAssignments"),
     ("skipAllRoleAssignment", "skipAllRoleAssignments"),
@@ -40,12 +43,30 @@ SKIPS = ("skipAllRoleAssignments", "skipSchemaRegistryStorageRoleAssignments",
     ("aio-installs", "aio-install"),
     ("widgte-v2", "widget-v2"),
     ("widgte2", "widget2"),
-])
+]
+
+
+@pytest.mark.parametrize("typed,declared", MISSPELLINGS)
 def test_a_misspelling_that_keeps_every_word_matches(typed, declared):
     assert distance(typed, declared) is not None
 
 
-@pytest.mark.parametrize("typed,declared", [
+# One letter replaced beside one added or left out, at a word's start or end. The pairs that 4990596669 and
+# 4990018406 reported matched before, and the others pin the other direction and the other edge.
+REPORTED = [
+    ("widget-preactivate", "widget-deactivate"),
+    ("widget-deactivate", "widget-preactivate"),
+    ("xternalAccess", "internalAccess"),
+    ("aprovision", "deprovision"),
+]
+MIXED_AT_AN_EDGE = [
+    *REPORTED,
+    ("internalAccess", "xternalAccess"),
+    ("deprovision", "aprovision"),
+    ("provisions", "provisioner"),
+    ("provisioner", "provisions"),
+]
+REFUSED = [
     # A 3 letter word allows only a swap of two of its own letters.
     ("skipAclRoleAssignments", "skipAllRoleAssignments"),
     ("skipAlRoleAssignments", "skipAllRoleAssignments"),
@@ -88,12 +109,95 @@ def test_a_misspelling_that_keeps_every_word_matches(typed, declared):
     ("ß", "sss"),
     ("locat\tion", "location"),
     ("locat\x00ion", "location"),
-])
+    *MIXED_AT_AN_EDGE,
+    # A one-letter word at a name's end never changes, and comparing it fails nothing.
+    ("widget-a", "widget-b"),
+    ("stage-2a", "stage-2b"),
+]
+
+
+@pytest.mark.parametrize("typed,declared", REFUSED)
 def test_anything_else_does_not_match(typed, declared):
     assert distance(typed, declared) is None
 
 
-@pytest.mark.parametrize("first,second", [
+def _corpus() -> list[str]:
+    """Every name that a suggesting module offers for the shipped content and the engine: settings and their old
+    names, features, typed inputs, Manifest names, and Manifest, Site, step and parameter source fields."""
+    workspace = ROOT / "workspaces" / "iot-operations"
+    interface = yaml.safe_load((workspace / "contracts" / "content-interface.yaml").read_text(encoding="utf-8"))
+    names = {*SKIPS, *SUPPORTED_FEATURES}
+    for feature in interface["features"]:
+        names.add(feature["name"])
+        names.update(path.rsplit(".", 1)[-1] for path in feature["sitePaths"])
+    names.update(item["path"].rsplit(".", 1)[-1] for item in interface["deprecatedSitePaths"])
+    for inputs in workspace.glob("manifests/*/inputs.yaml"):
+        names.update(field["name"] for field in yaml.safe_load(inputs.read_text(encoding="utf-8"))["inputs"])
+    names.update(path.parent.name for path in workspace.glob("manifests/*/manifest.yaml"))
+    for keys in (models._MANIFEST_FLAT_KNOWN_KEYS, models._SITE_FLAT_KNOWN_KEYS, models._STEP_KEYS,
+                 models._PARAMETER_SOURCE_KEYS, models._ARM_TAG_CONDITION_KEYS):
+        names.update(keys)
+    return sorted(names)
+
+
+def _other(*letters: str) -> str:
+    """A letter that none of `letters` is, in any case."""
+    return next(letter for letter in "qxzj" if letter not in {item.casefold() for item in letters})
+
+
+def _edits(name: str):
+    """Each name one typing error from `name`, as `"single"`: a letter added, left out, replaced, or swapped with
+    the next, at every place. Then each name that replaces one letter and adds or leaves out the one beside it,
+    as `"edge"` when the letters are at a word's start or end and `"interior"` otherwise."""
+    for index in range(len(name) + 1):
+        yield name[:index] + _other(name[index - 1:index + 1]) + name[index:], "single"
+    for index in range(len(name)):
+        yield name[:index] + name[index + 1:], "single"
+        yield name[:index] + _other(name[index]) + name[index + 1:], "single"
+        yield name[:index] + name[index + 1:index + 2] + name[index] + name[index + 2:], "single"
+    edges: set[int] = set()
+    words: dict[int, int] = {}
+    for word in name_matching._TOKEN.finditer(name):
+        if word.group()[-1].isalpha():
+            edges |= {word.start(), word.end() - 1}
+            words.update(dict.fromkeys(range(word.start(), word.end()), word.start()))
+    for index, letter in enumerate(name):
+        if not letter.isalpha():
+            continue
+        first = _other(letter)
+        yield name[:index] + first + _other(letter, first) + name[index + 1:], (
+            "edge" if index in edges else "interior")
+        after = name[index + 1:index + 2]
+        if after.isalpha() and words.get(index) == words.get(index + 1) is not None:
+            yield name[:index] + _other(letter, after) + name[index + 2:], (
+                "edge" if index in edges or index + 1 in edges else "interior")
+
+
+def test_only_mixed_edits_at_a_word_edge_stop_matching(monkeypatch):
+    """4990596669: against the matcher without the mixed-edge rule, over every name the suggesting modules offer
+    and every pair this module lists, in both directions, a single letter edit, a swap and a mixed edit inside a
+    word keep their outcome, and only a mixed edit at a word's start or end stops matching."""
+    listed = [*MISSPELLINGS, *REFUSED, *RIGID_CHANGES, *((second, first) for first, second in RIGID_CHANGES),
+              *((typed, skip) for typed in GRANT_GUESSES for skip in SKIPS)]
+    cases: dict[tuple[str, str], str] = {}
+    for typed, declared in listed:
+        cases[typed, declared] = "edge" if (typed, declared) in MIXED_AT_AN_EDGE else "listed"
+    for name in _corpus():
+        for edited, kind in _edits(name):
+            for pair in ((edited, name), (name, edited)):
+                if edited != name and cases.get(pair) != "edge":
+                    cases[pair] = kind
+    with monkeypatch.context() as patch:
+        patch.setattr(name_matching, "_mixes_edits_at_a_word_edge", lambda typed, declared: False)
+        before = {pair: distance(*pair) for pair in cases}
+    changed = {pair for pair in cases if distance(*pair) != before[pair]}
+    assert changed == {pair for pair, kind in cases.items() if kind == "edge" and before[pair] is not None}
+    assert all(distance(*pair) is None for pair, kind in cases.items() if kind == "edge")
+    assert len(changed) > 100 and set(REPORTED) <= changed
+    assert any(kind == "single" and before[pair] is not None for pair, kind in cases.items())
+
+
+RIGID_CHANGES = [
     # A digit typed for a letter, or added.
     ("clust3r", "cluster"),
     ("aio-instal2", "aio-install"),
@@ -120,7 +224,10 @@ def test_anything_else_does_not_match(typed, declared):
     ("aio-install-s", "aio-install-"),
     ("widget-as", "widget-a"),
     ("stage-2as", "stage-2a"),
-])
+]
+
+
+@pytest.mark.parametrize("first,second", RIGID_CHANGES)
 def test_a_number_a_version_or_a_punctuation_mark_must_already_match(first, second):
     """4986693994: a suggestion corrects letters only, so a name that adds, leaves out or changes a number, a version
     or a punctuation mark matches in neither direction."""
@@ -173,12 +280,15 @@ def test_the_nearest_names_are_all_returned_in_the_order_given():
     assert choices(("a", "b", "c", "d")) == ("a", "b", "c", "d") and choices(("a", "b", "c", "d", "e")) == ()
 
 
-@pytest.mark.parametrize("typed", [
+GRANT_GUESSES = [
     "skipValutRoleAssignments", "skipStoragRoleAssignments", "skipAoiRoleAssignments", "skipAioRoleAssignments",
     "skipAdrRoleAssignments", "skipArcRoleAssignments", "skipAksRoleAssignments", "skipAmlRoleAssignments",
     "skipAltRoleAssignments", "skipEventHubsRoleAssignments", "skipRegistryRoleAssignments",
     "skipAioStorageRoleAssignments", "skipAioKeyVaultRoleAssignments", "skipaioroleassignments",
-])
+]
+
+
+@pytest.mark.parametrize("typed", GRANT_GUESSES)
 def test_no_guess_at_one_grant_is_offered_the_global_skip(typed):
     assert matches(typed, SKIPS) == ()
 

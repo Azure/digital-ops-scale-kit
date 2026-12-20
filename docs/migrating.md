@@ -445,17 +445,27 @@ These need action only in uncommon cases.
 - `Parameter file '<path>' cannot be read:`: Site Ops now bounds the work
   that one parameter file can cause, so it refuses a file that refers to
   itself, nests deeper than 100 levels or holds more than 1,000,000 values.
-- `holds more than 100,000 values` or `contains itself`: Site Ops now reads
-  each Site file in bounded memory and time as it loads, and the Site that
-  its files merge into, so a Site file that holds more than 100,000 values,
-  counting each use of a YAML alias, or a value that contains itself, fails
-  to load with
+- `holds more than 100,000 values`, `nests more than 100 levels deep` or
+  `contains itself`: Site Ops now reads each Site file in bounded memory and
+  time as it loads, and the Site that its files merge into, so a Site file
+  that holds more than 100,000 values, counting each use of a YAML alias,
+  nests more than 100 levels deep, or holds a value that contains itself,
+  fails to load with
   [`content.site-too-large`](diagnostics.md#contentsite-too-large), as does
   every Site that inherits it and a Site whose parents and overlays merge
-  past that many values. Like any Site file that fails to load, it
+  past either limit. Like any Site file that fails to load, it
   stops a command that selects Sites by label with `-l`, even when the Site is not
-  selected. Write repeated values with fewer YAML aliases, and remove any
-  alias that refers back to the value that holds it.
+  selected. Write repeated values with fewer YAML aliases, nest values in
+  fewer levels, and remove any alias that refers back to the value that
+  holds it.
+- `which no Site file can hold`: a Site that a Python caller builds now holds
+  only what a Site file can, mappings, lists, tuples, sets, strings,
+  numbers, booleans, null, dates and bytes, and validation, planning and
+  deployment refuse any other key or value with
+  [`content.invalid-type`](diagnostics.md#contentinvalid-type). A subclass of
+  one, such as `OrderedDict` or a string enum, is read as that type, so an
+  enum member gives its value. Convert a `frozenset`, a path, a time zone
+  other than a fixed offset, or another object before you pass the Site.
 - `SITEOPS_ARC_PROXY_WAIT must be a whole number of seconds from 1 to 999999999.`:
   a value that `deploy` cannot use now stops the run before any change.
   This, `SITEOPS_ARC_PROXY_MAX_PORT_RETRIES` and
@@ -579,8 +589,9 @@ These need action only in uncommon cases.
   to a number is edited like any other, so `registerV7` can suggest
   `registerx7`. A name that leaves out, adds or rewords a word, such as
   `skipVaultRoleAssignments` or `aio-uninstall`, gets no suggestion, and so
-  does one that changes two letters together at the start or end of a word
-  other than by swapping them, such as `aio-install` for `aio-uninstall`.
+  does one that makes two edits together at the start or end of a word
+  other than a swap, such as `aio-install` for `aio-uninstall` or
+  `widget-preactivate` for `widget-deactivate`.
   A suggestion is only a hint and never selects anything. This
   covers typed inputs,
   [`warning.site-path-near-miss`](diagnostics.md#warningsite-path-near-miss),
@@ -1251,7 +1262,7 @@ Find text from the message in the first column, then follow the link.
 | `Secret Sync needs` or `Duplicate step name 'check-secretsync-prerequisites'` | v1.0.0b8 | [Secret Sync prerequisites](#secret-sync-prerequisites) |
 | `AIO release 2512 is deprecated` or `AIO release 2602 is deprecated` | v1.0.0b8 | [AIO releases 2512 and 2602](#aio-releases-2512-and-2602) |
 | `Run the installer as your own user, without sudo.`, `with bash, not source.`, `not by dot-sourcing it or through Invoke-Expression.`, `A positional parameter cannot be found that accepts argument`, `Warning: new terminals run`, `CPython 3.14.7 could not be downloaded.` or `Cache paths need trusted ownership and access controls.` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
-| `The trusted-root snapshot must be JSON Lines`, `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `holds more than 100,000 values`, `contains itself`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `The artifact proof names a runner class`, `Missing required input`, `applies only when`, `contains an unresolved or unsupported template`, `may have reached Azure`, `DeploymentQuotaExceeded`, `because it wrote more than 64 MiB to`, `Workspace pin not found`, `A field that a newer Site Ops engine added needs that engine.`, `Warning (<N> Sites):` or `Did you mean one of:` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
+| `The trusted-root snapshot must be JSON Lines`, `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `holds more than 100,000 values`, `nests more than 100 levels deep`, `contains itself`, `which no Site file can hold`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `The artifact proof names a runner class`, `Missing required input`, `applies only when`, `contains an unresolved or unsupported template`, `may have reached Azure`, `DeploymentQuotaExceeded`, `because it wrote more than 64 MiB to`, `Workspace pin not found`, `A field that a newer Site Ops engine added needs that engine.`, `Warning (<N> Sites):` or `Did you mean one of:` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `This read did not start. It needs Azure CLI's TLS certificate verification` or `inputs.resource.tls-verification-disabled` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `This read did not start. It needs the active Azure CLI cloud's Resource Manager endpoint` or `inputs.resource.invalid-endpoint` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `inputs.resource.throttled` or `inputs.resource.server-error` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |

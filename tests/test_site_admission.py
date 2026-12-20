@@ -13,7 +13,8 @@ import time
 import tracemalloc
 from collections import OrderedDict, deque, namedtuple
 from collections.abc import Collection, Mapping, Sequence
-from datetime import date
+from datetime import date, datetime, timedelta, timezone, tzinfo
+from enum import Enum, IntEnum
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -47,12 +48,14 @@ from siteops.models import (
     Site,
     SiteLayer,
     read_site_value,
+    site_containers,
 )
 from siteops.orchestrator import Orchestrator
 from siteops.planning import (
     DeploymentOperation,
     LiteralValue,
     PlanIntent,
+    PlanNotExecutableError,
     PlanStatus,
     resolve_plan_value,
 )
@@ -769,14 +772,15 @@ def test_a_caller_change_of_type_above_a_listed_setting_reads_the_site_as_one_la
 
 
 def test_a_deep_value_under_a_renamed_setting_is_admitted_without_recursion(root):
-    """The value form that admission compares is built without recursion, so a value that nests 400
-    mappings is admitted, and a wide nested value costs about its size rather than its size times its depth."""
+    """The value form that admission compares is built without recursion, so a value that nests 90 mappings,
+    near the depth limit, is admitted, and a wide nested value costs about its size rather than its size times its
+    depth."""
     interface = _interface(root, {BAG_NEW: False}, [(BAG_OLD, BAG_NEW)])
     node: dict = {"n": 1}
-    for depth in range(400):
+    for depth in range(90):
         node = {f"n{depth}": node}
     wide = {f"k{index}": index for index in range(20000)}
-    for depth in range(200):
+    for depth in range(90):
         wide = {f"n{depth}": wide}
     for deep in (node, wide):
         layers = (SiteLayer("sites/fleet.yaml", {"parameters": {"oldBag": copy.deepcopy(deep)}}),
@@ -1244,7 +1248,7 @@ def test_a_mapping_in_two_places_admits_as_two_mappings_in_either_order(root, sh
 
 
 _COLLECTIONS = {
-    "set": lambda: {"a"}, "frozenset": lambda: frozenset({"a"}),
+    "set": lambda: {"a"},
     "dict": lambda: {"k": 1}, "OrderedDict": lambda: OrderedDict(k=1),
     "list": lambda: ["a"], "list subclass": lambda: type("Tagged", (list,), {})(["a"]),
     "tuple": lambda: ("a",), "namedtuple": lambda: namedtuple("Point", "a")("a"),
@@ -1252,7 +1256,7 @@ _COLLECTIONS = {
 
 
 @pytest.mark.parametrize("first,second", [
-    ("set", "frozenset"), ("frozenset", "set"), ("dict", "OrderedDict"), ("list", "list subclass"),
+    ("dict", "OrderedDict"), ("list", "list subclass"),
     ("tuple", "namedtuple"),
 ])
 def test_one_orchestrator_gives_each_collection_type_as_a_new_one_does(root, first, second):
@@ -1274,9 +1278,8 @@ _COLLIDING = [1 + index * (2 ** 61 - 1) for index in range(5)]
 
 @pytest.mark.parametrize("value", [
     pytest.param(lambda: set(_COLLIDING), id="set"),
-    pytest.param(lambda: frozenset(_COLLIDING), id="frozenset"),
     pytest.param(lambda: {"box": [set(_COLLIDING)]}, id="set in a list in a mapping"),
-    pytest.param(lambda: {frozenset(_COLLIDING), frozenset(_COLLIDING[:4])}, id="sets in a set"),
+    pytest.param(lambda: {tuple(_COLLIDING), tuple(_COLLIDING[:4])}, id="tuples in a set"),
     pytest.param(None, id="YAML !!set"),
 ])
 def test_a_set_under_an_old_name_admits_again_as_it_was_admitted(root, value):
@@ -1298,6 +1301,370 @@ def test_a_set_under_an_old_name_admits_again_as_it_was_admitted(root, value):
     admitted = orchestrator.admitted_site(site)
     assert orchestrator.admitted_site(admitted).parameters == admitted.parameters
     assert orchestrator.carried_site(admitted).parameters == {"newBag": admitted.parameters["oldBag"]}
+
+
+DEEP = "holds a value that nests more than 100 levels deep. Write it with fewer levels."
+_NESTINGS = {
+    "list": lambda value: [value],
+    "mapping": lambda value: {"k": value},
+    "tuple": lambda value: (value,),
+    "tuples in a set": lambda value: (value,),
+    "pairs": lambda value: [("k", value)],
+}
+
+
+def _nested_value(kind, depth=1_200):
+    value = "leaf"
+    for _ in range(depth):
+        value = _NESTINGS[kind](value)
+    return {value} if kind == "tuples in a set" else value
+
+
+@pytest.mark.parametrize("kind", _NESTINGS)
+def test_a_value_nested_past_the_depth_limit_is_refused_on_every_admission_route(root, kind):
+    """4990596708: the walk checks the depth before it reads into a collection, so a Site built in Python whose
+    value nests 1,200 levels deep is refused with a diagnostic by admission, by the Orchestrator and by validation,
+    rather than exhausting the stack."""
+    site = Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus", labels={"environment": "dev"},
+                properties={"box": _nested_value(kind)})
+    expected = [("content.site-too-large", f"Site 'plant-a' {DEEP}")]
+    with pytest.raises(ContentError) as refused:
+        admit_site(site, INTERFACE, INTERFACE.feature_names)
+    assert [(refused.value.diagnostic.code, str(refused.value))] == expected
+    orchestrator = Orchestrator(root)
+    assert [(item.code, item.private_detail) for item in orchestrator._admit(site).diagnostics] == expected
+    result = orchestrator.validate(root / "manifests" / "widget.yaml", sites=[site])
+    assert [(item.code, item.private_detail) for item in result.diagnostics] == expected
+
+
+FORMS = "mappings, lists, tuples, sets, strings, numbers, booleans, null, dates or bytes"
+UNSUPPORTED = "holds a {role} of type {kind}, which no Site file can hold. Use " + FORMS + "."
+
+
+class _Opaque:
+    """An object of a type that the Site loader never builds, holding lists nested 1,200 deep."""
+
+    def __init__(self):
+        self.payload = _nested_value("list")
+
+
+def _deep_key():
+    key = "k"
+    for _ in range(600):
+        key = (key,)
+    return key
+
+
+# Values that only a Site built in Python can hold, each past the Site value limits or of a type that no Site
+# file holds, with the code and message that refuse it.
+_TOO_DEEP = {
+    "nested lists": (lambda: {"properties": {"box": _nested_value("list", 1_215)}}, "content.site-too-large", DEEP),
+    "a key of nested tuples under an old name": (
+        lambda: {"parameters": {OLD: {_deep_key(): 1}}}, "content.site-too-large", DEEP),
+    "an object holding nested lists": (lambda: {"properties": {"box": _Opaque()}}, "content.invalid-type",
+                                       UNSUPPORTED.format(role="value", kind="_Opaque")),
+    # RUP7-A: an object as a mapping key, under the old name, so the carried view copies it too.
+    "an object as a mapping key under an old name": (
+        lambda: {"parameters": {OLD: {_Opaque(): 1}}}, "content.invalid-type",
+        UNSUPPORTED.format(role="mapping key", kind="_Opaque")),
+    # RUP7-C: ordinary lists, nested deep, in requiredFeatures.
+    "nested lists in requiredFeatures": (
+        lambda: {"required_features": (_nested_value("list", 1_215), _nested_value("list", 1_215))},
+        "content.site-too-large", DEEP),
+}
+_ROUTES = ["admit_site", "_admit", "validate", "plan --describe", "plan", "deploy", "admitted_site", "carried_site",
+           "site_to_save", "declare_needed_features", "resolve_parameters"]
+
+
+@pytest.mark.usefixtures("deterministic_local_tools")
+@pytest.mark.parametrize("route", _ROUTES)
+@pytest.mark.parametrize("shape", _TOO_DEEP)
+def test_a_site_value_no_site_file_can_hold_is_refused_on_every_public_route(root, shape, route):
+    """RUP6-A, RUP6-B, RUP7-A and RUP7-C: every public route that reads a Site a caller passes copies it under the
+    Site value limits first, its `requiredFeatures` included, so a value too deep, in a value or a mapping key, ends in
+    `content.site-too-large`, and an object of a type that no Site file holds ends in `content.invalid-type`, rather
+    than in `RecursionError`."""
+    fields, code, detail = _TOO_DEEP[shape]
+    site = Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus", labels={"environment": "dev"},
+                **fields())
+    expected = (code, f"Site 'plant-a' {detail}")
+    manifest = root / "manifests" / "widget.yaml"
+    orchestrator = Orchestrator(root, executor=_executor())
+    if route in ("_admit", "validate"):
+        result = orchestrator._admit(site) if route == "_admit" else orchestrator.validate(manifest, sites=[site])
+        assert [(item.code, item.private_detail) for item in result.diagnostics] == [expected]
+    elif route == "deploy":
+        # Deploy prepares the plan and refuses one that cannot execute, before any deployment starts.
+        with pytest.raises(PlanNotExecutableError) as refused:
+            orchestrator.deploy(manifest, sites=[site])
+        assert expected in [(item.code, item.detail) for item in refused.value.result.diagnostics]
+        assert orchestrator.executor.deployments == []
+    elif route.startswith("plan"):
+        intent = PlanIntent.DESCRIBE if route == "plan --describe" else PlanIntent.EXECUTABLE
+        result = orchestrator.build_plan(manifest, intent=intent, sites=[site])
+        assert result.status is PlanStatus.INVALID
+        assert expected in [(item.code, item.detail) for item in result.diagnostics]
+    else:
+        loaded = orchestrator.load_manifest(manifest)
+        call = {
+            "admit_site": lambda: admit_site(site, INTERFACE, INTERFACE.feature_names),
+            "admitted_site": lambda: orchestrator.admitted_site(site),
+            "carried_site": lambda: orchestrator.carried_site(site),
+            "site_to_save": lambda: orchestrator.site_to_save(site),
+            "declare_needed_features": lambda: orchestrator.declare_needed_features(site),
+            "resolve_parameters": lambda: orchestrator.resolve_parameters(loaded.steps[0], site, loaded),
+        }[route]
+        with pytest.raises(ContentError) as refused:
+            call()
+        assert (refused.value.diagnostic.code, str(refused.value)) == expected
+
+
+
+def _types(value, found: set) -> set:
+    """Every type of a value, its mapping keys and its members, at any depth."""
+    found.add(type(value))
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _types(key, found)
+            _types(item, found)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            _types(item, found)
+    return found
+
+
+def test_a_site_holds_exactly_the_types_the_site_loaders_build():
+    """R-1: the types a Site may hold are what the YAML loader's constructors build, which LOADER_FIXTURES pins to its
+    constructor table, with a date and time beside a date, and the JSON loaders build a subset of them."""
+    built: set = set()
+    for tag, (_, text, _) in LOADER_FIXTURES.items():
+        _types(yamlio.load(f"{{key: !<{tag}> {text}}}"), built)
+    _types(yamlio.load("{moment: 2026-01-01T10:00:00+02:00}"), built)
+    assert built == {*site_admission._SITE_SCALARS, *site_admission._SITE_COLLECTIONS}
+    assert _types(json.loads('{"a": [1, 1.5, "s", true, null, {}]}'), set()) <= built
+
+
+class _Tier(str, Enum):
+    GOLD = "gold"
+
+
+class _Count(IntEnum):
+    TWO = 2
+
+
+class _Day(date):
+    pass
+
+
+class _Moment(datetime):
+    pass
+
+
+class _Zone(tzinfo):
+    """A time zone of a type that YAML never builds."""
+
+    def utcoffset(self, moment):
+        return timedelta(0)
+
+
+_StrEnum = getattr(__import__("enum"), "StrEnum", None)
+_Point = namedtuple("_Point", "x y")
+_OFFSET = timezone(timedelta(hours=2))
+
+
+def _ordered():
+    mapping = OrderedDict(a=1, b=2, c=3)
+    mapping.move_to_end("a")
+    return mapping
+
+
+@pytest.mark.parametrize("value,expected", [
+    pytest.param(_ordered, {"b": 2, "c": 3, "a": 1}, id="OrderedDict after move_to_end"),
+    pytest.param(lambda: _Point(1, [2]), (1, [2]), id="namedtuple"),
+    pytest.param(lambda: _Tier.GOLD, "gold", id="(str, Enum) member"),
+    pytest.param(lambda: _StrEnum("Mode", {"PRO": "pro"}).PRO, "pro", id="StrEnum member",
+                 marks=pytest.mark.skipif(_StrEnum is None, reason="StrEnum needs Python 3.11")),
+    pytest.param(lambda: _Count.TWO, 2, id="IntEnum member"),
+    pytest.param(lambda: _Day(2026, 1, 2), date(2026, 1, 2), id="date subclass"),
+    pytest.param(lambda: _Moment(2026, 1, 2, 3, tzinfo=_OFFSET), datetime(2026, 1, 2, 3, tzinfo=_OFFSET),
+                 id="datetime subclass with an offset"),
+    pytest.param(lambda: {_Tier.GOLD: [_Count.TWO]}, {"gold": [2]}, id="enum key and member"),
+])
+def test_a_subclass_of_a_type_a_site_file_holds_is_read_as_that_type(value, expected):
+    """The walk reads a subclass through its base type's own methods, so an OrderedDict keeps the order its own
+    items give, and an enum member gives its value, with the base type, as a Site file would hold it."""
+    copied = site_admission.bounded_site_value(value(), "Site 'plant-a'")
+    assert copied == expected and _shape(copied) == _shape(expected)
+    if isinstance(expected, dict):
+        assert list(copied) == list(expected)
+
+
+class _Endless(list):
+    """A list whose iterator never ends its own recursion."""
+
+    def __iter__(self):
+        return iter(self)
+
+
+class _EndlessMapping(dict):
+    """A mapping whose items never end their own recursion."""
+
+    def items(self):
+        return self.items()
+
+
+class _Tagged(str):
+    """A string that a tag tells apart from the same text, so two of them can be different keys."""
+
+    def __new__(cls, text, tag):
+        value = super().__new__(cls, text)
+        value.tag = tag
+        return value
+
+    def __eq__(self, other):
+        return isinstance(other, _Tagged) and str.__eq__(self, other) and self.tag == other.tag
+
+    def __hash__(self):
+        return hash((str.__str__(self), self.tag))
+
+
+class _Claims:
+    """An object whose `__class__` claims a type it is not, so `isinstance` would take it for one."""
+
+    def __init__(self, claimed):
+        self._claimed = claimed
+
+    @property
+    def __class__(self):
+        return self._claimed
+
+    def __iter__(self):
+        return iter([1])
+
+    def __hash__(self):
+        return 1
+
+
+READ = "whose members cannot be read. Write it as a plain mapping, list, tuple or set."
+EQUAL = "holds two mapping keys or set members that are equal once read as the types a Site file holds. Keep one of them."
+
+
+@pytest.mark.parametrize("value,detail", [
+    pytest.param(lambda: frozenset({"a"}), UNSUPPORTED.format(role="value", kind="frozenset"), id="frozenset"),
+    pytest.param(lambda: Path("x"), UNSUPPORTED.format(role="value", kind="WindowsPath" if sys.platform == "win32"
+                                                         else "PosixPath"), id="path"),
+    pytest.param(lambda: deque([1]), UNSUPPORTED.format(role="value", kind="deque"), id="deque"),
+    pytest.param(lambda: {_Opaque(): 1}, UNSUPPORTED.format(role="mapping key", kind="_Opaque"), id="object key"),
+    pytest.param(lambda: {frozenset({"a"}): 1}, UNSUPPORTED.format(role="mapping key", kind="frozenset"),
+                 id="frozenset key"),
+    pytest.param(lambda: datetime(2026, 1, 1, tzinfo=_Zone()),
+                 UNSUPPORTED.format(role="value", kind="datetime with a _Zone time zone"), id="another time zone"),
+    pytest.param(lambda: _Endless([1]), "holds a _Endless " + READ, id="a list whose iterator recurses"),
+    pytest.param(lambda: _EndlessMapping(a=1), "holds a _EndlessMapping " + READ, id="a mapping whose items recurse"),
+    pytest.param(lambda: {_Tagged("k", 1): 1, _Tagged("k", 2): 2}, EQUAL, id="two keys equal once copied"),
+    pytest.param(lambda: {_Tagged("k", 1), _Tagged("k", 2)}, EQUAL, id="two set members equal once copied"),
+    *(pytest.param(lambda claimed=claimed: _Claims(claimed), UNSUPPORTED.format(role="value", kind="_Claims"),
+                   id=f"an object that claims {claimed.__name__}") for claimed in (str, int, bytes, list, dict)),
+    pytest.param(lambda: {_Claims(str): 1}, UNSUPPORTED.format(role="mapping key", kind="_Claims"),
+                 id="a key that claims str"),
+])
+def test_a_value_no_site_file_can_hold_is_refused_with_the_supported_forms(value, detail):
+    """R-1: anything other than the types the Site loaders build, or a subclass of one that cannot be read as that
+    type, is refused with `content.invalid-type`, never `RecursionError`, and never merged into another key."""
+    with pytest.raises(ContentError) as refused:
+        site_admission.bounded_site_value({"box": value()}, "Site 'plant-a'")
+    assert (refused.value.diagnostic.code, str(refused.value)) == ("content.invalid-type", f"Site 'plant-a' {detail}")
+
+
+def test_a_plan_keeps_the_caller_isolated_from_a_key_it_changes(root):
+    """RUP7-B: the copy reads a key of a string subclass as a plain string, so a caller that changes the key's own
+    state after the plan copied its Site changes nothing the plan reads."""
+    key = _Tagged("widgetName", 1)
+    site = Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus", labels={"environment": "dev"},
+                properties={"box": {key: "x"}})
+    copied = site_admission.private_site_copy(site)
+    key.tag = 2
+    (copied_key,) = copied.properties["box"]
+    assert type(copied_key) is str and copied.properties["box"] == {"widgetName": "x"}
+
+
+def test_feature_names_are_compared_only_as_text(root):
+    """RUP7-C: a name that is not text is refused as an invalid name, each one, with no comparison that reads into
+    it, and a name listed twice is read once."""
+    site = Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus", labels={"environment": "dev"},
+                required_features=([1], [1], "step-reports/v1", "step-reports/v1"))
+    diagnostics = admit_site(site, INTERFACE, INTERFACE.feature_names).diagnostics
+    assert [(item.code, item.private_detail.split(".")[0]) for item in diagnostics] == [
+        ("content.invalid-type", "Site 'plant-a' lists an invalid feature name, of another type"),
+    ] * 2
+
+
+def test_site_from_data_copies_the_callers_data_under_the_limits():
+    """RUP7-D: data a caller passes without layers is read under the Site value limits, and the Site keeps its own
+    copy, so a later change to the caller's data changes nothing."""
+    data = {"name": "plant-a", "subscription": "00000000-0000-0000-0000-000000000001", "location": "eastus",
+            "labels": {"environment": "dev"}}
+    site = Site.from_data(data, source="python", default_name="plant-a")
+    data["labels"]["environment"] = "prod"
+    assert site.labels == {"environment": "dev"} and site._layers[0].data["labels"] == {"environment": "dev"}
+    with pytest.raises(ContentError) as refused:
+        Site.from_data({**data, "properties": {"box": _nested_value("list")}}, source="python", default_name="x")
+    assert (refused.value.diagnostic.code, str(refused.value)) == ("content.site-too-large", f"Site 'python' {DEEP}")
+
+
+EVERY_TAG = (
+    "properties:\n"
+    "  binary: !!binary eA==\n  flag: true\n  ratio: 0.5\n  count: 7\n  box: {a: [b]}\n  nothing: null\n"
+    "  ordered: !!omap [{a: 1}, {b: 2}]\n  pairs: !!pairs [{a: 1}, {a: 2}]\n  items: [a, [b]]\n"
+    "  members: !!set {a, b}\n  text: text\n  day: 2026-01-01\n  moment: 2026-01-01T10:00:00+02:00\n"
+)
+
+
+@pytest.mark.parametrize("route", ["Site file", "--site-file", "answer file", "JSON answer file", "saved Site"])
+def test_every_input_route_reads_what_the_site_loaders_build(root, tmp_path, route):
+    """R-1: a Site file that holds a value of every YAML tag, a Site read with `--site-file`, answers from a YAML or
+    JSON file, and a Site that `inputs` saves are each admitted with the values and types they hold."""
+    orchestrator = Orchestrator(root)
+    if route in ("Site file", "--site-file"):
+        path = root / "sites" / "plant-a.yaml"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(SITE_HEADER + EVERY_TAG, encoding="utf-8")
+        site = orchestrator.load_site("plant-a") if route == "Site file" else load_direct_site(path)
+    else:
+        answers = {"siteName": "plant-a", "subscription": "00000000-0000-0000-0000-000000000001",
+                   "resourceGroup": "rg-plant-a", "location": "eastus", ALL: False}
+        values = tmp_path / ("answers.json" if route == "JSON answer file" else "answers.yaml")
+        document = {"apiVersion": "siteops.inputs/v1", "kind": "SiteInputValues", "values": answers}
+        values.write_text(json.dumps(document) if route == "JSON answer file" else yaml.safe_dump(document),
+                          encoding="utf-8")
+        site = load_contract(root / "manifests" / "widget.yaml").resolve(values_file=values)
+        if route == "saved Site":
+            saved = tmp_path / "saved.yaml"
+            saved.write_text(yaml.safe_dump(cli._site_for_file(orchestrator.site_to_save(site)), sort_keys=False),
+                             encoding="utf-8")
+            site = load_direct_site(saved)
+    admitted = orchestrator.admitted_site(site)
+    assert _shape(site_containers(admitted)) == _shape(site_containers(site))
+    assert orchestrator.validate(root / "manifests" / "widget.yaml", sites=[site]).diagnostics == ()
+
+
+def test_the_depth_limit_reads_a_value_at_the_limit_and_refuses_one_level_more():
+    """The limit counts the collections on the way to a value, so 100 nested lists are read, and 101 are not."""
+    assert site_admission.bounded_site_value(_nested_value("list", 100), "Site 'plant-a'") == _nested_value("list", 100)
+    with pytest.raises(ContentError, match=DEEP):
+        site_admission.bounded_site_value(_nested_value("list", 101), "Site 'plant-a'")
+
+
+def test_a_site_file_nested_past_the_depth_limit_fails_to_load(root):
+    """A Site file is read under the same limit as it loads, naming the file."""
+    (root / "sites").mkdir(exist_ok=True)
+    path = root / "sites" / "plant-a.yaml"
+    path.write_text(SITE_HEADER + "properties:\n  box: " + "[" * 150 + "leaf" + "]" * 150 + "\n", encoding="utf-8")
+    with pytest.raises(ContentError) as refused:
+        Orchestrator(root).load_site("plant-a")
+    assert (refused.value.diagnostic.code, str(refused.value)) == ("content.site-too-large", f"sites/plant-a.yaml {DEEP}")
+    assert [item.code for item in _validate(root).diagnostics if item.code == "content.site-too-large"] == [
+        "content.site-too-large"]
 
 
 @pytest.mark.parametrize("kind", ["itself", "repeated"])
@@ -1351,13 +1718,16 @@ def test_a_list_that_a_tuple_in_it_holds_is_refused_as_containing_itself(root):
     assert refused.value.diagnostic.code == "content.site-too-large"
 
 
-def test_a_tuple_or_frozenset_in_a_site_keeps_its_value_through_admission(root):
-    """The walk reads into a tuple or frozenset and gives it back with its type, as admission did before."""
+def test_a_tuple_or_set_in_a_site_keeps_its_value_through_admission(root):
+    """The walk reads into a tuple or set and gives it back with its type, as admission did before. It reads a
+    mapping key that is a tuple too, and keeps it and every other key as the Site holds it."""
     site = Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus",
-                properties={"box": ("a", ["b"]), "kept": frozenset({"c", ("d",)})})
+                properties={"box": ("a", ["b"]), "kept": {"c", ("d",)},
+                            "keyed": {("e", ("f",)): 1, 2: "two", None: 3}})
     admitted = Orchestrator(root).admitted_site(site).properties
     assert admitted["box"] == ("a", ["b"])
-    assert type(admitted["kept"]) is frozenset and admitted["kept"] == {"c", ("d",)}
+    assert type(admitted["kept"]) is set and admitted["kept"] == {"c", ("d",)}
+    assert admitted["keyed"] == {("e", ("f",)): 1, 2: "two", None: 3}
 
 
 def test_each_member_of_a_yaml_set_counts_toward_the_value_limit(root):
@@ -1376,7 +1746,7 @@ def test_each_member_of_a_yaml_set_counts_toward_the_value_limit(root):
     assert refused.value.diagnostic.code == "content.site-too-large"
 
 
-@pytest.mark.parametrize("members", [set, frozenset])
+@pytest.mark.parametrize("members", [set])
 def test_a_python_set_past_the_value_limit_is_refused(root, members):
     site = Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus",
                 properties={"box": members(range(100_000))})
@@ -1455,7 +1825,12 @@ def _loader_coverage_problems(loader) -> list[str]:
                 continue
             count = _value_count(document)
             patch.setattr(site_admission, "_MAX_SITE_VALUES", count)
-            if _shape(site_admission.bounded_site_value(document, "Site 'plant-a'")) != _shape(document):
+            try:
+                copied = site_admission.bounded_site_value(document, "Site 'plant-a'")
+            except ContentError:
+                problems.append(f"The walk refuses what {tag} builds.")
+                continue
+            if _shape(copied) != _shape(document):
                 problems.append(f"The walk changed what {tag} built.")
             patch.setattr(site_admission, "_MAX_SITE_VALUES", count - 1)
             try:
@@ -1513,11 +1888,11 @@ def test_the_loader_guard_fails_closed_when_the_constructors_change(change):
 
 @pytest.mark.parametrize(("text", "problem"), [
     ("[a, [b]]", "builds an empty collection"),
-    ("[1, 2]", "counted fewer"),
+    ("[1, 2]", "refuses"),
 ])
 def test_the_loader_guard_needs_a_fixture_with_members_that_the_walk_counts(monkeypatch, text, problem):
     """A fixture for the deque constructor that builds an empty deque shows nothing, and one with members shows
-    that the walk does not read a deque."""
+    that the walk refuses a deque, a type that no Site file holds."""
     tag = "tag:example.com,2026:numbers"
     monkeypatch.setitem(LOADER_FIXTURES, tag, ("_numbers", text, deque))
     problems = _loader_coverage_problems(_probe(lambda registry: registry.update({tag: _numbers})))
@@ -1548,8 +1923,8 @@ def test_the_value_walk_holds_memory_in_proportion_to_a_chain_s_depth():
     lists nested D deep cost D squared, where one path that the walk adds to and removes from costs D."""
     # The first walk also fills caches that later walks reuse, so it is not measured.
     _walk_peak(10)
-    shallow, deep = _walk_peak(100), _walk_peak(300)
-    assert deep <= 2_000 * 300 and deep < 4.5 * shallow, (shallow, deep)
+    shallow, deep = _walk_peak(30), _walk_peak(90)
+    assert deep <= 2_000 * 90 and deep < 4.5 * shallow, (shallow, deep)
 
 
 def test_yaml_pairs_count_toward_the_value_limit(root):

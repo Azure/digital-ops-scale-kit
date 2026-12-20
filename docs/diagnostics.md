@@ -83,6 +83,14 @@ the file. Remove a `null` to inherit the value, or set the type the setting
 takes, such as `true` or `false` without quotes for a boolean, or a mapping
 above it.
 
+A Site built in Python holds only the keys and values that a Site file can:
+mappings, lists, tuples, sets, strings, numbers, booleans, null, dates, and
+bytes, with a date and time in a fixed offset or none. A subclass of one,
+such as `OrderedDict` or a string enum, is read as that type. Any other key
+or value, such as a `frozenset`, a path or another object, is refused with
+this code, and so are two keys or set members that are equal once read that
+way.
+
 ## content.required-value-empty
 
 Give the required field a value. Remove an empty Site scalar when its value
@@ -202,16 +210,20 @@ shipped AIO content. See
 ## content.site-too-large
 
 A Site, or a file it merges, holds more than 100,000 values, counting each
-use of a YAML alias, or a mapping or list that contains itself. Site Ops
+use of a YAML alias, nests more than 100 levels deep, or holds a mapping or
+list that contains itself. Site Ops
 reads each Site file in bounded memory and time as it loads, before it
 merges the file with its parents and overlays or lists its values, and
 checks the Site that the files merge into the same way, so the Site fails
 to load. A command that loads every Site, such as one that selects Sites by
 label with `-l`, also reports it when the Site is not selected.
-Validation refuses a Site built in Python past the limit the same way.
+Validation, planning and deployment refuse a Site built in Python past
+either limit the same way, including one whose mapping key or
+`requiredFeatures` nests too deep.
 Local output names the file, the files that the Site merges, or the Site
-when it has no file. Write repeated values with fewer YAML aliases, and
-remove any alias that refers back to the value that holds it.
+when it has no file. Write repeated values with fewer YAML aliases, nest
+values in fewer levels, and remove any alias that refers back to the value
+that holds it.
 
 ## content.step-type-unsupported
 
@@ -296,9 +308,9 @@ letters, two in a longer word, and only a swap of two letters in a 3 letter
 word. The edits keep every number and punctuation mark and never edit a
 version that the setting's name holds, such as `v2`. A letter that the key
 attaches to a number is edited like any other, so `registerV7` can warn for
-`registerx7`. A key that leaves out, adds or rewords a word, or changes two
-letters together at the start or end of a word other than by swapping them,
-such as `un` in `uninstall`, does not warn, since it can
+`registerx7`. A key that leaves out, adds or rewords a word, or makes two
+edits together at the start or end of a word other than a swap, such as `un`
+in `uninstall` or `pr` for `d` in `deactivate`, does not warn, since it can
 mean another setting, so check that the plan lists each setting you set under
 `Settings changed from their defaults:`.
 When two to four settings are equally close, the warning names them all. A misspelled setting

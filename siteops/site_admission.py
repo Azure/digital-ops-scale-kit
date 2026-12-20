@@ -19,6 +19,7 @@ import copy
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -74,11 +75,16 @@ def feature_diagnostics(site: Site, provided: frozenset[str]) -> tuple[ContentDi
     without loading, so it repeats both.
     """
     diagnostics = []
-    # A list rather than a set, since a Site built in Python can hold a value that is not hashable.
+    # Each name once. Any other item is kept as it is, with no comparison that could read into it, and is
+    # refused below as an invalid name.
     features: list[Any] = []
+    seen: set[str] = set()
     for feature in site.required_features:
-        if feature not in features:
-            features.append(feature)
+        if isinstance(feature, str):
+            if feature in seen:
+                continue
+            seen.add(feature)
+        features.append(feature)
     if len(features) > MAX_REQUIRED_FEATURES:
         diagnostics.append(ContentDiagnostic(
             "content.invalid-type", f"Site '{site.name}' lists more than 64 features. List at most 64.",
@@ -224,47 +230,104 @@ def _merged_templated(files: list[dict[str, Any]], mapping: tuple[str, ...]) -> 
     return names
 
 
-def _private_copy(site: Site) -> Site:
+def private_site_copy(site: Site) -> Site:
     """Return a private copy of a Site and each file it merged, with the names its files wrote.
 
     The copy holds each mapping and list once at each path, so a write at
     one path never reaches another path that YAML aliases or Python
-    references made share it.
+    references made share it. Admission and the plan each take one before
+    they read a Site that a caller passes.
 
     Raises:
-        ContentError: `content.site-too-large`, when the Site, or a file it
-            merged, holds more than 100,000 values, counting each use of a
-            YAML alias, or a value that contains itself.
+        ContentError: `content.site-too-large`, when the Site, a file it
+            merged or its `requiredFeatures`, holds more than 100,000 values,
+            counting each use of a YAML alias, nests more than 100 levels
+            deep, or holds a value that contains itself, and
+            `content.invalid-type` when it holds a key or value of a type
+            that no Site file can hold.
     """
     containers = bounded_site_value(site_containers(site), f"Site '{site.name}'")
+    features = bounded_site_value(tuple(site.required_features), f"Site '{site.name}'")
     layers = tuple(
         replace(layer, data=bounded_site_value(layer.data, layer.origin, layer.path)) for layer in site._layers
     )
-    return replace(site, **containers, _layers=layers)
+    return replace(site, **containers, required_features=features, _layers=layers)
 
 
 # Far above the values any Site holds, so a value that YAML aliases repeat
 # many times over is refused rather than copied without end.
 _MAX_SITE_VALUES = 100_000
+# Far deeper than any Site nests, as for a parameter file, and shallow enough
+# that the walk and every later step that recurses into a value stay well
+# within Python's recursion limit.
+_MAX_SITE_DEPTH = 100
 SITE_TOO_LARGE = "content.site-too-large"
-# Every collection the Site loader builds: a mapping, a list, the tuples that
-# !!pairs and !!omap hold and the set that !!set loads, and the frozenset that a
-# Site built in Python can hold. The walk reads into each, keeping its type, so
-# each member counts toward the limit. A test derives the loader's types.
-_SITE_COLLECTIONS = (dict, list, tuple, set, frozenset)
+# The types the Site loaders build, and so the only ones a Site holds: what the
+# YAML loader's constructors build, which a test derives from its constructor
+# table, and of which the JSON loaders for answer and parameter files build a
+# subset. A mapping, a list, the tuples that !!pairs and !!omap hold and the
+# set that !!set loads are walked, so each member counts toward the limits. A
+# subclass of one of these types, such as OrderedDict or a string enum, is
+# read as that type.
+_SITE_COLLECTIONS = (dict, list, tuple, set)
+_SITE_SCALARS = (type(None), bool, int, float, str, bytes, date, datetime)
+_SITE_FORMS = "mappings, lists, tuples, sets, strings, numbers, booleans, null, dates or bytes"
+_UNSUPPORTED = object()
+
+
+def _plain_scalar(node: Any) -> Any:
+    """Return a scalar that the Site loaders build, as its own type, or `_UNSUPPORTED` for any other value.
+
+    A subclass is read through its base type's own methods, so no override
+    runs and a `(str, Enum)` member gives its value. A date and time keeps
+    only a fixed offset, the one time zone that YAML builds. The type is
+    read with `type()`, never `isinstance`, which an object's `__class__`
+    can claim.
+    """
+    kind = type(node)
+    if kind in _SITE_SCALARS and kind is not datetime:
+        return node
+    if issubclass(kind, datetime):
+        zone = datetime.tzinfo.__get__(node)
+        if zone is not None and type(zone) is not timezone:
+            return _UNSUPPORTED
+        if kind is datetime:
+            return node
+        parts = (getattr(datetime, part).__get__(node)
+                 for part in ("year", "month", "day", "hour", "minute", "second", "microsecond"))
+        return datetime(*parts, zone, fold=datetime.fold.__get__(node))
+    if issubclass(kind, date):
+        return date(date.year.__get__(node), date.month.__get__(node), date.day.__get__(node))
+    if issubclass(kind, str):
+        return str.__str__(node)
+    if issubclass(kind, int):
+        return int.__int__(node)
+    if issubclass(kind, float):
+        return float.__float__(node)
+    if issubclass(kind, bytes):
+        return bytes(memoryview(node))
+    return _UNSUPPORTED
 
 
 def bounded_site_value(value: Any, owner: str, source: Path | None = None) -> Any:
-    """Copy a value so that each collection in it sits at one path.
+    """Copy a value so that each collection in it sits at one path, holding only what a Site file can hold.
 
     Loading reads each Site file through this before any merge, provenance
-    walk or listing reads it, and admission reads a Site and its files
-    through it again, since a Site built in Python was never loaded.
+    walk or listing reads it, and admission and the plan read a Site and
+    its files through it again, since a Site built in Python was never
+    loaded. Each key and value is one of the types the Site loaders build,
+    and a subclass of one is copied as that type. A mapping key that is a
+    tuple is read as a value is, and any other key keeps its value.
 
     Raises:
         ContentError: `content.site-too-large`, naming `owner`, when the value
             holds more than 100,000 values, counting each use of a YAML alias,
-            or a mapping or list that contains itself.
+            nests more than 100 collections deep, or holds a mapping or list
+            that contains itself. `content.invalid-type` when it holds a key
+            or value of another type, a collection whose members cannot be
+            read, or two keys or set members that are equal once copied. The
+            walk checks the depth before it reads into a collection, so it
+            never recurses past that depth.
     """
     count = 0
     # The collections on the path from the top to the node being read. A collection is on it only while the
@@ -272,8 +335,38 @@ def bounded_site_value(value: Any, owner: str, source: Path | None = None) -> An
     # that holds itself is found on the path. Adding on entry and removing on exit costs the same at any depth.
     path: set[int] = set()
 
-    def refused(detail: str) -> ContentError:
-        return ContentError(f"{owner} {detail}", code=SITE_TOO_LARGE, subject="site", source=source)
+    def refused(detail: str, code: str = SITE_TOO_LARGE) -> ContentError:
+        return ContentError(f"{owner} {detail}", code=code, subject="site", source=source)
+
+    def unsupported(node: Any, role: str) -> ContentError:
+        kind = type(node).__name__
+        if issubclass(type(node), datetime):
+            kind = f"{kind} with a {type(datetime.tzinfo.__get__(node)).__name__} time zone"
+        return refused(f"holds a {role} of type {kind}, which no Site file can hold. Use {_SITE_FORMS}.",
+                       "content.invalid-type")
+
+    def members(node: Any) -> Any:
+        """A collection's members, as its own methods give them, so an OrderedDict keeps its order."""
+        try:
+            yield from (node.items() if issubclass(type(node), dict) else node)
+        except RecursionError:
+            raise refused(
+                f"holds a {type(node).__name__} whose members cannot be read. Write it as a plain mapping, list, "
+                "tuple or set.", "content.invalid-type",
+            ) from None
+
+    def key_of(key: Any) -> Any:
+        plain = _plain_scalar(key)
+        if plain is not _UNSUPPORTED:
+            return plain
+        if issubclass(type(key), tuple):
+            return copied(key)
+        raise unsupported(key, "mapping key")
+
+    def distinct(read: int, kept: int) -> None:
+        if kept != read:
+            raise refused("holds two mapping keys or set members that are equal once read as the types a Site file "
+                          "holds. Keep one of them.", "content.invalid-type")
 
     def copied(node: Any) -> Any:
         nonlocal count
@@ -283,22 +376,36 @@ def bounded_site_value(value: Any, owner: str, source: Path | None = None) -> An
                 f"holds more than {_MAX_SITE_VALUES:,} values, counting each use of a YAML alias. Write "
                 "repeated values with fewer aliases."
             )
-        if not isinstance(node, _SITE_COLLECTIONS):
-            return copy.deepcopy(node)
+        plain = _plain_scalar(node)
+        if plain is not _UNSUPPORTED:
+            return plain
+        kind = type(node)
+        if not issubclass(kind, _SITE_COLLECTIONS):
+            raise unsupported(node, "value")
         if id(node) in path:
             raise refused(
                 "holds a mapping or list that contains itself. Remove the YAML alias that refers back to it."
             )
+        if len(path) >= _MAX_SITE_DEPTH:
+            raise refused(f"holds a value that nests more than {_MAX_SITE_DEPTH} levels deep. Write it with fewer levels.")
         path.add(id(node))
         try:
-            if isinstance(node, dict):
-                return {key: copied(item) for key, item in node.items()}
-            items = [copied(item) for item in node]
-            if isinstance(node, list):
+            if issubclass(kind, dict):
+                mapping: dict[Any, Any] = {}
+                read = 0
+                for key, item in members(node):
+                    read += 1
+                    mapping[key_of(key)] = copied(item)
+                distinct(read, len(mapping))
+                return mapping
+            items = [copied(item) for item in members(node)]
+            if issubclass(kind, list):
                 return items
-            if isinstance(node, tuple):
+            if issubclass(kind, tuple):
                 return tuple(items)
-            return frozenset(items) if isinstance(node, frozenset) else set(items)
+            unique = set(items)
+            distinct(len(items), len(unique))
+            return unique
         finally:
             path.discard(id(node))
 
@@ -399,7 +506,7 @@ def admit_site(site: Site, interface: ContentInterface, provided: frozenset[str]
        renamed setting as written and leaves the others at their neutral
        values, so a Site that means the same to both stays usable on both.
     """
-    site = _private_copy(site)
+    site = private_site_copy(site)
     diagnostics = list(feature_diagnostics(site, provided))
     listed = interface.listed_paths
     if not listed and not interface.renamed:
