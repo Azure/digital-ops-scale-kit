@@ -100,28 +100,6 @@ siteops plan manifests/aio-install/manifest.yaml -l name=regions/eu/munich-dev
 # Both target the file at `sites/regions/eu/munich-dev.yaml`.
 ```
 
-### Renamed labels
-
-A selector on `validate`, `plan` and `deploy` reads labels as the selected
-content reads them. When the content
-[renames a label](content-interface.md#renamed-settings), the new name
-selects every Site with that value, whichever name the Site sets. The old
-name selects only the Sites that still set it, as a step condition that names
-it does. With `tier` renamed `widgetTier`, `-l widgetTier=gold` selects Sites
-that set `tier: gold` and Sites that set `widgetTier: gold`, while
-`-l tier=gold` selects only the first. This holds for `-l`, a Manifest
-`selector:` and the
-[label requirements for an explicit Site](#label-requirements-for-an-explicit-site).
-
-Rename the label in your selectors first, then in your Sites. A selector on
-the new name already selects both, while a selector on the old name stops
-selecting a Site once its file uses the new name.
-
-`siteops sites -l` matches labels as the Site files write them, since
-`siteops sites` inspects Site files without opening the content. To see the
-Sites that a selector targets, run
-`siteops plan <manifest> --describe -l <selector>`.
-
 ## Site identity
 
 Each deployable Site is reachable by three identifiers, all of which work in `-l name=`, in manifest `sites:` lists, and in `siteops sites <name>`:

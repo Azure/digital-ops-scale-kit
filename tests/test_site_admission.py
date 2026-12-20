@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 import threading
+import time
 import tracemalloc
 from collections import OrderedDict, deque, namedtuple
 from collections.abc import Collection, Mapping, Sequence
@@ -34,6 +35,8 @@ from siteops.diagnostics import (
     ContentError,
     public_entry,
     recording_warnings,
+    warning_code,
+    warning_site,
 )
 from siteops.executor import DeploymentResult
 from siteops.guided_inputs import load_contract, load_direct_site
@@ -53,7 +56,7 @@ from siteops.planning import (
     PlanStatus,
     resolve_plan_value,
 )
-from siteops.site_admission import admit_site, selection_labels
+from siteops.site_admission import admit_site, carried_site
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "interface-workspace"
@@ -159,8 +162,8 @@ def test_a_templated_parameter_name_is_refused_where_the_content_lists_settings(
         "validation can see which setting the Site sets."
     )
     summary = public_entry(REGISTRY["content.site-path-templated"].member, "site").summary
-    assert summary == ("A Site uses a template in a parameter name, or in a value above a renamed setting, where "
-                       "the content declares settings that validation checks.")
+    assert summary == ("A Site uses a template in a parameter name where the content declares settings that "
+                       "validation checks.")
 
 
 @pytest.mark.parametrize("parameters,codes", [
@@ -266,8 +269,9 @@ def test_a_renamed_setting_keeps_its_released_meaning_for_every_value(root, valu
     _write(root / "sites" / "plant-a.yaml", _site(parameters={OLD: value}))
     orchestrator = Orchestrator(root)
     assert _codes(orchestrator.validate(root / "manifests" / "widget.yaml")) == []
-    admitted = orchestrator.admitted_site(orchestrator.load_site("plant-a"))
-    assert admitted.parameters == {VAULT: value}
+    loaded = orchestrator.load_site("plant-a")
+    assert orchestrator.admitted_site(loaded).parameters == {OLD: value}
+    assert orchestrator.carried_site(loaded).parameters == {VAULT: value}
 
 
 def test_an_unselected_site_neither_warns_nor_fails(root, caplog):
@@ -362,16 +366,10 @@ def test_an_explicit_and_a_python_site_are_admitted_once(root, caplog):
 
 @pytest.mark.usefixtures("deterministic_local_tools")
 def test_references_to_a_renamed_setting_resolve_through_its_replacement(root):
-    interface = yaml.safe_load((root / "contracts" / "content-interface.yaml").read_text(encoding="utf-8"))
-    interface["features"][0]["sitePaths"].update({"properties.widget.mode": "standard", "labels.widgetTier": "basic"})
-    interface["deprecatedSitePaths"] += [
-        {"path": "properties.widget.legacyMode", "replacement": "properties.widget.mode"},
-        {"path": "labels.tier", "replacement": "labels.widgetTier"},
-    ]
-    _write(root / "contracts" / "content-interface.yaml", interface)
+    """A value reads a renamed parameter under either name when the Site writes the old name, and the Site keeps
+    the names its file wrote."""
     _write(root / "parameters" / "gold.yaml", {
-        "widgetName": "{{ site.properties.widget.legacyMode }}-{{ site.labels.tier }}",
-        ALL: f"{{{{ site.parameters.{OLD} }}}}",
+        "widgetName": f"x-{{{{ site.parameters.{VAULT} }}}}", ALL: f"{{{{ site.parameters.{OLD} }}}}",
     })
     manifest = yaml.safe_load((root / "manifests" / "widget.yaml").read_text(encoding="utf-8"))
     manifest["steps"][0].update({
@@ -380,203 +378,48 @@ def test_references_to_a_renamed_setting_resolve_through_its_replacement(root):
     })
     _write(root / "manifests" / "widget.yaml", manifest)
     _write(root / "sites" / "plant-a.yaml", _site(
-        labels={"environment": "dev", "tier": "gold"}, properties={"widget": {"legacyMode": "premium"}},
-        parameters={OLD: True},
+        labels={"environment": "dev", "tier": "gold"}, parameters={OLD: True},
     ))
-    result = Orchestrator(root).build_plan(root / "manifests" / "widget.yaml", intent=PlanIntent.EXECUTABLE)
+    orchestrator = Orchestrator(root)
+    result = orchestrator.build_plan(root / "manifests" / "widget.yaml", intent=PlanIntent.EXECUTABLE)
     assert result.status is PlanStatus.PLANNED, result.diagnostics
-    assert _parameters(result.plan) == {"widgetName": "premium-gold", ALL: True, VAULT: True}
-
-
-def _tiered(root, *extra):
-    """Content that renames labels.tier to labels.widgetTier, with Sites that set each name."""
-    _interface(root, {"labels.widgetTier": "basic"}, [("labels.tier", "labels.widgetTier")])
-    _write(root / "sites" / "plant-a.yaml", _site("plant-a", labels={"environment": "dev", "tier": "gold"}))
-    _write(root / "sites" / "plant-b.yaml", _site(
-        "plant-b", labels={"environment": "dev", "widgetTier": "gold"}, requiredFeatures=[FEATURE],
-    ))
-    _write(root / "sites" / "plant-c.yaml", _site("plant-c", labels={"environment": "dev", "tier": "silver"}))
-    for name, fields in extra:
-        _write(root / "sites" / f"{name}.yaml", _site(name, **fields))
-    return root / "manifests" / "widget.yaml"
+    assert _parameters(result.plan) == {"widgetName": "x-True", ALL: True, VAULT: True}
+    assert orchestrator.admitted_site(orchestrator.load_site("plant-a")).parameters == {OLD: True}
 
 
 def _selected(orchestrator, manifest, selector):
     return sorted(site.name for site in orchestrator.resolve_sites(orchestrator.load_manifest(manifest), selector))
 
 
-@pytest.mark.parametrize("where", ["manifest", "cli"])
-def test_a_selector_on_a_renamed_label_selects_the_sites_that_set_either_name(root, caplog, where):
-    manifest = _tiered(root)
-    selector = "widgetTier=gold"
-    if where == "manifest":
-        document = yaml.safe_load(manifest.read_text(encoding="utf-8"))
-        document["selector"] = selector
-        _write(manifest, document)
-        selector = None
-    orchestrator = Orchestrator(root)
-    with caplog.at_level(logging.WARNING, logger="siteops"):
-        assert _selected(orchestrator, manifest, selector) == ["plant-a", "plant-b"]
-        result = orchestrator.build_plan(manifest, selector)
-    assert result.status is PlanStatus.PLANNED, result.diagnostics
-    assert sorted(target.name for target in result.plan.targets) == ["plant-a", "plant-b"]
-    # Selection reads plant-c too, and only a targeted Site warns about the name it uses.
-    assert [record.getMessage().split(" ")[0] for record in caplog.records if "renamed" in record.getMessage()] == [
-        "sites/plant-a.yaml",
-    ]
-    if where == "cli":
-        assert _selected(orchestrator, manifest, "name=plant-a,widgetTier=gold") == ["plant-a"]
-
-
-def test_the_old_name_of_a_renamed_label_selects_the_sites_a_condition_reads_it_on(root):
-    manifest = _tiered(root)
-    orchestrator = Orchestrator(root)
-    selected = _selected(orchestrator, manifest, "tier=gold")
-    assert selected == ["plant-a"]
-    for site in orchestrator.load_all_sites():
-        admitted = orchestrator.admitted_site(site)
-        assert orchestrator._evaluate_condition("{{ site.labels.tier == 'gold' }}", admitted) is (site.name in selected)
-
-
-@pytest.mark.parametrize("built", [False, True], ids=["loaded", "built in Python"])
-def test_an_admitted_site_is_selected_as_the_site_it_came_from(root, built):
-    _tiered(root)
-    orchestrator = Orchestrator(root)
-    legacy = Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus",
-                  labels={"environment": "dev", "tier": "gold"}) if built else orchestrator.load_site("plant-a")
-    expected = orchestrator.selection_labels(legacy)
-    assert expected == {"environment": "dev", "widgetTier": "gold", "tier": "gold"}
-    admitted = orchestrator.admitted_site(legacy)
-    moved = copy.deepcopy(admitted)
-    moved.location = "westus"
-    for site in (admitted, moved):
-        assert Orchestrator(root).selection_labels(site) == expected
-        assert orchestrator._selects(site, {"tier": ["gold"]})
+def _labelled(root, *extra):
+    """Sites that set the label `tier`, which no content renames."""
+    _write(root / "sites" / "plant-a.yaml", _site("plant-a", labels={"environment": "dev", "tier": "gold"}))
+    _write(root / "sites" / "plant-b.yaml", _site("plant-b", labels={"environment": "dev", "tier": "gold"}))
+    _write(root / "sites" / "plant-c.yaml", _site("plant-c", labels={"environment": "dev", "tier": "silver"}))
+    for name, fields in extra:
+        _write(root / "sites" / f"{name}.yaml", _site(name, **fields))
+    return root / "manifests" / "widget.yaml"
 
 
 def test_a_site_file_past_the_value_limit_fails_to_load_and_a_built_site_is_selected_by_its_labels(root):
     """A Site file past the limit fails to load, as any Site file that cannot be read does, so a selector run
-    reports it with the incomplete target set. A Site built in Python past the limit is read by its labels as
-    written, so it fails no selection, and validation refuses it once it is selected."""
+    reports it with the incomplete target set. Selection reads a Site built in Python by its labels as written, so
+    it fails no selection, and validation refuses it once it is selected."""
     value = {"k": "v"}
     for _ in range(17):
         value = {"left": value, "right": value}
-    manifest = _tiered(root, ("plant-x", {"labels": {"environment": "dev", "tier": "bronze"}, "properties": {"box": value}}))
+    manifest = _labelled(root, ("plant-x", {"labels": {"environment": "dev", "tier": "bronze"},
+                                            "properties": {"box": value}}))
     orchestrator = Orchestrator(root)
-    assert _selected(orchestrator, manifest, "widgetTier=gold") == ["plant-a", "plant-b"]
-    for selector in ("widgetTier=gold", "tier=bronze"):
+    assert _selected(orchestrator, manifest, "tier=gold") == ["plant-a", "plant-b"]
+    for selector in ("tier=gold", "tier=bronze"):
         assert _codes(orchestrator.validate(manifest, selector)) == ["content.site-too-large", "plan.target-set-incomplete"]
     (root / "sites" / "plant-x.yaml").unlink()
     built = Site("plant-x", "00000000-0000-0000-0000-000000000001", "rg", "eastus",
                  labels={"environment": "dev", "tier": "bronze"}, properties={"box": value})
     orchestrator = Orchestrator(root)
-    assert orchestrator.selection_labels(built) == {"environment": "dev", "tier": "bronze"}
-    assert orchestrator._selects(built, {"tier": ["bronze"]})
+    assert built.matches_selector({"tier": ["bronze"]})
     assert _codes(orchestrator.validate(manifest, sites=[built])) == ["content.site-too-large"]
-
-
-def test_a_refused_site_that_sets_the_old_label_is_still_selected_and_refused(root):
-    manifest = _tiered(root, ("plant-d", {"labels": {"environment": "dev", "tier": "gold"}, "parameters": {ALL: True}}))
-    orchestrator = Orchestrator(root)
-    assert _selected(orchestrator, manifest, "widgetTier=gold") == ["plant-a", "plant-b", "plant-d"]
-    assert _codes(orchestrator.validate(manifest, "widgetTier=gold")) == ["content.site-feature-undeclared"]
-
-
-def test_a_refused_site_is_selected_by_the_label_value_admission_gives_it(root):
-    """Across a parent and a child, the last file that sets either name gives the value, whether or not admission
-    refuses the Site."""
-    _interface(root, {"labels.widgetTier": "basic"}, [("labels.tier", "labels.widgetTier")])
-    template = {"apiVersion": "siteops/v1", "kind": "SiteTemplate"}
-    _write(root / "sites" / "base-new.yaml", {**template, "labels": {"widgetTier": "silver"}})
-    _write(root / "sites" / "base-old.yaml", {**template, "labels": {"tier": "gold"}})
-    # The child's old name overrides its parent's new name, and an unrelated setting refuses the Site.
-    _write(root / "sites" / "old-over-new.yaml", _site(
-        "old-over-new", inherits="base-new.yaml", labels={"environment": "dev", "tier": "gold"},
-        parameters={ALL: True},
-    ))
-    # The child's new name overrides its parent's old name without the feature, which refuses the Site.
-    _write(root / "sites" / "new-over-old.yaml", _site(
-        "new-over-old", inherits="base-old.yaml", labels={"environment": "dev", "widgetTier": "silver"},
-    ))
-    manifest = root / "manifests" / "widget.yaml"
-    orchestrator = Orchestrator(root)
-    for selector, selected in (
-        ("widgetTier=gold", ["old-over-new"]), ("tier=gold", ["old-over-new"]),
-        ("widgetTier=silver", ["new-over-old"]), ("tier=silver", ["new-over-old"]),
-    ):
-        assert _selected(orchestrator, manifest, selector) == selected, selector
-        assert _codes(orchestrator.validate(manifest, selector)) == ["content.site-feature-undeclared"]
-
-
-def test_the_no_match_diagnostic_lists_renamed_label_values_under_the_new_name(root):
-    _tiered(root)
-    detail = Orchestrator(root).explain_no_match("widgetTier=bronze")
-    assert "Workspace `widgetTier` values: 'gold', 'silver'." in detail
-
-
-@pytest.mark.parametrize("route", ["workspace", "project", "workspace and project"])
-def test_sites_matches_labels_as_the_files_write_them_on_every_route(root, tmp_path, monkeypatch, capsys, route):
-    """`siteops sites` inspects Site files without opening content, so its output always matches its selector."""
-    _tiered(root)
-    # An interface that cannot be read shows that `sites -l` never reads it.
-    (root / "contracts" / "content-interface.yaml").write_text("kind: [", encoding="utf-8")
-    project = tmp_path / "project"
-    shutil.copytree(root / "sites", project / "sites")
-    where = {
-        "workspace": ["-w", str(root)], "project": ["--project", str(project)],
-        "workspace and project": ["-w", str(root), "--project", str(project)],
-    }[route]
-    for selector, names in (("widgetTier=gold", ["plant-b"]), ("tier=gold", ["plant-a"]),
-                            ("name=plant-b,widgetTier=gold", ["plant-b"]),
-                            ("environment=dev", ["plant-a", "plant-b", "plant-c"])):
-        assert _inputs(monkeypatch, *where, "sites", "-l", selector, "--output", "json") == 0, selector
-        assert sorted(site["name"] for site in json.loads(capsys.readouterr().out)) == names, selector
-
-
-def test_a_label_selector_reads_the_interface_even_with_no_sites(root):
-    (root / "contracts" / "content-interface.yaml").write_text("kind: [", encoding="utf-8")
-    orchestrator = Orchestrator(root)
-    assert orchestrator.filter_sites({"name": ["plant-a"]}) == []
-    with pytest.raises(ContentError):
-        orchestrator.filter_sites({"environment": ["dev"]})
-
-
-def test_an_explicit_site_meets_a_label_requirement_under_the_renamed_name(root, tmp_path, monkeypatch, capsys):
-    manifest = _tiered(root)
-    site_file = _write(tmp_path / "plant.yaml", _site("plant-x", labels={"environment": "dev", "tier": "gold"}))
-    plan = ["-w", str(root), "plan", "manifests/widget.yaml", "--describe", "--site-file", str(site_file)]
-    assert _inputs(monkeypatch, *plan, "-l", "widgetTier=gold") == 0
-    assert _inputs(monkeypatch, *plan, "-l", "widgetTier=silver") == 1
-    assert "does not match -l widgetTier=silver (its widgetTier label is gold)" in capsys.readouterr().out
-    contract_path = manifest.with_name("widget.inputs.yaml")
-    contract = yaml.safe_load(contract_path.read_text(encoding="utf-8"))
-    contract["inputs"].append({"name": "tier", "type": "string", "description": "Tier.", "sitePath": "labels.tier"})
-    _write(contract_path, contract)
-    typed = ["-w", str(root), "plan", "manifests/widget.yaml", "--describe", *ANSWERS, "--input", "tier=gold"]
-    assert _inputs(monkeypatch, *typed, "-l", "widgetTier=gold") == 0
-
-
-@pytest.mark.parametrize("labels,pending", [({"tier": "gold"}, frozenset()), ({}, frozenset({"tier"}))],
-                         ids=["answered", "read"])
-def test_answers_that_read_a_resource_meet_a_renamed_label_requirement_before_the_read(root, monkeypatch, labels,
-                                                                                      pending):
-    class Reader:
-        identity = SimpleNamespace(name="fake", version="1")
-
-    _tiered(root)
-    contract = MagicMock()
-    contract.known_identity.return_value = ("plant-a", labels, pending)
-    contract.resource_fields.return_value = []
-    contract.build_site.return_value = Site(
-        "plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus", labels={"tier": "gold"},
-    )
-    monkeypatch.setattr(cli, "new_arm_reader", Reader)
-    arguments = argparse.Namespace(command="plan", input_file=None, input_values=["x=y"], read_resources=False)
-    site, _ = cli._resolve_typed_site(
-        contract, arguments, manifest_path=root / "manifests" / "widget.yaml", orchestrator=Orchestrator(root),
-        requirement={"widgetTier": ["gold"]},
-    )
-    assert site.labels == {"tier": "gold"}
 
 
 def test_composition_origins_compare_the_admitted_site_with_the_admitted_site(root):
@@ -590,6 +433,31 @@ def test_composition_origins_compare_the_admitted_site_with_the_admitted_site(ro
     assert orchestrator._composition_source_origins(manifest, site) == {
         Path("parameters/sets/one.yaml"): "sites/plant-a.yaml",
     }
+
+
+@pytest.mark.parametrize("edit,origin", [
+    pytest.param(lambda properties: properties.update(count=2), "<runtime site state>", id="1 to 2"),
+    pytest.param(lambda properties: properties.update(count=True), "<runtime site state>", id="1 to true"),
+    pytest.param(lambda properties: properties.update(tags=frozenset({1})), "<runtime site state>",
+                 id="a set to a frozenset"),
+    pytest.param(lambda properties: properties.update(box={"b": 2, "a": 1}), "<runtime site state>",
+                 id="a mapping reordered"),
+    pytest.param(lambda properties: None, "sites/plant-a.yaml", id="unchanged"),
+])
+def test_composition_origins_name_runtime_state_for_any_change_to_a_site_value(root, edit, origin):
+    """The plan names a composition file that a Site value chose as runtime state when the Site differs from its
+    file in any way the value form tells apart: a value, a type, a set's kind or a mapping's order."""
+    _write(root / "parameters" / "sets" / "one.yaml", {"widgetSize": 2})
+    (root / "sites").mkdir(exist_ok=True)
+    (root / "sites" / "plant-a.yaml").write_text(yaml.safe_dump(_site(), sort_keys=False) + (
+        "properties:\n  sets: [one]\n  count: 1\n  tags: !!set {1: null}\n  box: {a: 1, b: 2}\n"), encoding="utf-8")
+    orchestrator = Orchestrator(root)
+    site = orchestrator.admitted_site(orchestrator.load_site("plant-a"))
+    edit(site.properties)
+    manifest = Manifest(name="widget", description="", sites=["plant-a"], steps=[], parameters=[
+        ParameterSource("parameters/sets/{{ item }}.yaml", "{{ site.properties.sets }}", ("sets",)),
+    ])
+    assert orchestrator._composition_source_origins(manifest, site) == {Path("parameters/sets/one.yaml"): origin}
 
 
 def test_composition_origins_log_no_second_warning_for_a_site_read_from_its_file(root, caplog):
@@ -760,9 +628,10 @@ def test_the_ratchet_demands_the_feature_exactly_when_older_content_differs(list
         assert codes == ({"content.site-feature-undeclared"} if differs and not listed else set()), stack
         assert (admission.needed == (FEATURE,)) is (differs and not listed), stack
         if admission.site is not None:
-            assert OLD not in admission.site.parameters, stack
+            carried = carried_site(admission.site, INTERFACE)
+            assert OLD not in carried.parameters, stack
             vaults = [value for _, vault, old in stack for value in (vault, old) if value is not None]
-            assert admission.site.parameters.get(VAULT) == (vaults[-1] if vaults else None), stack
+            assert carried.parameters.get(VAULT) == (vaults[-1] if vaults else None), stack
         checked += 1
     assert (checked, conflicts) == (15 + 15**2 + 15**3, 27 + 27**2 + 27**3 - checked)
 
@@ -779,7 +648,172 @@ def test_a_site_whose_values_changed_after_loading_is_read_as_one_layer(root):
     ]
 
 
-BOX_OLD, BOX_NEW = "properties.oldBox.val", "properties.newBox.val"
+BAG_OLD, BAG_NEW = "parameters.oldBag", "parameters.newBag"
+
+
+def _bag_site(root, written):
+    """Load a Site whose template sets the old name to `written`, YAML text, and whose own file sets the new name.
+
+    Read file by file, the new name in the later file wins with no conflict. Read as one layer of the Site's
+    values, it sets both names.
+    """
+    interface = _interface(root, {BAG_NEW: False}, [(BAG_OLD, BAG_NEW)])
+    (root / "sites").mkdir(exist_ok=True)
+    (root / "sites" / "fleet.yaml").write_text(
+        f"apiVersion: siteops/v1\nkind: SiteTemplate\nparameters:\n  oldBag: {written}\n", encoding="utf-8")
+    _write(root / "sites" / "plant-a.yaml", _site(
+        inherits="fleet.yaml", requiredFeatures=[FEATURE], parameters={"newBag": False},
+    ))
+    return interface, Orchestrator(root).load_site("plant-a")
+
+
+@pytest.mark.parametrize("written,edit", [
+    pytest.param("{a: 1}", lambda bag: bag["oldBag"].update(a=2), id="mapping, inside"),
+    pytest.param("{a: 1}", lambda bag: bag["oldBag"].update(a=True), id="mapping, inside, 1 to true"),
+    pytest.param("{a: 1}", lambda bag: bag.update(oldBag={"b": 1}), id="mapping, at"),
+    pytest.param("{a: 1, b: 2}", lambda bag: bag.update(oldBag={"b": 2, "a": 1}), id="mapping, reordered"),
+    pytest.param("[{a: 1}]", lambda bag: bag["oldBag"][0].update(a=True), id="mapping in a list, 1 to true"),
+    pytest.param("[1]", lambda bag: bag["oldBag"].append(2), id="list, inside"),
+    pytest.param("[1]", lambda bag: bag["oldBag"].__setitem__(0, True), id="list, inside, 1 to true"),
+    pytest.param("[1]", lambda bag: bag.update(oldBag=[2]), id="list, at"),
+    pytest.param("!!set {1}", lambda bag: bag["oldBag"].add(2), id="set, inside"),
+    pytest.param("!!set {1}", lambda bag: (bag["oldBag"].clear(), bag["oldBag"].add(True)), id="set, inside, 1 to true"),
+    pytest.param("!!set {1}", lambda bag: bag.update(oldBag={2}), id="set, at"),
+    pytest.param("!!pairs [{a: 1}]", lambda bag: bag["oldBag"].__setitem__(0, ("a", True)),
+                 id="pairs, inside, 1 to true"),
+    pytest.param("!!pairs [{a: 1}]", lambda bag: bag.update(oldBag=[("b", 1)]), id="pairs, at"),
+    pytest.param("1", lambda bag: bag.update(oldBag=True), id="number, at, 1 to true"),
+])
+def test_a_site_whose_value_at_or_inside_a_setting_changed_after_loading_is_read_as_one_layer(root, written, edit):
+    """Admission reads the whole value of a renamed setting, so the Site's files say what the Site holds only while
+    merging them gives that whole value, type for type, inside every collection the loader builds. A Site that a
+    caller changed there is read as one layer of its own values, which sets both names."""
+    interface, loaded = _bag_site(root, written)
+    admission = admit_site(loaded, interface, interface.feature_names)
+    assert (admission.diagnostics, carried_site(admission.site, interface).parameters) == ((), {"newBag": False})
+    edit(loaded.parameters)
+    assert [(item.code, item.private_detail) for item in
+            admit_site(loaded, interface, interface.feature_names).diagnostics] == [(
+        "content.site-path-conflict",
+        f"Site 'plant-a' sets {BAG_OLD} and {BAG_NEW}. Keep {BAG_NEW} and remove {BAG_OLD} in that file.",
+    )]
+
+
+def test_a_mapping_that_files_merge_under_an_old_name_keeps_the_files_when_admitted_again(root):
+    """The files' mappings merge key by key, as the Site merge does, so a Site whose old name holds a mapping that
+    two files set is read file by file, and so is the Site that admission gives."""
+    interface = _interface(root, {BAG_NEW: False}, [(BAG_OLD, BAG_NEW)])
+    _fleet(root, parameters={"oldBag": {"a": 1}})
+    _write(root / "sites" / "plant-a.yaml", _site(
+        inherits="fleet.yaml", requiredFeatures=[FEATURE], parameters={"oldBag": {"b": 2}},
+    ))
+    _write(root / "sites.local" / "plant-a.yaml", {"parameters": {"newBag": False}})
+    first = admit_site(Orchestrator(root).load_site("plant-a"), interface, interface.feature_names)
+    again = admit_site(first.site, interface, interface.feature_names)
+    for admission in (first, again):
+        assert (admission.diagnostics, carried_site(admission.site, interface).parameters) == ((), {"newBag": False})
+        assert [warning.split(", renamed")[0] for warning in admission.renamed] == [
+            f"sites/fleet.yaml and sites/plant-a.yaml set {BAG_OLD}",
+        ]
+
+
+def test_a_change_to_a_key_that_admission_does_not_read_keeps_the_files(root):
+    """Above a setting, admission reads only that a mapping leads to it, so a caller's change to another key in
+    that mapping leaves the Site read file by file, and the new name in the Site's own file still wins."""
+    interface = _interface(root, {"properties.widget.mode": "standard"})
+    _fleet(root, parameters={OLD: True}, properties={"widget": {"mode": "standard", "note": "x"}})
+    _write(root / "sites" / "plant-a.yaml", _site(
+        inherits="fleet.yaml", requiredFeatures=[FEATURE], parameters={VAULT: False},
+    ))
+    loaded = Orchestrator(root).load_site("plant-a")
+    loaded.properties["widget"]["note"] = "y"
+    admission = admit_site(loaded, interface, interface.feature_names)
+    assert (admission.diagnostics, carried_site(admission.site, interface).parameters) == ((), {VAULT: False})
+
+
+@pytest.mark.parametrize("written,origin", [
+    pytest.param({VAULT: True}, "Site 'plant-a'", id="a templated name added"),
+    pytest.param({TEMPLATED: True}, "sites/plant-a.yaml", id="the value under a templated name changed"),
+])
+def test_a_caller_change_to_templated_names_is_read_by_the_names(root, written, origin):
+    """Admission refuses a templated parameter name whatever its value, so the Site's files say which file names it
+    while merging them gives the Site's templated names, and a caller that adds one reads the Site as one layer."""
+    _write(root / "sites" / "plant-a.yaml", _site(parameters=written))
+    loaded = Orchestrator(root).load_site("plant-a")
+    loaded.parameters[TEMPLATED] = False
+    assert [(item.code, item.private_detail.split(" names")[0]) for item in
+            admit_site(loaded, INTERFACE, INTERFACE.feature_names).diagnostics] == [
+        ("content.site-path-templated", origin),
+    ]
+
+
+def test_a_renamed_parameter_keeps_its_place_among_the_site_parameters(root):
+    _write(root / "sites" / "plant-a.yaml", _site(parameters={OLD: True, "widgetName": "c1"}, requiredFeatures=[FEATURE]))
+    assert list(_admitted(root).parameters) == [OLD, "widgetName"]
+    assert list(_carried(root).parameters) == [VAULT, "widgetName"]
+
+
+def test_a_caller_change_of_type_above_a_listed_setting_reads_the_site_as_one_layer(root):
+    """Above a setting, a value that is not a mapping is compared type for type too, so `[1]` changed to `[true]`
+    reads the Site as one layer of its own values."""
+    interface = _interface(root, {"properties.widget.mode": "standard"})
+    _fleet(root, properties={"widget": [1]})
+    _write(root / "sites" / "plant-a.yaml", _site(inherits="fleet.yaml"))
+    loaded = Orchestrator(root).load_site("plant-a")
+    origin = [item.private_detail.split(" sets")[0] for item in
+              admit_site(loaded, interface, interface.feature_names).diagnostics]
+    loaded.properties["widget"] = [True]
+    assert [origin, [item.private_detail.split(" sets")[0] for item in
+                     admit_site(loaded, interface, interface.feature_names).diagnostics]] == [
+        ["sites/fleet.yaml"], ["Site 'plant-a'"]]
+
+
+def test_a_deep_value_under_a_renamed_setting_is_admitted_without_recursion(root):
+    """The value form that admission compares is built without recursion, so a value that nests 400
+    mappings is admitted, and a wide nested value costs about its size rather than its size times its depth."""
+    interface = _interface(root, {BAG_NEW: False}, [(BAG_OLD, BAG_NEW)])
+    node: dict = {"n": 1}
+    for depth in range(400):
+        node = {f"n{depth}": node}
+    wide = {f"k{index}": index for index in range(20000)}
+    for depth in range(200):
+        wide = {f"n{depth}": wide}
+    for deep in (node, wide):
+        layers = (SiteLayer("sites/fleet.yaml", {"parameters": {"oldBag": copy.deepcopy(deep)}}),
+                  SiteLayer("sites/plant-a.yaml", {"parameters": {"newBag": False}}))
+        site = Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus",
+                    parameters={"oldBag": copy.deepcopy(deep), "newBag": False}, required_features=(FEATURE,),
+                    _layers=layers)
+        started = time.perf_counter()
+        admission = admit_site(site, interface, interface.feature_names)
+        assert (admission.diagnostics, carried_site(admission.site, interface).parameters) == ((), {"newBag": False})
+        assert time.perf_counter() - started < 5
+
+
+def test_the_value_form_tells_types_order_and_members_apart():
+    """One ordered value form serves the reuse check, the cache key and the runtime-state check."""
+    from siteops.models import value_digest
+
+    point = namedtuple("point", "x")
+    pairs = [({"a": 1, "b": 2}, {"b": 2, "a": 1}), ({"a": 1}, OrderedDict(a=1)), ((1,), point(1)), (0.0, -0.0),
+             (1, True), (1, 1.0), ("x", Path("x")), ({1}, frozenset({1})), ([1], (1,))]
+    assert all(value_digest(first) != value_digest(second) for first, second in pairs)
+    colliding = {1 + index * (2 ** 61 - 1) for index in range(5)}
+    assert value_digest(colliding) == value_digest(copy.deepcopy(colliding))
+    nested = frozenset({1})
+    pairs: list = [("n", 1)]
+    for depth in range(2000):
+        nested = frozenset({nested})
+        pairs = [(f"n{depth}", pairs)]
+    assert value_digest(nested) != value_digest(frozenset({nested}))
+    assert value_digest(pairs) != value_digest([("n", pairs)])
+    cyclic: list = []
+    cyclic.append(cyclic)
+    with pytest.raises(ValueError, match="contains itself"):
+        value_digest(cyclic)
+
+
+BOX_NEW = "properties.newBox.val"
 
 
 def _interface(root, listed=None, renamed=()):
@@ -796,32 +830,14 @@ def _fleet(root, **fields):
     return _write(root / "sites" / "fleet.yaml", {"apiVersion": "siteops/v1", "kind": "SiteTemplate", **fields})
 
 
-@pytest.mark.parametrize("container", ["properties"])
-@pytest.mark.parametrize("box,codes", [
-    pytest.param("{{ site.labels.box }}", ["content.site-path-templated"], id="template"),
-    pytest.param("plain", [], id="text"),
-    pytest.param({"val": "custom"}, [], id="mapping"),
-])
-def test_a_template_above_a_nested_renamed_setting_is_refused(root, container, box, codes):
-    """Deployment resolves the template, so the rename could not carry the setting under it to its new name."""
-    _interface(root, {f"{container}.newBox.val": "standard"},
-               [(f"{container}.oldBox.val", f"{container}.newBox.val")])
-    site = _write(root / "sites" / "plant-a.yaml", _site(
-        labels={"environment": "dev", "box": "x"}, requiredFeatures=[FEATURE], **{container: {"oldBox": box}},
-    ))
-    diagnostics = _validate(root).diagnostics
-    assert [(item.code, item.source_path) for item in diagnostics] == [(code, site) for code in codes]
-    if codes:
-        assert diagnostics[0].private_detail == (
-            f"sites/plant-a.yaml sets {container}.oldBox with a template, above {container}.oldBox.val, which the "
-            f"content renamed {container}.newBox.val. Write it as a mapping without a template, so validation can "
-            "carry the setting to its new name."
-        )
-
-
 def _admitted(root, name="plant-a"):
     orchestrator = Orchestrator(root)
     return orchestrator.admitted_site(orchestrator.load_site(name))
+
+
+def _carried(root, name="plant-a"):
+    orchestrator = Orchestrator(root)
+    return orchestrator.carried_site(orchestrator.load_site(name))
 
 
 @pytest.mark.parametrize("vault,codes", [(True, []), (False, ["content.site-feature-undeclared"])])
@@ -836,8 +852,8 @@ def test_a_file_that_clears_a_mapping_clears_the_listed_settings_under_it(root, 
     if codes:
         assert f"overrides parameters.{OLD} from sites/fleet.yaml" in result.diagnostics[0].private_detail
         return
-    admitted = _admitted(root)
-    assert (admitted.parameters, admitted.properties) == ({VAULT: True}, {"widget": None})
+    carried = _carried(root)
+    assert (carried.parameters, carried.properties) == ({VAULT: True}, {"widget": None})
 
 
 def test_each_file_is_checked_even_when_a_later_file_clears_its_mapping(root):
@@ -854,8 +870,8 @@ def test_each_file_is_checked_even_when_a_later_file_clears_its_mapping(root):
 
 @pytest.mark.parametrize("features", [[], [FEATURE]])
 def test_a_value_in_place_of_a_mapping_above_a_listed_setting_is_refused(root, features):
-    _interface(root, {BOX_NEW: "a"}, [(BOX_OLD, BOX_NEW)])
-    _fleet(root, properties={"oldBox": {"val": "custom"}})
+    _interface(root, {BOX_NEW: "a"})
+    _fleet(root, properties={"newBox": {"val": "custom"}})
     site = _write(root / "sites" / "plant-a.yaml", _site(
         inherits="fleet.yaml", properties={"newBox": "scalar"}, **({"requiredFeatures": features} if features else {}),
     ))
@@ -910,35 +926,17 @@ def test_an_overlay_that_clears_spec_or_metadata_hides_no_parent_value(root, cle
     )]
 
 
-def test_a_cleared_mapping_does_not_bring_back_an_old_name(root, caplog):
-    _interface(root, {BOX_NEW: "a"}, [(BOX_OLD, BOX_NEW)])
-    _fleet(root, properties={"oldBox": {"val": "custom"}})
-    _write(root / "sites" / "plant-a.yaml", _site(inherits="fleet.yaml", properties={"oldBox": None}))
-    with caplog.at_level(logging.WARNING, logger="siteops"):
-        assert _codes(_validate(root)) == []
-        assert _admitted(root).properties == {"oldBox": None}
-    assert "renamed" not in caplog.text
-
-
-def test_a_null_above_the_new_name_keeps_the_renamed_value(root):
-    _interface(root, {BOX_NEW: "a"}, [(BOX_OLD, BOX_NEW)])
-    _fleet(root, properties={"oldBox": {"val": "custom"}})
-    _write(root / "sites" / "plant-a.yaml", _site(inherits="fleet.yaml", properties={"newBox": None}))
-    assert _codes(_validate(root)) == []
-    assert _admitted(root).properties == {"oldBox": {}, "newBox": {"val": "custom"}}
-
-
 def test_a_mapping_under_an_old_name_keeps_what_every_file_merged(root):
     _fleet(root, parameters={OLD: {"a": 1}})
     _write(root / "sites" / "plant-a.yaml", _site(inherits="fleet.yaml", parameters={OLD: {"b": 2}}))
-    assert _admitted(root).parameters == {VAULT: {"a": 1, "b": 2}}
+    assert _carried(root).parameters == {VAULT: {"a": 1, "b": 2}}
 
 
 def test_a_caller_change_above_a_listed_setting_reads_the_site_as_one_layer(root):
-    interface = _interface(root, {BOX_NEW: "a"}, [(BOX_OLD, BOX_NEW)])
-    _write(root / "sites" / "plant-a.yaml", _site(properties={"oldBox": {"val": "custom"}}))
+    interface = _interface(root, {BOX_NEW: "a"})
+    _write(root / "sites" / "plant-a.yaml", _site(properties={"newBox": {"val": "custom"}}))
     changed = copy.copy(Orchestrator(root).load_site("plant-a"))
-    changed.properties = {"oldBox": {"val": "custom"}, "newBox": "scalar"}
+    changed.properties = {"newBox": "scalar"}
     admission = admit_site(changed, interface, interface.feature_names)
     assert [item.private_detail for item in admission.diagnostics] == [
         f"Site 'plant-a' sets properties.newBox to a string. It contains {BOX_NEW}, so it takes a mapping.",
@@ -982,22 +980,6 @@ def test_the_renamed_warning_says_what_renaming_the_value_takes(root, caplog, va
         assert _codes(_validate(root)) == []
 
 
-@pytest.mark.parametrize("tier,advice", [
-    ("gold", f"{WHEN} and {ENGINE}, use the new name in selectors, then in that file, and add {FEATURE} to its "
-             "requiredFeatures."),
-    ("basic", f"{WHEN}, use the new name in selectors, then in that file."),
-])
-def test_the_renamed_label_warning_says_to_rename_it_in_selectors_first(root, caplog, tier, advice):
-    """A selector on the old name stops selecting a Site once its file uses the new name."""
-    manifest = _tiered(root)
-    _write(root / "sites" / "plant-a.yaml", _site("plant-a", labels={"environment": "dev", "tier": tier}))
-    with caplog.at_level(logging.WARNING, logger="siteops"):
-        Orchestrator(root).validate(manifest, "name=plant-a")
-    assert [record.getMessage() for record in caplog.records if "renamed" in record.getMessage()] == [
-        f"sites/plant-a.yaml sets labels.tier, renamed labels.widgetTier. {STILL} {advice}",
-    ]
-
-
 @pytest.mark.parametrize("path,value,phrase", [
     ("mode", 5, "to a number. It takes a string. Quote the value."),
     ("size", "big", "to a string. It takes a whole number. Write a whole number without quotes."),
@@ -1029,7 +1011,7 @@ def test_concurrent_callers_log_a_renamed_setting_once(root, monkeypatch, caplog
 
     monkeypatch.setattr(orchestrator_module, "admit_site", admit_while_another_caller_admits)
     with caplog.at_level(logging.WARNING, logger="siteops"):
-        assert orchestrator.admitted_site(site).parameters == {VAULT: True}
+        assert orchestrator.carried_site(site).parameters == {VAULT: True}
         others[0].join()
     assert len([record for record in caplog.records if "renamed" in record.getMessage()]) == 1
 
@@ -1043,7 +1025,7 @@ def _python_site(renamed):
     )
 
 
-def _admitted_state(renamed):
+def _carried_state(renamed):
     return (
         "eastus", {"environment": "dev"}, {VAULT: True} if renamed else {ALL: True},
         {"widget": {"mode": "standard", "items": ["one"]}},
@@ -1068,14 +1050,15 @@ def _change(site):
 def test_a_caller_that_changes_an_admitted_site_changes_no_later_admission(root, renamed):
     orchestrator = Orchestrator(root)
     site = _python_site(renamed)
-    # Each admission gives a Site of the caller's own.
+    # Each admission gives a Site of the caller's own, and so does each Site it carries.
     for _ in range(2):
         _change(orchestrator.admitted_site(site))
+        _change(orchestrator.carried_site(site))
     admitted = orchestrator.admitted_site(site)
-    # An admitted Site is read back as the Site it came from.
-    _change(orchestrator.admitted_site(admitted))
+    # An admitted Site admits as the Site it came from.
+    _change(orchestrator.carried_site(admitted))
     for later in (site, _python_site(renamed), admitted):
-        assert _state(orchestrator.admitted_site(later)) == _admitted_state(renamed)
+        assert _state(orchestrator.carried_site(later)) == _carried_state(renamed)
     assert _state(site) == _state(_python_site(renamed))
 
 
@@ -1085,8 +1068,8 @@ def test_a_caller_that_changes_its_site_after_admission_changes_no_later_admissi
     site = _python_site(renamed)
     orchestrator.admitted_site(site)
     _change(site)
-    assert _state(orchestrator.admitted_site(_python_site(renamed))) == _admitted_state(renamed)
-    assert _state(orchestrator.admitted_site(site)) == (
+    assert _state(orchestrator.carried_site(_python_site(renamed))) == _carried_state(renamed)
+    assert _state(orchestrator.carried_site(site)) == (
         "westus", {"environment": "prod"}, {VAULT: False} if renamed else {ALL: False},
         {"widget": {"mode": "changed", "items": ["one", "extra"]}},
     )
@@ -1094,7 +1077,7 @@ def test_a_caller_that_changes_its_site_after_admission_changes_no_later_admissi
 
 def test_a_change_while_a_site_is_admitted_reaches_no_other_callers_outcome(root, monkeypatch):
     orchestrator = Orchestrator(root)
-    original = orchestrator_module.admit_site
+    original = site_admission.feature_diagnostics
     reached, edited = threading.Event(), threading.Event()
 
     def paused(*arguments):
@@ -1106,19 +1089,47 @@ def test_a_change_while_a_site_is_admitted_reaches_no_other_callers_outcome(root
     def plant(value):
         return Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus", parameters={OLD: value})
 
-    monkeypatch.setattr(orchestrator_module, "admit_site", paused)
+    # Admission pauses once it has copied the Site, before it reads anything.
+    monkeypatch.setattr(site_admission, "feature_diagnostics", paused)
     site, results = plant(True), []
-    admitting = threading.Thread(target=lambda: results.append(orchestrator.admitted_site(site).parameters))
+    admitting = threading.Thread(target=lambda: results.append(orchestrator.carried_site(site).parameters))
     admitting.start()
     assert reached.wait(10)
     # Another thread of the caller changes the Site while the admission runs.
     site.parameters[OLD] = False
+    site.name = "plant-b"
     edited.set()
     admitting.join(10)
     for value in (True, False):
-        assert orchestrator.admitted_site(plant(value)).parameters == {VAULT: value}
-    # The caller gets the Site as it was when the call began.
+        assert orchestrator.carried_site(plant(value)).parameters == {VAULT: value}
+    # The caller gets the Site as it was when the call began, and its warning names that Site.
     assert results == [{VAULT: True}]
+    assert {name for name, _ in orchestrator._warned_site_renames} == {"plant-a"}
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["admitted", "refused"])
+def test_a_rename_warning_names_the_site_that_admission_read(root, monkeypatch, caplog, refused):
+    """RUP4-A: a caller that renames its Site as admission returns changes neither the warning's Site nor the
+    record that logs it once, whether admission admits the Site or refuses it beside the warning."""
+    orchestrator = Orchestrator(root)
+    original = orchestrator_module.admit_site
+
+    def admit_then_rename(site, *arguments):
+        admission = original(site, *arguments)
+        site.name = "plant-b"
+        return admission
+
+    monkeypatch.setattr(orchestrator_module, "admit_site", admit_then_rename)
+    # The new global skip without its feature refuses the Site, and the old name still warns.
+    site = Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus",
+                parameters={OLD: True, **({ALL: True} if refused else {})})
+    with caplog.at_level(logging.WARNING, logger="siteops"):
+        admission = orchestrator._admit(site)
+    assert [item.code for item in admission.diagnostics] == (["content.site-feature-undeclared"] if refused else [])
+    assert all(item.private_detail.startswith("Site 'plant-a' ") for item in admission.diagnostics)
+    assert [warning_site(record) for record in caplog.records if warning_code(record) == SITE_PATH_RENAMED] == [
+        "plant-a"]
+    assert {name for name, _ in orchestrator._warned_site_renames} == {"plant-a"}
 
 
 @pytest.mark.usefixtures("deterministic_local_tools")
@@ -1148,17 +1159,6 @@ def _legacy(root, case):
     fields = {"parameters": {OLD: True}}
     if case == "any old value":
         fields = {"parameters": {OLD: "yes"}, "requiredFeatures": [FEATURE]}
-    elif case in ("nested", "null above the new name", "empty mapping above the new name"):
-        _interface(root, {BOX_NEW: "a"}, [(BOX_OLD, BOX_NEW)])
-        fields = {"properties": {"oldBox": {"val": "custom"}}}
-        if case == "null above the new name":
-            _fleet(root, **fields)
-            fields = {"inherits": "fleet.yaml", "properties": {"newBox": None}}
-        elif case == "empty mapping above the new name":
-            fields["properties"]["newBox"] = {}
-    elif case == "label":
-        _interface(root, {"labels.widgetTier": "basic"}, [("labels.tier", "labels.widgetTier")])
-        fields = {"labels": {"environment": "dev", "tier": "gold"}}
     elif case in ("new name over old", "old name over new"):
         parent, child = (OLD, VAULT) if case == "new name over old" else (VAULT, OLD)
         _fleet(root, parameters={parent: True})
@@ -1172,26 +1172,28 @@ _FIELD_CHANGES = {
     "location": lambda site: setattr(site, "location", "westus"),
     "label": lambda site: site.labels.update(environment="prod"),
     "listed setting": lambda site: site.parameters.update({ALL: True}),
+    # RUP2-A: a key that admission does not read, written before the renamed parameter.
+    "parameter prepended": lambda site: setattr(site, "parameters", {"widgetSize": 3, **site.parameters}),
 }
 
 
-def _outcome(admission):
+def _outcome(admission, interface):
     site = admission.site
     return (
         [(item.code, item.private_detail) for item in admission.diagnostics], admission.renamed, admission.needed,
-        None if site is None else (site.location, site.labels, site.parameters, site.properties, site._renamed),
+        None if site is None else (site.location, site.labels, site.parameters, site.properties,
+                                   list(carried_site(site, interface).parameters.items())),
     )
 
 
 @pytest.mark.parametrize("change", _FIELD_CHANGES)
 @pytest.mark.parametrize("case", [
-    "built in Python", "one file", "any old value", "nested", "null above the new name",
-    "empty mapping above the new name", "label", "new name over old", "old name over new",
+    "built in Python", "one file", "any old value", "new name over old", "old name over new",
 ])
 def test_an_admitted_site_admits_as_the_site_it_came_from_on_a_hit_or_a_miss(root, caplog, case, change):
-    """Admission reads an admitted Site as its files wrote it, so the outcome, diagnostics, values and warnings are
-    the same for the Site and the Site admitted from it, with or without a change elsewhere, whichever is admitted
-    first, on a new Orchestrator or one that admitted the other first."""
+    """An admitted Site keeps the names its files wrote, so the outcome, diagnostics, values, carried parameters and
+    warnings are the same for the Site and the Site admitted from it, with or without a change elsewhere, whichever
+    is admitted first, on a new Orchestrator or one that admitted the other first."""
     load = _legacy(root, case)
     admitted = Orchestrator(root).admitted_site(load())
 
@@ -1201,13 +1203,14 @@ def test_an_admitted_site_admits_as_the_site_it_came_from_on_a_hit_or_a_miss(roo
         return site
 
     interface = Orchestrator(root).content_interface()
-    expected = _outcome(admit_site(changed(load()), interface, interface.feature_names))
-    assert _outcome(admit_site(changed(admitted), interface, interface.feature_names)) == expected
+    expected = _outcome(admit_site(changed(load()), interface, interface.feature_names), interface)
+    assert _outcome(admit_site(changed(admitted), interface, interface.feature_names), interface) == expected
     for first, second in ((load(), admitted), (admitted, load())):
         orchestrator = Orchestrator(root)
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="siteops"):
-            assert [_outcome(orchestrator._admit(changed(site))) for site in (first, second)] == [expected] * 2
+            assert [_outcome(orchestrator._admit(changed(site)), interface) for site in (first, second)] == [
+                expected] * 2
         # The Site and the Site admitted from it log its warnings once.
         assert [record.getMessage() for record in caplog.records if "renamed" in record.getMessage()] == list(
             expected[1])
@@ -1216,29 +1219,28 @@ def test_an_admitted_site_admits_as_the_site_it_came_from_on_a_hit_or_a_miss(roo
 
 
 def _plant_with_boxes(shared):
-    """A Site whose two mappings hold a renamed setting each, as one mapping in two places or as two."""
+    """A Site whose old name and another parameter hold a mapping each, as one mapping in two places or as two."""
     box = {"k": "v"}
     return Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus",
-                labels={"environment": "dev"}, properties={"a": box, "b": box if shared else dict(box)})
+                labels={"environment": "dev"}, parameters={OLD: box, "widgetBox": box if shared else dict(box)})
 
 
 @pytest.mark.parametrize("shared_first", [True, False], ids=["shared first", "separate first"])
 def test_a_mapping_in_two_places_admits_as_two_mappings_in_either_order(root, shared_first):
     """YAML aliases and Python references can put one mapping at two paths. Admission's copy holds it at each path,
-    so admission does too, and carrying one setting never writes into the other path."""
-    _interface(root, {"properties.a.n1": "x", "properties.b.n2": "x"},
-               [("properties.a.k", "properties.a.n1"), ("properties.b.k", "properties.b.n2")])
-    carried = {"a": {"n1": "v"}, "b": {"n2": "v"}}
+    so the parameter carried under its new name never shares a mapping with the other path."""
+    carried = {VAULT: {"k": "v"}, "widgetBox": {"k": "v"}}
     interface = Orchestrator(root).content_interface()
     for shared in (True, False):
-        assert admit_site(_plant_with_boxes(shared), interface, interface.feature_names).site.properties == carried
+        admitted = admit_site(_plant_with_boxes(shared), interface, interface.feature_names).site
+        assert carried_site(admitted, interface).parameters == carried
     orchestrator = Orchestrator(root)
     for shared in (shared_first, not shared_first):
         admitted = orchestrator.admitted_site(_plant_with_boxes(shared))
-        assert admitted.properties == carried
-        assert admitted.properties["a"] is not admitted.properties["b"]
+        assert admitted.parameters[OLD] is not admitted.parameters["widgetBox"]
         for again in (orchestrator, Orchestrator(root)):
-            assert again.admitted_site(admitted).properties == carried
+            view = again.carried_site(admitted)
+            assert view.parameters == carried and view.parameters[VAULT] is not view.parameters["widgetBox"]
 
 
 _COLLECTIONS = {
@@ -1279,22 +1281,23 @@ _COLLIDING = [1 + index * (2 ** 61 - 1) for index in range(5)]
 ])
 def test_a_set_under_an_old_name_admits_again_as_it_was_admitted(root, value):
     """4986694008: copying a set can change the order it iterates in, and so its repr, without changing its value.
-    The record of a rename signs the value in a form that does not depend on that order, so a Site admitted with a
-    set under an old name admits again as it was admitted."""
-    _interface(root, {"properties.newBag": "x"}, [("properties.oldBag", "properties.newBag")])
+    Admission compares the value in a form that does not depend on that order, so a Site admitted with a set under
+    an old name admits again as it was admitted, and carries the same value under the new name."""
+    _interface(root, {"parameters.newBag": "x"}, [("parameters.oldBag", "parameters.newBag")])
     orchestrator = Orchestrator(root)
     if value is None:
         members = ", ".join(str(member) for member in _COLLIDING)
         (root / "sites").mkdir(exist_ok=True)
         (root / "sites" / "plant-a.yaml").write_text(
-            SITE_HEADER + f"requiredFeatures: [{FEATURE}]\nproperties:\n  oldBag: !!set {{{members}}}\n",
+            SITE_HEADER + f"requiredFeatures: [{FEATURE}]\nparameters:\n  oldBag: !!set {{{members}}}\n",
             encoding="utf-8")
         site = orchestrator.load_site("plant-a")
     else:
         site = Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus", labels={"environment": "dev"},
-                    properties={"oldBag": value()}, required_features=(FEATURE,))
+                    parameters={"oldBag": value()}, required_features=(FEATURE,))
     admitted = orchestrator.admitted_site(site)
-    assert orchestrator.admitted_site(admitted).properties == admitted.properties
+    assert orchestrator.admitted_site(admitted).parameters == admitted.parameters
+    assert orchestrator.carried_site(admitted).parameters == {"newBag": admitted.parameters["oldBag"]}
 
 
 @pytest.mark.parametrize("kind", ["itself", "repeated"])
@@ -1669,83 +1672,16 @@ def _without_renames(root):
     _write(path, document)
 
 
-@pytest.mark.parametrize("edit,codes,properties", [
-    pytest.param(lambda site: site.properties["newBox"].pop("val"), [], {"oldBox": {}, "newBox": {}},
-                 id="new name removed"),
-    pytest.param(lambda site: site.properties["oldBox"].update(val="custom"), ["content.site-path-conflict"], None,
-                 id="old name set again"),
-    pytest.param(lambda site: site.properties.update(oldBox="scalar"), [],
-                 {"oldBox": "scalar", "newBox": {"val": "custom"}}, id="value where the old name needs a mapping"),
-])
-def test_a_caller_change_to_a_renamed_setting_is_admitted_as_the_site_now_holds_it(root, edit, codes, properties):
-    """Admission undoes a rename only where the admitted Site still holds what the rename left, so it never reads a
-    value that deployment would not use."""
-    _interface(root, {BOX_NEW: "a"}, [(BOX_OLD, BOX_NEW)])
-    _write(root / "sites" / "plant-a.yaml", _site(properties={"oldBox": {"val": "custom"}}, requiredFeatures=[FEATURE]))
-    changed = _admitted(root)
-    edit(changed)
-    interface = Orchestrator(root).content_interface()
-    admission = admit_site(changed, interface, interface.feature_names)
-    assert _codes(admission) == codes
-    assert (admission.site and admission.site.properties) == properties
-
-
-def test_an_admitted_site_keeps_a_new_name_that_the_content_no_longer_renames(root):
+def test_an_admitted_site_carries_a_rename_only_while_the_content_renames_it(root):
+    """The carried parameters are read from the Site and the content each time, so content that no longer renames
+    a parameter reads the Site's old name as written."""
     admitted = Orchestrator(root).admitted_site(Site(
         "plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus", parameters={OLD: True},
         required_features=(FEATURE,),
     ))
+    assert Orchestrator(root).carried_site(admitted).parameters == {VAULT: True}
     _without_renames(root)
-    assert Orchestrator(root).admitted_site(admitted).parameters == {VAULT: True}
-
-
-def _skip(parameters, **fields):
-    return Site("plant-a", "00000000-0000-0000-0000-000000000001", "rg", "eastus", labels={"environment": "dev"},
-                parameters=parameters, **fields)
-
-
-@pytest.mark.parametrize("value,code", [
-    (True, "content.site-feature-undeclared"), ("yes", "content.invalid-type"), ("False", "content.invalid-type"),
-])
-def test_a_value_a_caller_sets_at_the_new_name_of_an_admitted_site_is_checked_as_its_own(root, value, code):
-    """Admission reads an admitted Site as its files wrote it only while the new name holds the value admission
-    gave it. A value set there since is the Site's own, with the type and feature checks."""
-    orchestrator = Orchestrator(root)
-    admitted = orchestrator.admitted_site(_skip({OLD: False}))
-    assert admitted.parameters == {VAULT: False}
-    interface = orchestrator.content_interface()
-    moved = copy.deepcopy(admitted)
-    moved.location = "westus"
-    for unchanged in (admitted, moved):
-        assert _codes(admit_site(unchanged, interface, interface.feature_names)) == []
-    admitted.parameters[VAULT] = value
-    assert _codes(admit_site(admitted, interface, interface.feature_names)) == [code]
-    for validating in (orchestrator, Orchestrator(root)):
-        assert _codes(validating.validate(root / "manifests" / "widget.yaml", sites=[admitted])) == [code]
-
-
-@pytest.mark.parametrize("record", [
-    "unsealed", "forged seal", "seal that is not text", "seal that is not ASCII", "sealed for another value",
-])
-def test_a_site_cannot_claim_that_admission_carried_its_new_name(root, record):
-    """A Site built in Python with the new name is checked as written, whatever rename record it carries, and no
-    record admission did not write reaches the admitted Site, where references to the old name would read it."""
-    orchestrator = Orchestrator(root)
-    genuine = orchestrator.admitted_site(_skip({OLD: False}))._renamed[0]
-    claimed = {
-        "unsealed": genuine[:4], "forged seal": (*genuine[:4], "0" * 64), "seal that is not text": (*genuine[:4], 0),
-        "seal that is not ASCII": (*genuine[:4], "\u00e9" * 64), "sealed for another value": genuine,
-    }[record]
-    native = _skip({VAULT: True}, _renamed=(claimed,))
-    interface = orchestrator.content_interface()
-    admission = admit_site(native, interface, interface.feature_names)
-    assert _codes(admission) == ["content.site-feature-undeclared"]
-    assert _codes(orchestrator.validate(root / "manifests" / "widget.yaml", sites=[native])) == [
-        "content.site-feature-undeclared",
-    ]
-    declared = _skip({VAULT: True}, required_features=(FEATURE,), _renamed=(claimed,))
-    admitted = admit_site(declared, interface, interface.feature_names).site
-    assert (admitted.parameters, admitted.reference_view().parameters) == ({VAULT: True}, {VAULT: True})
+    assert Orchestrator(root).carried_site(admitted).parameters == {OLD: True}
 
 
 def test_admission_keeps_its_own_copy_of_the_files_a_site_merged(root):
@@ -1758,15 +1694,26 @@ def test_admission_keeps_its_own_copy_of_the_files_a_site_merged(root):
     assert again._layers[0].data["parameters"] == {OLD: True}
 
 
-def test_reading_an_admitted_site_as_its_files_wrote_it_leaves_the_site_unchanged(root):
-    _tiered(root)
+def test_reading_a_renamed_parameter_leaves_the_site_unchanged(root):
+    """Each consumer reads a renamed parameter through a view computed from the Site and the content, so no read
+    changes the Site or the files it merged. A reference to the old name reads the value the merge keeps."""
+    _fleet(root, parameters={OLD: {"a": 1}, "widgetSize": 2})
+    _write(root / "sites" / "plant-a.yaml", _site(inherits="fleet.yaml", parameters={VAULT: True},
+                                                  requiredFeatures=[FEATURE]))
     admitted = _admitted(root)
-    before = copy.deepcopy(admitted)
+
+    def state(site):
+        return list(site.parameters.items()), site.labels, site.properties, [layer.data for layer in site._layers]
+
+    before = copy.deepcopy(state(admitted))
     interface = Orchestrator(root).content_interface()
-    admit_site(admitted, interface, interface.feature_names)
-    selection_labels(admitted, interface)
-    assert admitted.labels == {"environment": "dev", "widgetTier": "gold"}
-    assert (admitted.labels, admitted._renamed) == (before.labels, before._renamed)
+    assert admit_site(admitted, interface, interface.feature_names).diagnostics == ()
+    assert list(carried_site(admitted, interface).parameters.items()) == [(VAULT, True), ("widgetSize", 2)]
+    assert site_admission.carried_parameters(admitted, interface) == ({VAULT: True, "widgetSize": 2}, {})
+    assert list(site_admission.reference_parameters(admitted, interface).items()) == [
+        (VAULT, True), (OLD, True), ("widgetSize", 2)]
+    assert site_admission.changed_settings(admitted, interface) == ((f"parameters.{VAULT}", True),)
+    assert state(admitted) == before
 
 
 def test_the_single_step_api_admits_its_site(root):
@@ -1803,19 +1750,6 @@ def test_answers_refused_under_their_new_name_are_refused_before_saving(root, tm
     ) in " ".join(capsys.readouterr().err.split())
 
 
-@pytest.mark.usefixtures("deterministic_local_tools")
-def test_for_each_reads_a_renamed_property_through_its_old_name(root):
-    _interface(root, {"properties.sets": "none"}, [("properties.oldSets", "properties.sets")])
-    _write(root / "parameters" / "sets" / "one.yaml", {"widgetSize": 2})
-    manifest = yaml.safe_load((root / "manifests" / "widget.yaml").read_text(encoding="utf-8"))
-    manifest["parameters"] = [{"path": "parameters/sets/{{ item }}.yaml", "forEach": "{{ site.properties.oldSets }}"}]
-    _write(root / "manifests" / "widget.yaml", manifest)
-    _write(root / "sites" / "plant-a.yaml", _site(properties={"oldSets": ["one"]}))
-    result = Orchestrator(root).build_plan(root / "manifests" / "widget.yaml", intent=PlanIntent.EXECUTABLE)
-    assert result.status is PlanStatus.PLANNED, result.diagnostics
-    assert _parameters(result.plan) == {"widgetSize": 2}
-
-
 def test_a_site_that_renamed_a_setting_does_not_share_resolved_parameters_with_one_that_did_not(root):
     _write(root / "parameters" / "common.yaml", {"widgetName": f"grant-{{{{ site.parameters.{OLD} }}}}"})
     manifest = yaml.safe_load((root / "manifests" / "widget.yaml").read_text(encoding="utf-8"))
@@ -1831,7 +1765,7 @@ def test_a_site_that_renamed_a_setting_does_not_share_resolved_parameters_with_o
         ))
 
     renamed, native = admitted({OLD: True}), admitted({VAULT: True})
-    assert renamed.parameters == native.parameters
+    assert orchestrator.carried_site(renamed).parameters == orchestrator.carried_site(native).parameters
     assert orchestrator._resolve_manifest_parameters(manifest, renamed)[0] == {"widgetName": "grant-True"}
     # The Site that never used the old name has nothing for the reference to read.
     assert orchestrator._resolve_manifest_parameters(manifest, native)[0] == {
@@ -2097,10 +2031,9 @@ _MERGED_ROUTES = {
 def test_a_site_whose_files_merge_past_the_value_limit_is_reported_and_never_left_out(root, monkeypatch, capsys,
                                                                                      route):
     """A configured Site whose files merge past the limit fails to load, as one file past it does, so a run that
-    selects Sites by label reports it with the incomplete target set, whether or not the selector would match it
-    and whether or not the content renamed the label it would match on."""
+    selects Sites by label reports it with the incomplete target set, whether or not the selector would match it."""
     files, owner, source = _MERGED_ROUTES[route]
-    manifest = _tiered(root)
+    manifest = _labelled(root)
     for name in ("plant-a", "plant-c"):
         (root / "sites" / f"{name}.yaml").unlink()
     _cyclic_files(root, files)
@@ -2114,7 +2047,7 @@ def test_a_site_whose_files_merge_past_the_value_limit_is_reported_and_never_lef
         assert (refused.value.diagnostic.code, refused.value.diagnostic.source_path) == (
             "content.site-too-large", root / source)
         assert str(refused.value).startswith(message)
-    for selector in ("widgetTier=gold", "tier=gold", "environment=dev", "environment=prod"):
+    for selector in ("tier=gold", "tier=silver", "environment=dev", "environment=prod"):
         assert _codes(orchestrator.validate(manifest, selector)) == [
             "content.site-too-large", "plan.target-set-incomplete"], selector
         result = orchestrator.build_plan(manifest, selector)
@@ -2128,14 +2061,14 @@ def test_a_site_whose_files_merge_past_the_value_limit_is_reported_and_never_lef
 def test_a_site_loads_when_a_later_file_replaces_a_large_value_it_inherits(root):
     """The limit reads the Site its files merge into, so a child that replaces a parent's large value loads even
     when the two files together hold more than the limit."""
-    manifest = _tiered(root)
+    manifest = _labelled(root)
     _cyclic_files(root, {
         "sites/fleet.yaml": TEMPLATE_HEADER + "properties:\n" + _aliased("f", "box"),
         "sites/plant-x.yaml": _SITE_X + "inherits: fleet.yaml\nproperties:\n  box: small\n" + _aliased("x", "siteBox"),
     })
     orchestrator = Orchestrator(root)
     assert orchestrator.load_site("plant-x").properties["box"] == "small"
-    assert _selected(orchestrator, manifest, "widgetTier=gold") == ["plant-a", "plant-b", "plant-x"]
+    assert _selected(orchestrator, manifest, "tier=gold") == ["plant-a", "plant-b", "plant-x"]
 
 
 def test_a_site_file_read_on_its_own_is_read_under_the_value_limit(tmp_path):
@@ -2843,9 +2776,7 @@ def test_the_published_parameter_file_warning_carries_registry_text(root, monkey
 
 
 def _for_each_sets(root, parent=None, own=None, local=None):
-    """A Manifest that composes one resource set for each name in the Site property `sets`, which the content
-    renamed from `oldSets`."""
-    _interface(root, {"properties.sets": "none"}, [("properties.oldSets", "properties.sets")])
+    """A Manifest that composes one resource set for each name in the Site property `sets`."""
     _template_parameters(root, things="array")
     _write(root / "contracts" / "things.yaml", {
         "apiVersion": "siteops/v1", "kind": "ParameterComposition", "name": "things",
@@ -2868,12 +2799,14 @@ def _for_each_sets(root, parent=None, own=None, local=None):
 
 
 @pytest.mark.parametrize("files,origin", [
-    pytest.param(dict(own={"oldSets": ["one"]}), "sites/plant-a.yaml", id="the Site"),
-    pytest.param(dict(parent={"oldSets": ["one"]}), "sites/fleet.yaml", id="its parent"),
-    pytest.param(dict(parent={"oldSets": ["two"]}, local={"oldSets": ["one"]}), "sites.local/plant-a.yaml",
+    pytest.param(dict(own={"sets": ["one"]}), "sites/plant-a.yaml", id="the Site"),
+    pytest.param(dict(parent={"sets": ["one"]}), "sites/fleet.yaml", id="its parent"),
+    pytest.param(dict(parent={"sets": ["two"]}, local={"sets": ["one"]}), "sites.local/plant-a.yaml",
                  id="its overlay"),
 ])
-def test_a_for_each_on_a_renamed_property_names_the_file_that_set_it(root, files, origin):
+def test_a_for_each_on_a_property_names_the_file_that_set_it(root, files, origin):
+    """A forEach reads the Site's properties as its files wrote them, so the plan names the file that chose each
+    composition source."""
     manifest = _for_each_sets(root, **files)
     result = Orchestrator(root).build_plan(manifest, intent=PlanIntent.DESCRIBE)
     assert result.status is PlanStatus.PLANNED, result.diagnostics
@@ -2884,10 +2817,13 @@ def test_a_for_each_on_a_renamed_property_names_the_file_that_set_it(root, files
     ("parameters.oldBox.val", "parameters.newBox.val"),
     ("parameters.oldBox.val", "parameters.newVal"),
     ("parameters.oldVal", "parameters.newBox.val"),
+    ("labels.tier", "labels.widgetTier"),
+    ("properties.oldMode", "properties.newMode"),
+    ("properties.oldBox.val", "properties.newBox.val"),
 ])
-def test_a_parameter_rename_names_top_level_parameters(old, new):
-    """The parameter tiers carry a rename in each file before they merge, which gives the merge under one name only
-    for a top-level parameter, so the content interface refuses a nested parameter rename when it loads."""
+def test_a_rename_names_top_level_parameters_only(old, new):
+    """A Site reads a renamed setting through a view of its top-level parameters, so the content interface refuses
+    any other rename when it loads, and validate and package build refuse it with the interface."""
     document = {
         "apiVersion": "siteops/v1", "kind": "ContentInterface",
         "features": [{"name": FEATURE, "sitePaths": {new: "standard"}}],
@@ -2895,16 +2831,10 @@ def test_a_parameter_rename_names_top_level_parameters(old, new):
     }
     with pytest.raises(ContentInterfaceError) as raised:
         parse_content_interface(document)
-    assert f"{old} and its replacement must each name a top-level parameter" in str(raised.value)
-
-
-def test_a_nested_site_property_rename_still_loads():
-    document = {
-        "apiVersion": "siteops/v1", "kind": "ContentInterface",
-        "features": [{"name": FEATURE, "sitePaths": {"properties.newBox.val": "standard"}}],
-        "deprecatedSitePaths": [{"path": "properties.oldBox.val", "replacement": "properties.newBox.val"}],
-    }
-    assert [item.path for item in parse_content_interface(document).renamed] == ["properties.oldBox.val"]
+    assert (raised.value.diagnostic.code, str(raised.value)) == ("content.invalid-type", (
+        "The content interface contracts/content-interface.yaml is invalid: deprecatedSitePaths supports only "
+        f"top-level parameters, such as parameters.oldName to parameters.newName, not {old} to {new}. Use "
+        "top-level parameters, or install a newer Site Ops engine if this content needs one."))
 
 
 def _one_name(texts):
@@ -3058,14 +2988,14 @@ def test_a_file_that_writes_both_names_is_refused_before_its_values_resolve(root
     assert [item.code for item in Orchestrator(root).validate(manifest).diagnostics] == ["content.site-path-conflict"]
 
 
-@pytest.mark.parametrize("interface", ["none", "label rename only"])
+@pytest.mark.parametrize("interface", ["none", "no rename"])
 def test_validate_resolves_no_parameter_name_for_content_that_renames_no_parameter(root, interface, monkeypatch):
     """S8: with no parameter rename, validate reads parameter files as before, resolving none of their names."""
     if interface == "none":
         (root / "contracts" / "content-interface.yaml").unlink()
     else:
         _no_renames(root)
-        _interface(root, {"labels.widgetTier": "basic"}, [("labels.tier", "labels.widgetTier")])
+        _interface(root, {"labels.widgetTier": "basic"})
     _write(root / "parameters" / "step.yaml", {"widgetName": "{{ site.name }}", "{{ site.labels.environment }}": 1})
     document = yaml.safe_load((root / "manifests" / "widget.yaml").read_text(encoding="utf-8"))
     document["steps"][0]["parameters"] = ["parameters/step.yaml"]
@@ -3199,33 +3129,22 @@ def test_a_manifest_files_second_pass_names_are_read_from_its_first_pass(root, t
         assert planned in _codes(Orchestrator(root).build_plan(manifest, intent=PlanIntent.EXECUTABLE))
 
 
-@pytest.mark.parametrize("container,parent,child,renamed", [
-    pytest.param("parameters", {VAULT: False, "widgetName": "c1"}, {OLD: True}, None, id="parameter"),
-    pytest.param("labels", {"widgetTier": "gold", "environment": "dev"}, {"tier": "silver"},
-                 ("labels.tier", "labels.widgetTier", "basic"), id="label"),
-    pytest.param("properties", {"newBox": None, "other": 1}, {"oldBox": {"val": "y"}},
-                 ("properties.oldBox.val", "properties.newBox.val", "x"), id="property under a null"),
-])
-def test_an_admitted_site_reads_back_in_the_order_its_files_wrote(root, caplog, container, parent, child, renamed):
-    """A parent sets the new name, or a null above it, before another key, and a child sets the old name.
-    Admission replaces the parent's value in place, and reading the admitted Site back restores it in place, so
-    the Site reads back in its own order, admitting it again gives the same Site in the same order, and its
-    warning logs once."""
-    if renamed:
-        _interface(root, {renamed[1]: renamed[2]}, [(renamed[0], renamed[1])])
-    _fleet(root, **{container: parent})
+def test_an_admitted_site_keeps_the_order_its_files_wrote(root, caplog):
+    """A parent sets the new name before another key, and a child sets the old name. The admitted Site keeps the
+    order its files wrote, admitting it again gives the same Site in the same order, the carried parameters keep
+    the setting at the first place either name holds, and its warning logs once for each Orchestrator."""
+    _fleet(root, parameters={VAULT: False, "widgetName": "c1"})
     _write(root / "sites" / "plant-a.yaml", _site(inherits="fleet.yaml", requiredFeatures=[FEATURE],
-                                                  **{container: child}))
+                                                  parameters={OLD: True}))
     orchestrator = Orchestrator(root)
     site = orchestrator.load_site("plant-a")
     with caplog.at_level(logging.WARNING, logger="siteops"):
         admitted = orchestrator.admitted_site(site)
         again = orchestrator.admitted_site(admitted)
         cold = Orchestrator(root).admitted_site(admitted)
-    interface = orchestrator.content_interface()
-    assert list(getattr(site_admission.written_site(admitted, interface), container)) == list(
-        getattr(site, container))
-    assert list(getattr(again, container)) == list(getattr(cold, container)) == list(getattr(admitted, container))
+    assert [list(item.parameters.items()) for item in (admitted, again, cold)] == [
+        [(VAULT, False), ("widgetName", "c1"), (OLD, True)]] * 3
+    assert list(orchestrator.carried_site(admitted).parameters.items()) == [(VAULT, True), ("widgetName", "c1")]
     assert len([record for record in caplog.records if "renamed" in record.getMessage()]) == 2
 
 
@@ -3273,6 +3192,92 @@ def test_a_warm_orchestrator_prepares_each_site_as_a_cold_one(root, case, interf
     for order in ((0, 1), (1, 0)):
         engine = Orchestrator(root)
         assert [_prepared_by(engine, manifest, sites[index]) for index in order] == [cold[index] for index in order]
+
+
+@pytest.mark.parametrize("container,written,read", [
+    pytest.param("properties", "bag", "bag", id="property"),
+    pytest.param("parameters", "bag", "bag", id="parameter"),
+    pytest.param("parameters", OLD, VAULT, id="old name read under the new name"),
+])
+def test_sites_whose_sets_iterate_in_another_order_resolve_as_each_does_alone(root, container, written, read):
+    """RUP2-C: a set inside text renders in the order it iterates in, so two Sites whose sets hold the same members
+    in another order resolve differently. The cache keys on that order, so through one Orchestrator, in either
+    order, each resolves as it does alone."""
+    values = [13 + index * sys.hash_info.modulus for index in range(6)]
+    first, second = set(values), set(reversed(values))
+    assert first == second and str(first) != str(second)
+    _write(root / "parameters" / "common.yaml", {"widgetName": f"tag-{{{{ site.{container}.{read} }}}}"})
+    document = yaml.safe_load((root / "manifests" / "widget.yaml").read_text(encoding="utf-8"))
+    document["parameters"] = ["parameters/common.yaml"]
+    path = _write(root / "manifests" / "widget.yaml", document)
+    sites = [_typed(labels={"environment": "dev"}, **{container: {written: members}}) for members in (first, second)]
+
+    def resolved(engine, manifest, site):
+        return engine._resolve_manifest_parameters(manifest, site)[0]["widgetName"]
+
+    cold = []
+    for site in sites:
+        engine = Orchestrator(root)
+        cold.append(resolved(engine, engine.load_manifest(path), site))
+    assert cold[0] != cold[1]
+    for order in ((0, 1), (1, 0)):
+        engine = Orchestrator(root)
+        manifest = engine.load_manifest(path)
+        assert [resolved(engine, manifest, sites[index]) for index in order] == [cold[index] for index in order]
+
+
+def test_sites_whose_files_give_a_renamed_parameter_different_values_resolve_as_each_does_alone(root):
+    """Two Sites can hold the same parameters in the same order while their files give a renamed parameter
+    different values, since the last file that sets either name gives it. The cache keys on the parameters that a
+    reference reads, so through one Orchestrator, in either order, each resolves as it does alone."""
+    _write(root / "parameters" / "common.yaml", {"widgetName": f"v-{{{{ site.parameters.{VAULT} }}}}"})
+    document = yaml.safe_load((root / "manifests" / "widget.yaml").read_text(encoding="utf-8"))
+    document["parameters"] = ["parameters/common.yaml"]
+    path = _write(root / "manifests" / "widget.yaml", document)
+    layers = (SiteLayer("sites/fleet.yaml", {"parameters": {VAULT: False}}),
+              SiteLayer("sites/plant-typed.yaml", {"parameters": {OLD: True}}))
+    sites = [_typed(labels={"environment": "dev"}, parameters={OLD: True, VAULT: False}, required_features=(FEATURE,),
+                    _layers=files) for files in (layers, layers[::-1])]
+
+    def resolved(engine, manifest, site):
+        return engine._resolve_manifest_parameters(manifest, engine.admitted_site(site))[0]["widgetName"]
+
+    cold = []
+    for site in sites:
+        engine = Orchestrator(root)
+        cold.append(resolved(engine, engine.load_manifest(path), site))
+    assert cold == ["v-True", "v-False"]
+    for order in ((0, 1), (1, 0)):
+        engine = Orchestrator(root)
+        manifest = engine.load_manifest(path)
+        assert [resolved(engine, manifest, sites[index]) for index in order] == [cold[index] for index in order]
+
+
+@pytest.mark.usefixtures("deterministic_local_tools")
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["metadata Site first", "metadata Site second"])
+def test_metadata_under_an_overridden_old_name_plans_as_its_carried_parameters_cold_or_warm(root, order):
+    """VS-1: a parent's value under an old name that the child's new name overrides never reaches the merge, so
+    the check for composition metadata reads the carried parameters, as the cache key does. A Site whose
+    overridden old name holds `_siteops` plans as one whose overridden old name holds false, through a new
+    Orchestrator or one that planned the other first."""
+    _template_parameters(root, things="array")
+    _write(root / "contracts" / "things.yaml", {
+        "apiVersion": "siteops/v1", "kind": "ParameterComposition", "name": "things",
+        "collections": {"things": {"path": "things", "identity": {"name": "name"}}},
+    })
+    _write(root / "resource-sets" / "a.yaml", {"things": [{"name": "a1"}]})
+    document = yaml.safe_load((root / "manifests" / "widget.yaml").read_text(encoding="utf-8"))
+    document["parameterCompositions"] = ["contracts/things.yaml"]
+    document["parameters"] = [{"path": "resource-sets/a.yaml", "collections": ["things"]}]
+    manifest = _write(root / "manifests" / "widget.yaml", document)
+    sites = [_typed(labels={"environment": "dev"}, parameters={OLD: old, VAULT: True}, required_features=(FEATURE,),
+                    _layers=(SiteLayer("sites/fleet.yaml", {"parameters": {OLD: old}}),
+                             SiteLayer("sites/plant-typed.yaml", {"parameters": {VAULT: True}})))
+             for old in ({"_siteops": {}}, False)]
+    cold = [_prepared_by(Orchestrator(root), manifest, site) for site in sites]
+    engine = Orchestrator(root)
+    assert [_prepared_by(engine, manifest, sites[index]) for index in order] == [cold[index] for index in order]
+    assert cold == [{"things": [{"name": "a1"}], VAULT: True}] * 2
 
 
 @pytest.mark.usefixtures("deterministic_local_tools")

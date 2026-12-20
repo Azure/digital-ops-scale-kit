@@ -154,10 +154,9 @@ _CONTENT = (
      "`siteops inputs <manifest> --save-site FILE` writes it into a new Site file."),
     ("site-path-conflict", "A Site file or parameter file sets one setting under both its old and new names.",
      "Keep the new name and remove the old one in that file."),
-    ("site-path-templated", "A Site uses a template in a parameter name, or in a value above a renamed setting, "
-     "where the content declares settings that validation checks.",
-     "Write that parameter name, or the mapping above a renamed setting, without a template, so validation sees "
-     "which setting the Site sets."),
+    ("site-path-templated", "A Site uses a template in a parameter name where the content declares settings that "
+     "validation checks.",
+     "Write that parameter name without a template, so validation sees which setting the Site sets."),
     ("site-too-large", "A Site, or a file it merges, holds more values than Site Ops reads, counting each use "
      "of a YAML alias, or a value that contains itself.",
      "Site Ops checks each Site file as it loads, and the Site that its files merge into, so the Site fails to "

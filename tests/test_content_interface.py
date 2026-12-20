@@ -408,9 +408,10 @@ def test_the_producer_records_the_feature_and_the_package_route_reads_the_interf
     ]
 
 
-@pytest.mark.parametrize("route", ["package", "local workspace with project Sites"])
-def test_selection_reads_a_renamed_label_from_the_content_the_command_uses(tmp_path, route):
-    """Selection reads the interface of the content a command uses, wherever its Sites come from."""
+@pytest.mark.parametrize("route", ["package build", "local workspace with project Sites"])
+def test_content_that_renames_a_label_is_refused_on_each_route(tmp_path, route):
+    """A rename names top-level parameters only, so package build and validate refuse content that renames a
+    label, naming the supported form."""
     workspace = tmp_path / "content"
     shutil.copytree(FIXTURE, workspace)
     path = workspace / "contracts" / "content-interface.yaml"
@@ -418,21 +419,19 @@ def test_selection_reads_a_renamed_label_from_the_content_the_command_uses(tmp_p
     document["features"][0]["sitePaths"]["labels.widgetTier"] = "basic"
     document["deprecatedSitePaths"].append({"path": "labels.tier", "replacement": "labels.widgetTier"})
     _write(path, document)
+    expected = ("deprecatedSitePaths supports only top-level parameters, such as parameters.oldName to "
+                "parameters.newName, not labels.tier to labels.widgetTier.")
+    if route == "package build":
+        with pytest.raises(ArtifactError) as caught:
+            _build(_snapshot(tmp_path, workspace), tmp_path / "widget.zip")
+        assert expected in caught.value.private_message
+        assert not (tmp_path / "widget.zip").exists()
+        return
     sites = tmp_path / "project"
     _write(sites / "sites" / "plant-a.yaml", _site(labels={"environment": "dev", "tier": "gold"}))
-    if route == "package":
-        inspection = _build(_snapshot(tmp_path, workspace), tmp_path / "widget.zip")
-        materialized = tmp_path / "materialized"
-        package.extract_package(tmp_path / "widget.zip", inspection.sha256, materialized)
-        binding = package.MaterializedPackageBinding.bind(inspection, materialized, "manifests/widget.yaml")
-        orchestrator = Orchestrator(binding.workspace, site_config_root=sites, materialized_package=binding)
-        manifest = binding.manifest_path
-    else:
-        orchestrator = Orchestrator(workspace, site_config_root=sites)
-        manifest = workspace / "manifests" / "widget.yaml"
-    selected = orchestrator.resolve_sites(orchestrator.load_manifest(manifest), "widgetTier=gold")
-    assert [site.name for site in selected] == ["plant-a"]
-    assert orchestrator.validate(manifest, "widgetTier=gold").diagnostics == ()
+    result = Orchestrator(workspace, site_config_root=sites).validate(workspace / "manifests" / "widget.yaml")
+    assert [(item.code, item.subject) for item in result.diagnostics] == [("content.invalid-type", "workspace")]
+    assert expected in result.diagnostics[0].private_detail
 
 
 def test_a_package_without_an_interface_records_no_interface_feature(tmp_path):

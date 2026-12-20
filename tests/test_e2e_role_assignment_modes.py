@@ -1418,7 +1418,7 @@ class Orchestrator:
     def load_site(self, name):
         return name
 
-    def admitted_site(self, site):
+    def carried_site(self, site):
         return Private(parameters={})
 
     def __repr__(self):

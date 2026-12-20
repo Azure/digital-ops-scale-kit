@@ -196,10 +196,7 @@ validation could not tell whether the Site sets a setting that needs a
 feature, or a renamed one. Local output names the file and the parameter.
 Write that parameter name without a template. A template in a name nested
 outside those mappings still works, such as one under `siteRoles` with the
-shipped AIO content. The same code refuses a key above a nested renamed
-setting set to a template, such as `oldBox: "{{ site.labels.box }}"` for
-`properties.oldBox.val`, since the rename cannot carry a value that resolves
-only at deployment. Write that mapping without a template. See
+shipped AIO content. See
 [templates in a parameter name](site-configuration.md#templates-in-a-parameter-name).
 
 ## content.site-too-large
@@ -245,8 +242,9 @@ to see the Manifest file in the command log on stderr.
 ## deprecation.site-path-renamed
 
 A Site sets a setting under a name that the selected content has renamed. The
-old name still works and keeps its meaning: Site Ops carries the value under
-the new name, and a `{{ site.* }}` reference to the old name still reads it.
+old name still works and keeps its meaning: Site Ops passes the value to
+templates under the new name, and a `{{ site.parameters.* }}` reference to the
+old name still reads it.
 Each selected Site warns once for each renamed setting it uses, on
 `validate`, `plan` and `deploy`, and a JSON result counts each Site. Sites
 that share the warning's text, such as Sites that inherit the setting from
@@ -257,9 +255,7 @@ the new name, use the new name in that file. When the local output also names
 a feature, wait as well for Site Ops v1.0.0b8 or later in each of those
 pipelines, since an earlier engine refuses a Site that lists one. A run that selects Sites by label with
 `-l` reads every Site file in its Site directories, so that includes
-pipelines that do not deploy the Site. For a label, rename it in your
-selectors first, since a selector that names the old label stops matching a
-Site once its file uses the new name. When the local output also names a
+pipelines that do not deploy the Site. When the local output also names a
 feature, add it to that file's `requiredFeatures`, since the new name with
 that value needs it. Run
 `validate` locally, with the options that chose the content and Sites, to see

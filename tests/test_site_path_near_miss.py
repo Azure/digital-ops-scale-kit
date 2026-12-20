@@ -197,14 +197,14 @@ def _rename(root, path, replacement):
 def test_equally_close_settings_are_all_named_and_each_path_once(root, caplog):
     """A key as close to two settings names both rather than picking one by spelling, and an old name and its
     replacement name one path."""
-    _declare(root, {"labels.tierCold": "basic", "labels.tierBold": "basic", "labels.zoneEast": "a"})
-    _rename(root, "labels.zoneWest", "labels.zoneEast")
-    _write(root / "sites" / "plant-a.yaml", _site(labels={"environment": "dev", "tierHold": "x", "zoneWast": "y"}))
+    _declare(root, {"labels.tierCold": "basic", "labels.tierBold": "basic", "parameters.zoneEast": "a"})
+    _rename(root, "parameters.zoneWest", "parameters.zoneEast")
+    _write(root / "sites" / "plant-a.yaml", _site(labels={"environment": "dev", "tierHold": "x"},
+                                                  parameters={"zoneWast": "y"}))
     assert _near_misses(root, caplog) == [
+        "Site 'plant-a' sets parameters.zoneWast, which no template accepts. Did you mean parameters.zoneEast?",
         "Site 'plant-a' sets labels.tierHold, which the selected content does not declare. "
         "Did you mean one of: labels.tierCold, labels.tierBold?",
-        "Site 'plant-a' sets labels.zoneWast, which the selected content does not declare. "
-        "Did you mean labels.zoneEast?",
     ]
 
 

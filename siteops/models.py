@@ -15,10 +15,11 @@ Resources support K8s-style apiVersion/kind validation:
 """
 
 import copy
+import hashlib
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
-from dataclasses import MISSING, dataclass, field, fields, replace
+from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, TypeVar
@@ -1143,31 +1144,64 @@ def read_site_value(containers: dict[str, Any], segments: tuple[str, ...]) -> An
     return node
 
 
-def write_site_value(containers: dict[str, Any], segments: tuple[str, ...], value: Any) -> bool:
-    """Set a Site path, adding missing mappings.
+class _Collected:
+    """A collection whose members' digests wait on the stack to be combined."""
 
-    Returns False, and changes nothing, when a value that is not a mapping is in the way.
+    __slots__ = ("count", "identity", "kind", "unordered")
+
+    def __init__(self, kind: bytes, count: int, unordered: bool, identity: int) -> None:
+        self.kind, self.count, self.unordered, self.identity = kind, count, unordered, identity
+
+
+def value_digest(value: Any, *, ordered_sets: bool = False) -> bytes:
+    """Return a digest that two values share only when they are the same, built without recursion.
+
+    Types count at every level. A mapping's keys count in their order, since
+    labels resolve in order and a mapping embedded in text keeps it, and a
+    set's members count in no order unless `ordered_sets` is true, as when
+    keying a cache whose output formats sets in iteration order. A dataclass
+    reads as its fields in order, a path as its text, and any other value as
+    its type and `repr`.
+
+    Raises:
+        ValueError: The value contains itself.
     """
-    node = containers.get(segments[0])
-    for part in segments[1:-1]:
-        if not isinstance(node, dict):
-            return False
-        node = node.setdefault(part, {})
-    if not isinstance(node, dict):
-        return False
-    node[segments[-1]] = value
-    return True
+    finished: list[bytes] = []
+    pending: list[Any] = [value]
+    opened: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if isinstance(node, _Collected):
+            members = finished[len(finished) - node.count:]
+            del finished[len(finished) - node.count:]
+            if node.unordered and not ordered_sets:
+                members.sort()
+            opened.discard(node.identity)
+            finished.append(_digest(b"C", node.kind, node.count.to_bytes(8, "big") + b"".join(members)))
+            continue
+        kind = f"{type(node).__module__}.{type(node).__qualname__}".encode()
+        if is_dataclass(node) and not isinstance(node, type):
+            parts = [part for item in fields(node) for part in (item.name, getattr(node, item.name))]
+        elif isinstance(node, dict):
+            parts = [part for pair in node.items() for part in pair]
+        elif isinstance(node, (list, tuple, set, frozenset)):
+            parts = list(node)
+        else:
+            text = str(node) if isinstance(node, Path) else repr(node)
+            finished.append(_digest(b"L", kind, text.encode("utf-8", "surrogatepass")))
+            continue
+        if id(node) in opened:
+            raise ValueError("The value contains itself.")
+        opened.add(id(node))
+        pending.append(_Collected(kind, len(parts), isinstance(node, (set, frozenset)), id(node)))
+        pending.extend(reversed(parts))
+    return finished[0]
 
 
-def remove_site_value(containers: dict[str, Any], segments: tuple[str, ...]) -> None:
-    """Remove a Site path when it is set."""
-    node = containers.get(segments[0])
-    for part in segments[1:-1]:
-        if not isinstance(node, dict):
-            return
-        node = node.get(part)
-    if isinstance(node, dict):
-        node.pop(segments[-1], None)
+def _digest(tag: bytes, kind: bytes, payload: bytes) -> bytes:
+    return hashlib.sha256(
+        tag + len(kind).to_bytes(4, "big") + kind + len(payload).to_bytes(8, "big") + payload
+    ).digest()
 
 
 @dataclass
@@ -1197,33 +1231,11 @@ class Site:
     # Each file the Site merged, in merge order. Empty for a Site built in
     # Python, which admission reads as one layer of its own values.
     _layers: tuple["SiteLayer", ...] = field(default=(), compare=False, repr=False)
-    # Old and new segments of each setting admission renamed, so a reference
-    # to the old name still reads the value, then what the rename replaced
-    # and a seal over the record and the new name's value, so admission can
-    # read the Site as its files wrote it while that value is unchanged.
-    _renamed: tuple[tuple[Any, ...], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         """Hold the optional mappings to the types this class declares."""
         _normalize_null_collections(self)
         self.required_features = tuple(self.required_features)
-
-    def reference_view(self) -> "Site":
-        """Return the Site that `{{ site.* }}` references and step conditions read.
-
-        Admission carries a renamed setting under its new name only, so the old
-        name never reaches a template parameter on its own. A reference to the
-        old name still reads the value, through its replacement.
-        """
-        if not self._renamed:
-            return self
-        containers = copy.deepcopy(site_containers(self))
-        for old, new, *_ in self._renamed:
-            value = read_site_value(containers, new)
-            if value is SITE_VALUE_ABSENT or read_site_value(containers, old) is not SITE_VALUE_ABSENT:
-                continue
-            write_site_value(containers, old, copy.deepcopy(value))
-        return replace(self, **containers, _renamed=())
 
     def matches_selector(self, selector: dict[str, list[str]]) -> bool:
         """Check if site matches all selector criteria.
@@ -1887,7 +1899,6 @@ class Manifest:
         Returns:
             Resolved path string
         """
-        site = site.reference_view()
         result = param_path
         result = result.replace("{{ site.name }}", site.name)
         result = result.replace("{{ site.location }}", site.location)

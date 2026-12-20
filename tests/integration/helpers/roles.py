@@ -197,7 +197,7 @@ def content_grants(grants, parameters: dict) -> list[Grant]:
 
 def admitted_parameters(orchestrator: Orchestrator, site_name: str) -> dict:
     """The Site's parameters as the content receives them, each renamed setting under its new name."""
-    return dict(orchestrator.admitted_site(orchestrator.load_site(site_name)).parameters)
+    return dict(orchestrator.carried_site(orchestrator.load_site(site_name)).parameters)
 
 
 def deployed_install_grants(result: RunResult, site_name: str) -> tuple[Grant, Grant]:

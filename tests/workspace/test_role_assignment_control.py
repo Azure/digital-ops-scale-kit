@@ -996,8 +996,8 @@ def test_the_earlier_vault_skip_keeps_working_without_the_feature(workspace, tmp
     orchestrator = Orchestrator(workspace, site_config_root=project)
     result = orchestrator.validate(workspace / "manifests" / "aio-install" / "manifest.yaml", "name=plant")
     assert result.diagnostics == ()
-    admitted = orchestrator.admitted_site(orchestrator.load_site("plant"))
-    assert admitted.parameters == {"clusterName": "existing-arc", "skipSecretSyncKeyVaultRoleAssignments": True}
+    carried = orchestrator.carried_site(orchestrator.load_site("plant"))
+    assert carried.parameters == {"clusterName": "existing-arc", "skipSecretSyncKeyVaultRoleAssignments": True}
     assert "sites/plant.yaml sets parameters.skipRoleAssignments, renamed parameters.skipSecretSyncKeyVaultRoleAssignments." in (
         caplog.text
     )
