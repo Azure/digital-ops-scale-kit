@@ -70,6 +70,8 @@ For advanced authoring:
   composition.
 - [Parameter resolution](parameter-resolution.md) covers merge order,
   template variables, and output chaining.
+- [Content interface](content-interface.md) covers the features content
+  provides to Sites and the Site settings it renamed.
 
 `validate` checks structure without compiling or reading Azure resources. `plan`
 adds compilation and local capability preflight, with authorized prerequisite
@@ -96,6 +98,7 @@ on any particular content.
 | Task | Guide |
 |---|---|
 | Configure OIDC, protected environments, overrides, and deployment workflows | [CI/CD setup](ci-cd-setup.md) |
+| Give the deployment identity its Azure roles, or deploy without role assignment rights | [Azure roles](ci-cd-setup.md#azure-roles) |
 | Run selected scenarios in a live subscription | [E2E testing](e2e-testing.md) |
 | Publish private and public plan or run output safely | [Plan output](plan-output.md) and [run output](run-output.md) |
 
@@ -125,6 +128,8 @@ for production.
 | **Approved source** | A publisher you enrolled with `siteops source enroll`, selected by name |
 | **Workspace** | A directory containing Sites, manifests, parameters, and templates, with optional resource sets, contracts, samples, and local overlays |
 | **Site** | One deployment target with subscription, optional resource group, location, labels, parameters, and properties |
+| **Site feature** | A name in a Site's `requiredFeatures`, such as `aio.role-assignment-control/v1`, naming what the Site needs from the engine or the content. Engine features have no dot, and content features take a dotted namespace. A Site that needs a feature neither provides is refused before any operation |
+| **Content interface** | `contracts/content-interface.yaml`: the features content provides, each with the Site settings it governs, and the Site settings it renamed. See [content interface](content-interface.md) |
 | **Project** | An operator directory containing Site configuration and an optional workspace pin |
 | **SiteTemplate** | A reusable Site base referenced through `inherits:` and not deployed directly |
 | **Manifest** | An ordered set of steps with Site targeting and parameter sources |

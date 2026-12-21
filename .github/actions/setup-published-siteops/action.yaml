@@ -17,6 +17,10 @@ inputs:
   state:
     description: New private state directory beneath RUNNER_TEMP.
     required: true
+  official-baseline:
+    description: Set to true to install the official v1.0.0b7 release of Azure/digital-ops-scale-kit at its tagged commit, from any repository. Every other value of repository, release and source-sha is then refused. False accepts releases of the current repository only.
+    required: false
+    default: "false"
 
 outputs:
   version:
@@ -38,6 +42,7 @@ runs:
         EXPECTED_REPOSITORY: ${{ inputs.repository }}
         EXPECTED_RELEASE: ${{ inputs.release }}
         EXPECTED_SOURCE_SHA: ${{ inputs.source-sha }}
+        OFFICIAL_BASELINE: ${{ inputs.official-baseline }}
         GH_TOKEN: ${{ inputs.github-token }}
         STATE: ${{ inputs.state }}
         PYTHONSAFEPATH: "1"
@@ -47,15 +52,28 @@ runs:
         unset PYTHONPATH PYTHONHOME
 
         python - "$STATE" "$RUNNER_TEMP" "$EXPECTED_REPOSITORY" \
-          "$GITHUB_REPOSITORY" "$EXPECTED_RELEASE" "$EXPECTED_SOURCE_SHA" <<'PY'
+          "$GITHUB_REPOSITORY" "$EXPECTED_RELEASE" "$EXPECTED_SOURCE_SHA" \
+          "${OFFICIAL_BASELINE:-false}" <<'PY'
         import re
         import sys
         from pathlib import Path
 
+        # The one release outside the current repository that this action installs: the last
+        # official release before Sites could list content features, for rollback checks.
+        OFFICIAL_BASELINE = (
+            "Azure/digital-ops-scale-kit", "v1.0.0b7", "19c8fefb1080f89eba31325449c77c4f00f93890",
+        )
         state, temp = (Path(value).resolve() for value in sys.argv[1:3])
         if not state.is_relative_to(temp) or state == temp or state.exists():
             raise SystemExit("Published E2E state must be a new directory beneath RUNNER_TEMP.")
-        if sys.argv[3] != sys.argv[4]:
+        if sys.argv[7] == "true":
+            if (sys.argv[3], sys.argv[5], sys.argv[6]) != OFFICIAL_BASELINE:
+                raise SystemExit(
+                    "The official baseline is v1.0.0b7 of Azure/digital-ops-scale-kit at its tagged commit."
+                )
+        elif sys.argv[7] != "false":
+            raise SystemExit("official-baseline must be true or false.")
+        elif sys.argv[3] != sys.argv[4]:
             raise SystemExit("Published E2E can consume releases only from the current repository.")
         if not sys.argv[5].strip() or len(sys.argv[5]) > 128 or any(
             character.isspace() for character in sys.argv[5]

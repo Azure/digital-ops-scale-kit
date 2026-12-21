@@ -1,0 +1,10 @@
+apiVersion: siteops/v1
+kind: ContentInterface
+features:
+  - name: example.widget-control/v1
+    sitePaths:
+      parameters.skipAllWidgetGrants: false
+      parameters.skipVaultWidgetGrant: false
+deprecatedSitePaths:
+  - path: parameters.skipWidgetGrant
+    replacement: parameters.skipVaultWidgetGrant

@@ -14,20 +14,27 @@ Resources support K8s-style apiVersion/kind validation:
 - kind is validated if present, but optional
 """
 
+import copy
+import hashlib
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, TypeVar
 
-from siteops import yamlio
+from siteops import name_matching, yamlio
 from siteops.diagnostics import ContentError, diagnostic_from_error, warn
 from siteops.sanitize import is_redaction_enabled
 from siteops.workspace_compatibility import (
+    FEATURE_NAME_GUIDANCE,
     STEP_REPORTS_FEATURE,
+    engine_feature_advice,
     feature_inventory_problem,
+    is_feature_name,
+    site_feature_problem,
+    unsupported_engine_features,
     unsupported_features,
 )
 
@@ -115,6 +122,7 @@ _SITE_FLAT_KNOWN_KEYS = {
     "labels",
     "properties",
     "parameters",
+    "requiredFeatures",
 }
 _SITE_NESTED_TOP_KEYS = {"apiVersion", "kind", "metadata", "spec"}
 _SITE_NESTED_METADATA_KEYS = {"name", "description", "labels"}
@@ -322,6 +330,76 @@ def validate_site_keys(data: dict, source: Path | str) -> None:
                     )
 
 
+def site_feature_label(source: Path | str) -> str:
+    """Name a single Site document in a local message: its path, or the Site it describes."""
+    return str(source) if isinstance(source, Path) else f"Site '{source}'"
+
+
+def read_site_features(
+    data: Any, label: str, *, source: Path | None = None,
+) -> tuple[str, ...]:
+    """Read and check one Site document's `requiredFeatures` in that document's own shape.
+
+    The flat shape carries the list at the top level and the envelope shape
+    under `spec`, which is the only place each shape reads it. Absent means
+    none. A malformed list, including a null one, is refused, and so is an
+    engine feature this engine lacks. That check runs before the unknown key
+    check, so a Site written for a later engine names the feature it needs.
+
+    Args:
+        data: One parsed Site or SiteTemplate document.
+        label: Names the document in a local message, such as its file.
+        source: The document's path, when it has one.
+
+    Returns:
+        The listed features in order.
+
+    Raises:
+        ContentError: The list is malformed or needs a later engine.
+    """
+    if not isinstance(data, dict):
+        return ()
+    # A file carries `spec` or `metadata` only in the nested shape, as `site_admission._containers` reads it.
+    nested = "spec" in data or "metadata" in data
+    container = data.get("spec") if nested else data
+    if not isinstance(container, dict) or "requiredFeatures" not in container:
+        return ()
+    features = container["requiredFeatures"]
+    problem = site_feature_problem(features)
+    if problem is not None:
+        if not isinstance(features, list):
+            detail = f"{label} sets requiredFeatures to {_value_kind(features)}. It takes a list of feature names."
+        elif problem == "lists an invalid feature name":
+            invalid = next(item for item in features if not is_feature_name(item))
+            shown = repr(invalid) if isinstance(invalid, str) and len(invalid) <= 160 else _value_kind(invalid)
+            detail = f"{label} lists an invalid feature name, {shown}. {FEATURE_NAME_GUIDANCE}"
+        elif problem == "lists a feature more than once":
+            detail = f"{label} lists a feature more than once. Remove the repeated name."
+        else:
+            detail = f"{label} {problem}. List at most 64."
+        raise ContentError(
+            detail, code="content.invalid-type", subject="site", schema_field="requiredFeatures", source=source,
+        )
+    unsupported = unsupported_engine_features(features)
+    if unsupported:
+        raise ContentError(
+            f"{label} needs {', '.join(unsupported)}, which this Site Ops engine does not provide."
+            f"{engine_feature_advice(unsupported)}",
+            code="content.site-feature-unsupported", subject="site", source=source,
+        )
+    return tuple(features)
+
+
+def _value_kind(value: Any) -> str:
+    """Describe a YAML value's type in a message, without repeating the value."""
+    if value is None:
+        return "null"
+    return {
+        bool: "a boolean", int: "a number", float: "a number", str: "a string",
+        list: "a list", dict: "a mapping",
+    }.get(type(value), f"a {type(value).__name__}")
+
+
 def _normalize_null_collections(instance: DataclassInstance) -> None:
     """Replace a `None` collection field with its declared empty default.
 
@@ -422,10 +500,8 @@ def _require_envelope_mapping(
 
 
 def _suggest_known_key(unknown: str, known: set[str]) -> str | None:
-    """Return a 'did you mean X?' suggestion for a typo if there is a close match."""
-    import difflib
-    matches = difflib.get_close_matches(unknown, sorted(known), n=1, cutoff=0.7)
-    return matches[0] if matches else None
+    """Return the one known key that a typo misspells, or None, as `siteops.name_matching` defines."""
+    return name_matching.suggestion(unknown, sorted(known))
 
 
 def _validate_known_keys(
@@ -1049,6 +1125,85 @@ class ParallelConfig:
         return f"max {self.sites}"
 
 
+# A Site path that a document does not set, distinct from a key set to null.
+SITE_VALUE_ABSENT = object()
+
+
+def site_containers(site: "Site") -> dict[str, Any]:
+    """Return a Site's labels, parameters and properties, keyed as Site paths start."""
+    return {"labels": site.labels, "parameters": site.parameters, "properties": site.properties}
+
+
+def read_site_value(containers: dict[str, Any], segments: tuple[str, ...]) -> Any:
+    """Read a Site path such as `parameters.a.b`, or `SITE_VALUE_ABSENT` when it is not set."""
+    node = containers.get(segments[0], SITE_VALUE_ABSENT)
+    for part in segments[1:]:
+        if not isinstance(node, dict) or part not in node:
+            return SITE_VALUE_ABSENT
+        node = node[part]
+    return node
+
+
+class _Collected:
+    """A collection whose members' digests wait on the stack to be combined."""
+
+    __slots__ = ("count", "identity", "kind", "unordered")
+
+    def __init__(self, kind: bytes, count: int, unordered: bool, identity: int) -> None:
+        self.kind, self.count, self.unordered, self.identity = kind, count, unordered, identity
+
+
+def value_digest(value: Any, *, ordered_sets: bool = False) -> bytes:
+    """Return a digest that two values share only when they are the same, built without recursion.
+
+    Types count at every level. A mapping's keys count in their order, since
+    labels resolve in order and a mapping embedded in text keeps it, and a
+    set's members count in no order unless `ordered_sets` is true, as when
+    keying a cache whose output formats sets in iteration order. A dataclass
+    reads as its fields in order, a path as its text, and any other value as
+    its type and `repr`.
+
+    Raises:
+        ValueError: The value contains itself.
+    """
+    finished: list[bytes] = []
+    pending: list[Any] = [value]
+    opened: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if isinstance(node, _Collected):
+            members = finished[len(finished) - node.count:]
+            del finished[len(finished) - node.count:]
+            if node.unordered and not ordered_sets:
+                members.sort()
+            opened.discard(node.identity)
+            finished.append(_digest(b"C", node.kind, node.count.to_bytes(8, "big") + b"".join(members)))
+            continue
+        kind = f"{type(node).__module__}.{type(node).__qualname__}".encode()
+        if is_dataclass(node) and not isinstance(node, type):
+            parts = [part for item in fields(node) for part in (item.name, getattr(node, item.name))]
+        elif isinstance(node, dict):
+            parts = [part for pair in node.items() for part in pair]
+        elif isinstance(node, (list, tuple, set, frozenset)):
+            parts = list(node)
+        else:
+            text = str(node) if isinstance(node, Path) else repr(node)
+            finished.append(_digest(b"L", kind, text.encode("utf-8", "surrogatepass")))
+            continue
+        if id(node) in opened:
+            raise ValueError("The value contains itself.")
+        opened.add(id(node))
+        pending.append(_Collected(kind, len(parts), isinstance(node, (set, frozenset)), id(node)))
+        pending.extend(reversed(parts))
+    return finished[0]
+
+
+def _digest(tag: bytes, kind: bytes, payload: bytes) -> bytes:
+    return hashlib.sha256(
+        tag + len(kind).to_bytes(4, "big") + kind + len(payload).to_bytes(8, "big") + payload
+    ).digest()
+
+
 @dataclass
 class Site:
     """Deployment target representing an Azure subscription/resource group.
@@ -1061,6 +1216,8 @@ class Site:
         labels: Key-value string pairs for filtering with selectors
         properties: Structured data for complex site-specific configuration
         parameters: Default parameters to include in all deployments to this site
+        required_features: Engine and content features the Site needs, unioned
+            across its files. Content that lacks one refuses the Site.
     """
 
     name: str
@@ -1070,10 +1227,15 @@ class Site:
     labels: dict[str, str] = field(default_factory=dict)
     properties: dict[str, Any] = field(default_factory=dict)
     parameters: dict[str, Any] = field(default_factory=dict)
+    required_features: tuple[str, ...] = field(default_factory=tuple)
+    # Each file the Site merged, in merge order. Empty for a Site built in
+    # Python, which admission reads as one layer of its own values.
+    _layers: tuple["SiteLayer", ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         """Hold the optional mappings to the types this class declares."""
         _normalize_null_collections(self)
+        self.required_features = tuple(self.required_features)
 
     def matches_selector(self, selector: dict[str, list[str]]) -> bool:
         """Check if site matches all selector criteria.
@@ -1150,18 +1312,26 @@ class Site:
 
         Raises:
             ValueError: If file is empty, invalid, or missing required fields
+            ContentError: `content.site-too-large`, when the file holds more
+                than 100,000 values, counting each use of a YAML alias, nests
+                more than 100 levels deep, or holds a value that contains
+                itself, as a configured Site file does.
 
         Note:
             This is a low-level loader. It does NOT apply `inherits:` chains
             or overlays from `sites.local/` / extras dirs. Use
             `Orchestrator.load_site(name)` for fully-resolved sites.
         """
+        # Imported here, since admission reads this module's Site model.
+        from siteops.site_admission import bounded_site_value
+
         with open(path, "r", encoding="utf-8") as f:
             data = yamlio.load(f)
 
         if not data:
             raise ValueError(f"Empty or invalid YAML file: {path}")
 
+        data = bounded_site_value(data, str(path), path)
         _validate_resource(data, "Site", path)
         return cls.from_data(data, source=path, default_name=path.stem)
 
@@ -1172,6 +1342,7 @@ class Site:
         *,
         source: Path | str,
         default_name: str,
+        layers: tuple["SiteLayer", ...] | None = None,
     ) -> "Site":
         """Build a site from already-parsed data in either shape.
 
@@ -1189,14 +1360,31 @@ class Site:
                 any inherit and overlay merge.
             source: Path or label naming the file to report in an error.
             default_name: Name to use when neither shape supplies one.
+            layers: Each file the data merged, in merge order. Without them,
+                the data is the Site's one layer, and is copied under the Site
+                value limits first, since no loader has read it.
 
         Returns:
             Site instance.
 
         Raises:
             ValueError: A key is unknown, a required field is absent or empty,
-                or an open container is not a mapping.
+                an open container is not a mapping, or `requiredFeatures` is
+                malformed or needs a later engine.
+            ContentError: `content.site-too-large` or `content.invalid-type`,
+                when `data` without `layers` is past the Site value limits or
+                holds a type that no Site file can hold.
         """
+        if layers is None:
+            # Imported here, since admission reads this module's Site model.
+            from siteops.site_admission import bounded_site_value
+
+            data = bounded_site_value(
+                data, site_feature_label(source), source if isinstance(source, Path) else None,
+            )
+        features = read_site_features(
+            data, site_feature_label(source), source=source if isinstance(source, Path) else None,
+        )
         validate_site_keys(data, source)
 
         if "spec" in data:
@@ -1214,6 +1402,11 @@ class Site:
 
         validate_site_required(spec, source)
 
+        if layers is None:
+            origin = str(source) if isinstance(source, Path) else f"Site '{name}'"
+            layers = (SiteLayer(
+                origin, copy.deepcopy(data), features, source if isinstance(source, Path) else None,
+            ),)
         # `None` reaching any of these is normalized by `__post_init__`, which
         # holds them to the types this class declares.
         return cls(
@@ -1224,6 +1417,8 @@ class Site:
             labels=labels,
             properties=spec.get("properties"),
             parameters=spec.get("parameters"),
+            required_features=features,
+            _layers=tuple(layers),
         )
 
     @property
@@ -1250,6 +1445,33 @@ class Site:
 
     def __repr__(self) -> str:
         return f"Site(name={self.name!r}, location={self.location!r})"
+
+
+@dataclass(frozen=True, eq=False)
+class SiteLayer:
+    """One file a Site merges, in merge order, with the label that names it.
+
+    `data` is the file's parsed mapping, which nothing may change. `features`
+    is the file's own `requiredFeatures`, already checked. `path` is the file,
+    when the layer has one.
+    """
+
+    origin: str
+    data: dict[str, Any]
+    features: tuple[str, ...] = ()
+    path: Path | None = None
+
+
+def without_site_features(data: Any) -> Any:
+    """Return a Site document without the `requiredFeatures` its shape reads, leaving the input unchanged."""
+    if not isinstance(data, dict):
+        return data
+    if "spec" in data or "metadata" in data:
+        spec = data.get("spec")
+        if isinstance(spec, dict) and "requiredFeatures" in spec:
+            return {**data, "spec": {key: value for key, value in spec.items() if key != "requiredFeatures"}}
+        return data
+    return {key: value for key, value in data.items() if key != "requiredFeatures"}
 
 
 @dataclass

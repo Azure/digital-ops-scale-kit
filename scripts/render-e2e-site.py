@@ -18,6 +18,10 @@ Auto-computed when unset for local development. CI sets these explicitly:
     E2E_ENABLE_SECRET_SYNC
                          Defaults to `true`
     E2E_OPCUA_MODE       Defaults to `Stable`, which omits features. `Disabled` adds the feature override.
+    E2E_ROLE_ASSIGNMENT_MODE
+                         Defaults to `managed`, which adds no role skip. `skip-all` sets
+                         `skipAllRoleAssignments` and `storage-existing` sets
+                         `skipSchemaRegistryStorageRoleAssignments`, each with the feature it needs.
 
 Usage:
     python scripts/render-e2e-site.py \
@@ -46,8 +50,17 @@ OPTIONAL_VARS = (
     "E2E_LOCATION",
     "E2E_ENABLE_SECRET_SYNC",
     "E2E_OPCUA_MODE",
+    "E2E_ROLE_ASSIGNMENT_MODE",
 )
 ALL_VARS = REQUIRED_VARS + OPTIONAL_VARS
+
+# The Site parameter that each role assignment mode sets to true.
+ROLE_SKIPS = {
+    "managed": None,
+    "skip-all": "skipAllRoleAssignments",
+    "storage-existing": "skipSchemaRegistryStorageRoleAssignments",
+}
+ROLE_FEATURE = "aio.role-assignment-control/v1"
 
 UNRESOLVED_PATTERN = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
 
@@ -99,6 +112,10 @@ def compute_defaults(values: dict[str, str]) -> dict[str, str]:
         out["E2E_OPCUA_MODE"] = "Stable"
     if out["E2E_OPCUA_MODE"] not in {"Stable", "Disabled"}:
         raise RuntimeError("E2E_OPCUA_MODE must be `Stable` or `Disabled`.")
+    if not out.get("E2E_ROLE_ASSIGNMENT_MODE"):
+        out["E2E_ROLE_ASSIGNMENT_MODE"] = "managed"
+    if out["E2E_ROLE_ASSIGNMENT_MODE"] not in ROLE_SKIPS:
+        raise RuntimeError("E2E_ROLE_ASSIGNMENT_MODE must be `managed`, `skip-all` or `storage-existing`.")
 
     return out
 
@@ -127,11 +144,19 @@ def render(template_path: Path, values: dict[str, str]) -> str:
         "  features:\n    opcua:\n      mode: Disabled\n      settings: {}"
         if values.get("E2E_OPCUA_MODE") == "Disabled" else ""
     )
+    role_skip = ROLE_SKIPS[values.get("E2E_ROLE_ASSIGNMENT_MODE") or "managed"]
+    role_features = f"requiredFeatures:\n  - {ROLE_FEATURE}" if role_skip else ""
+    role_parameters = f"  {role_skip}: true" if role_skip else ""
     # `safe_substitute` lets bare `$` characters (e.g. shell-style `$VAR` in
     # comments, or `$$` literals) pass through unchanged. The
     # `UNRESOLVED_PATTERN` check below still catches genuine missing
     # `${...}` placeholders, which is the failure mode that matters.
-    rendered = template.safe_substitute(values, E2E_OPCUA_FEATURES=opcua_features)
+    rendered = template.safe_substitute(
+        values,
+        E2E_OPCUA_FEATURES=opcua_features,
+        E2E_ROLE_FEATURES=role_features,
+        E2E_ROLE_PARAMETERS=role_parameters,
+    )
 
     leftovers = UNRESOLVED_PATTERN.findall(rendered)
     if leftovers:

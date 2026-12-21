@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 import copy
-import difflib
+import json
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import date
@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from siteops import yamlio
+from siteops import name_matching, yamlio
 from siteops.artifacts import open_regular_file
 from siteops.cache_layout import write_new
 from siteops.diagnostics import ContentError, diagnostic_from_error
@@ -75,15 +75,38 @@ class GuidedInputError(ContentError):
     private_message: str | None = None
 
 
-def _unknown_input(name: str, declared: list[str], source: str) -> GuidedInputError:
+# A manifest argument that Bash, PowerShell and cmd each read as one word without quotes. Quoting differs between
+# them, so a name that needs it, or a backslash that Bash reads as an escape, is shown as the placeholder.
+_PLAIN_ARGUMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:+-]*")
+
+
+def _unknown_input(
+    name: str, declared: list[str], source: str, replacements: Mapping[str, str | None] | None = None,
+    manifest: str | None = None,
+) -> GuidedInputError:
+    """Refuse an unknown input name, suggesting a declared one only for a misspelling of it.
+
+    A renamed setting's old name suggests only the input for its replacement.
+    Otherwise a shortened or reworded name gets the list command, for
+    `manifest` as the command received it, since the words it leaves out can
+    name a broader or more destructive input, and two to four equally close
+    names are all offered.
+    """
     error = GuidedInputError(
         f"{source} contain an unknown input name.", code="content.unknown-field", subject="inputs",
     )
-    nearest = difflib.get_close_matches(name, declared, n=1)
-    hint = (
-        f"Did you mean '{nearest[0]}'?" if nearest
-        else "Run `siteops inputs MANIFEST` to list the declared inputs."
-    )
+    if replacements is not None and name in replacements:
+        found: Sequence[str] = [replacements[name]] if replacements[name] else []
+    else:
+        found = name_matching.choices(name_matching.matches(name, declared))
+    if len(found) == 1:
+        hint = f"Did you mean '{found[0]}'?"
+    elif found:
+        listed = ", ".join(f"'{item}'" for item in found)
+        hint = f"Did you mean one of: {listed}?"
+    else:
+        shown = manifest if manifest and _PLAIN_ARGUMENT.fullmatch(manifest) else "MANIFEST"
+        hint = f"Run `siteops inputs {shown}` with the options that chose the content to list the declared inputs."
     error.private_message = f"{source} contain an unknown input '{name}'. {hint}"
     return error
 
@@ -830,22 +853,54 @@ class InputContract:
             f"Missing required input '{name}'. Supply `--input {name}={placeholder}`."
         )
 
+    @staticmethod
+    def _supplied(field: InputField) -> bool:
+        """Whether an operator can supply the input, rather than Site Ops deriving it from a resource."""
+        return field.resource is None or field.resource.from_resource is None
+
+    def _replacements(self, renamed: Mapping[str, str]) -> dict[str, str | None]:
+        """Map the last name of each renamed setting to the input that sets its replacement, or None.
+
+        A last name that two renamed settings share is left out, so it gets the
+        usual suggestion. A replacement that no input sets, or only one that Site
+        Ops derives from a resource, maps to None, so the old name gets the list
+        command rather than an input it cannot supply.
+        """
+        targets: dict[str, list[str]] = {}
+        for old, new in renamed.items():
+            targets.setdefault(old.rsplit(".", 1)[-1], []).append(new)
+        replacements: dict[str, str | None] = {}
+        for name, paths in targets.items():
+            if len(paths) != 1:
+                continue
+            inputs = [field for field in self.fields if field.site_path == tuple(paths[0].split("."))]
+            replacements[name] = inputs[0].name if len(inputs) == 1 and self._supplied(inputs[0]) else None
+        return replacements
+
     def bind(
         self, values_file: Path | None = None, inline: list[str] | None = None,
+        renamed: Mapping[str, str] | None = None, manifest: str | None = None,
     ) -> BoundInputs:
         """Validate and merge local answers without constructing a Site.
 
         A stringMap input repeats inline once per key as `NAME=KEY=VALUE`, and
-        each inline key replaces the same key from the input file.
+        each inline key replaces the same key from the input file. `renamed`
+        maps each Site path that the content renamed to its replacement, so an
+        unknown input named like a renamed setting suggests the input for its
+        replacement. `manifest`, as the command received it, completes the
+        command that an unknown input's error offers.
         """
         fields = {field.name: field for field in self.fields}
+        # A name that Site Ops derives from a resource cannot be supplied, so it is never suggested.
+        supplied = [field.name for field in self.fields if self._supplied(field)]
+        replacements = self._replacements(renamed or {})
         inline_values: dict[str, Any] = {}
         for answer in inline or []:
             if not isinstance(answer, str) or "=" not in answer:
                 raise GuidedInputError("Inline inputs must use NAME=VALUE format.")
             name, value = answer.split("=", 1)
             if name not in fields:
-                raise _unknown_input(name, list(fields), "Inline inputs")
+                raise _unknown_input(name, supplied, "Inline inputs", replacements, manifest)
             field = fields[name]
             if field.type == "stringMap":
                 if "=" not in value:
@@ -900,7 +955,7 @@ class InputContract:
             file_values = _mapping(document["values"], "Input values")
             for name, value in file_values.items():
                 if name not in fields:
-                    raise _unknown_input(name, list(fields), "Input values")
+                    raise _unknown_input(name, supplied, "Input values", replacements, manifest)
                 field = fields[name]
                 if field.resource is not None and field.resource.from_resource is not None:
                     raise GuidedInputError(
@@ -944,8 +999,10 @@ class InputContract:
                     )
                 if controller != field.when.equals:
                     if field.name in file_values or field.name in inline_values:
+                        expected = json.dumps(field.when.equals)
                         raise GuidedInputError(
-                            f"Input '{field.name}' was supplied while its condition is inactive."
+                            f"Input '{field.name}' applies only when '{field.when.input}' is {expected}. "
+                            f"Remove it, or set '{field.when.input}' to {expected}."
                         )
                     continue
             value = effective.get(field.name, _MISSING)
@@ -1281,9 +1338,13 @@ class InputContract:
 
     def resolve(
         self, values_file: Path | None = None, inline: list[str] | None = None,
+        renamed: Mapping[str, str] | None = None, manifest: str | None = None,
     ) -> Site:
-        """Build a Site from local file and inline answers."""
-        return self.build_site(self.bind(values_file=values_file, inline=inline))
+        """Build a Site from local file and inline answers.
+
+        `renamed` and `manifest` are as for `bind`.
+        """
+        return self.build_site(self.bind(values_file=values_file, inline=inline, renamed=renamed, manifest=manifest))
 
 
 def _assign(data: dict[str, Any], path: tuple[str, ...], value: Any) -> None:

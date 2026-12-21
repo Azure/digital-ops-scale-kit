@@ -850,7 +850,7 @@ def test_two_named_resources_bind_independently_without_forcing_same_group(tmp_p
         contract.bind(inline=[
             "enableSecretSync=true", f"cluster={cluster_id}", f"existingVault={conflicting}",
         ])
-    with pytest.raises(ValueError, match="inactive"):
+    with pytest.raises(ValueError, match="applies only when 'enableSecretSync' is true"):
         contract.bind(inline=[f"cluster={cluster_id}", f"existingVault={vault_id}"])
 
 
@@ -1457,7 +1457,7 @@ def test_inline_answers_are_typed_and_unique(tmp_path, inline, error):
 @pytest.mark.parametrize(("answer", "private"), [
     ("locaton=eastus", "Inline inputs contain an unknown input 'locaton'. Did you mean 'location'?"),
     ("zzz=1", "Inline inputs contain an unknown input 'zzz'. Run `siteops inputs MANIFEST` "
-              "to list the declared inputs."),
+              "with the options that chose the content to list the declared inputs."),
 ])
 def test_unknown_input_is_named_only_in_its_private_detail(tmp_path, answer, private):
     manifest, _ = _manifest_and_contract(tmp_path)
@@ -1465,6 +1465,45 @@ def test_unknown_input_is_named_only_in_its_private_detail(tmp_path, answer, pri
         load_contract(manifest).resolve(inline=[answer])
     assert str(rejected.value) == "Inline inputs contain an unknown input name."
     assert rejected.value.private_message == private
+
+
+def test_a_name_that_shares_no_word_with_the_only_input_is_not_offered_it(tmp_path):
+    manifest, _ = _manifest_and_contract(tmp_path, fields=[_field("location", "location")])
+    with pytest.raises(GuidedInputError) as rejected:
+        load_contract(manifest).resolve(inline=["zzz=1"])
+    assert rejected.value.private_message == (
+        "Inline inputs contain an unknown input 'zzz'. Run `siteops inputs MANIFEST` with the options that "
+        "chose the content to list the declared inputs."
+    )
+
+
+@pytest.mark.parametrize("declared,typed", [
+    ("skipAllRoleAssignments", "skipRoleAssignments"),
+    ("forceDeleteCluster", "deleteCluster"),
+    ("deploymentRegion", "region"),
+])
+def test_a_name_that_leaves_out_a_word_of_the_only_input_is_not_offered_it(tmp_path, declared, typed):
+    """The left out word can make the only input broader or more destructive than the one meant."""
+    manifest, _ = _manifest_and_contract(
+        tmp_path, fields=[_field(declared, f"parameters.{declared}", type="boolean", default=False)],
+    )
+    with pytest.raises(GuidedInputError) as rejected:
+        load_contract(manifest).resolve(inline=[f"{typed}=true"])
+    assert rejected.value.private_message == (
+        f"Inline inputs contain an unknown input '{typed}'. Run `siteops inputs MANIFEST` with the options "
+        "that chose the content to list the declared inputs."
+    )
+
+
+def test_equally_close_inputs_are_all_offered(tmp_path):
+    manifest, _ = _manifest_and_contract(tmp_path, fields=[
+        _field("tierCold", "parameters.tierCold", default="a"), _field("tierBold", "parameters.tierBold", default="b"),
+    ])
+    with pytest.raises(GuidedInputError) as rejected:
+        load_contract(manifest).resolve(inline=["tierHold=x"])
+    assert rejected.value.private_message == (
+        "Inline inputs contain an unknown input 'tierHold'. Did you mean one of: 'tierCold', 'tierBold'?"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1904,9 +1943,9 @@ def test_inactive_string_map_rejects_explicit_answers_including_an_empty_map(tmp
     )
     assert "settings" not in contract.resolve().parameters
     for number, text in enumerate(("  settings: {}\n", '  settings:\n    "k": "v"\n')):
-        with pytest.raises(GuidedInputError, match="Input 'settings' was supplied while its condition is inactive."):
+        with pytest.raises(GuidedInputError, match="Input 'settings' applies only when 'enabled' is true. Remove it, or set 'enabled' to true."):
             contract.resolve(values_file=_map_answers(tmp_path, text, name=f"inactive-{number}.yaml"))
-    with pytest.raises(GuidedInputError, match="Input 'settings' was supplied while its condition is inactive."):
+    with pytest.raises(GuidedInputError, match="Input 'settings' applies only when 'enabled' is true. Remove it, or set 'enabled' to true."):
         contract.resolve(inline=["settings=k=v"])
     assert contract.resolve(inline=["enabled=true"]).parameters == {}
     assert contract.resolve(inline=["enabled=true", "settings=k=v"]).parameters == {"settings": {"k": "v"}}

@@ -50,6 +50,10 @@ param defaultDataflowProfileName string = 'default'
 
 @description('Whether to create the Event Hubs Data Sender role assignment for the AIO extension principal. Disable when the principal already has the role at a higher scope.')
 param createRoleAssignment bool = true
+
+@description('Create none of the role assignments in this workspace\'s Manifests and samples, this sample\'s Event Hubs Data Sender role included. Set true when the deployment identity cannot create role assignments. An administrator grants each role afterwards, as Deploy without role assignment rights in the CI/CD setup guide lists.')
+param skipAllRoleAssignments bool = false
+
 @description('Name of the ADR namespace where assets will be created.')
 param adrNamespaceName string
 
@@ -214,8 +218,9 @@ resource eventHubNamespace 'Microsoft.EventHub/namespaces@2024-01-01' = {
 
 // Role assignment for Event Hubs Data Sender role. Set `createRoleAssignment: false`
 // when the AIO extension has no managed identity, since a condition cannot test a
-// runtime property and an empty principalId is rejected by ARM.
-resource roleAssignmentDataSender 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (createRoleAssignment) {
+// runtime property and an empty principalId is rejected by ARM. skipAllRoleAssignments
+// skips it too.
+resource roleAssignmentDataSender 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (createRoleAssignment && !skipAllRoleAssignments) {
   name: guid(eventHubNamespace.id, aioExtension.id, '2b629674-e913-4c01-ae53-ef4638d8f975')
   scope: eventHubNamespace
   properties: {

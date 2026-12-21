@@ -43,8 +43,10 @@ python scripts\build-workspace-package.py `
 ```
 
 The package also records each feature that its Manifests and input contracts
-need, such as `step-reports/v1` and `typed-input-maps/v1`, so `--require-feature`
-is needed only for features the content does not show.
+need, such as `step-reports/v1` and `typed-input-maps/v1`, and
+`content-interface/v1` when the workspace has a
+[content interface](content-interface.md), so `--require-feature` is needed
+only for features the content does not show.
 
 Use `--bicep <absolute-path>` when the provisioned Bicep binary managed by
 Azure CLI is outside the current Azure CLI configuration directory.
@@ -187,7 +189,8 @@ in the selected commit. License paths must identify regular files. `include`
 is optional, and omitted `requiredFeatures` defaults to `manifest/v1`.
 The producer also records `compiled-templates/v1` and each feature that a
 packaged Manifest declares or needs by its syntax, or that an input contract
-needs. The release declaration must list every recorded feature except
+needs, and `content-interface/v1` when the workspace has a content interface.
+The release declaration must list every recorded feature except
 `compiled-templates/v1`, and the build stops, naming any feature it does not
 list.
 
@@ -304,11 +307,14 @@ workspace affect the archive identity, not the workspace tree identity.
 The metadata file is excluded from its own payload inventory.
 
 Supported required features are `manifest/v1`, `composition/v1`,
-`manifest-selection/v1`, `compiled-templates/v1`, `typed-input-maps/v1` and
-`step-reports/v1`. Package
-production records the requested features, `compiled-templates/v1`, and each
-feature that a packaged Manifest declares or needs by its syntax or that an
-input contract needs, such as `typed-input-maps/v1` for a `stringMap` input.
+`manifest-selection/v1`, `compiled-templates/v1`, `typed-input-maps/v1`,
+`step-reports/v1` and `content-interface/v1`. Package production records the
+requested features, `compiled-templates/v1`, and each feature that a packaged
+Manifest declares or needs by its syntax or that an input contract needs, such
+as `typed-input-maps/v1` for a `stringMap` input. It records
+`content-interface/v1` when the workspace has
+`contracts/content-interface.yaml`, after checking that document, and a
+package that carries the document must require the feature.
 Unsupported required features and incompatible engine versions are rejected.
 Compatibility describes the declared engine contract, not deployment or
 workload qualification.

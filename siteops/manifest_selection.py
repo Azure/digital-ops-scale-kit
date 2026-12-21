@@ -3,9 +3,10 @@
 
 """Source-independent matching of manifest names and explicit paths."""
 
-import difflib
 from collections.abc import Iterable
 from pathlib import PurePath, PureWindowsPath
+
+from siteops import name_matching
 
 
 class ManifestSelectionError(ValueError):
@@ -36,12 +37,16 @@ def explicit_manifest_reference(path: str) -> str:
 
 
 def nearest_manifest(selection: str, candidates: Iterable[tuple[str, str]]) -> tuple[str, str] | None:
-    """Return the closest manifest name and its canonical path, if any is close."""
+    """Return the one manifest name that a selection misspells, with its canonical path, if any.
+
+    A misspelling keeps every word, as `siteops.name_matching` defines, so `widget-uninstall` is not
+    offered `widget-install`, nor `widget-install` `widget-uninstall`. Equally close names suggest none.
+    """
     paths: dict[str, str] = {}
     for name, path in candidates:
         paths.setdefault(name, path)
-    nearest = difflib.get_close_matches(selection, sorted(paths), n=1)
-    return (nearest[0], paths[nearest[0]]) if nearest else None
+    nearest = name_matching.suggestion(selection, sorted(paths))
+    return (nearest, paths[nearest]) if nearest else None
 
 
 def select_manifest_path(

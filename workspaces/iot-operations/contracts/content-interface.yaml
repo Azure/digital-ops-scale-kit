@@ -1,0 +1,15 @@
+apiVersion: siteops/v1
+kind: ContentInterface
+# Each skip leaves one or more role assignments to the operator. A Site that sets one to
+# true lists aio.role-assignment-control/v1 in requiredFeatures, so content without these
+# skips refuses the Site instead of creating the grants it skips.
+features:
+  - name: aio.role-assignment-control/v1
+    sitePaths:
+      parameters.skipAllRoleAssignments: false
+      parameters.skipSchemaRegistryStorageRoleAssignments: false
+      parameters.skipAioSchemaRegistryRoleAssignments: false
+      parameters.skipSecretSyncKeyVaultRoleAssignments: false
+deprecatedSitePaths:
+  - path: parameters.skipRoleAssignments
+    replacement: parameters.skipSecretSyncKeyVaultRoleAssignments

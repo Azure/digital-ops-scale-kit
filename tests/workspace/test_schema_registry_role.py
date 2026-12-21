@@ -8,7 +8,9 @@ import pytest
 import yaml
 
 from siteops.guided_inputs import load_contract
+from siteops.orchestrator import Orchestrator
 from siteops.planning import resolve_plan_value
+from tests.workspace.arm_grants import is_role_assignment
 from tests.workspace.conftest import WORKSPACE_PATH
 from tests.workspace.test_aio_extension_settings import MANUAL, _parameters, _plan
 from tests.workspace.test_aio_upgrade_paths import _snapshot_document
@@ -16,6 +18,7 @@ from tests.workspace.test_aio_upgrade_paths import _snapshot_document
 ROLE = Path("templates") / "deps" / "schema-registry-role.bicep"
 ADMINISTRATOR = "12675fd7-7f59-493f-9201-f7944860a2f1"
 GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+FEATURE = "aio.role-assignment-control/v1"
 
 
 @pytest.fixture(scope="module")
@@ -34,15 +37,15 @@ def _assigned_roles(root: Path, name: str, parameters: dict) -> list[str]:
     return [
         GUID.findall(resource["properties"]["roleDefinitionId"])[-1]
         for resource in document["predictedResources"]
-        if resource["type"] == "Microsoft.Authorization/roleAssignments"
+        if is_role_assignment(resource["type"])
     ]
 
 
-def _configured(tmp_path: Path, parameters: dict) -> Path:
+def _configured(tmp_path: Path, parameters: dict, features: tuple[str, ...] = ()) -> Path:
     project = tmp_path / "project"
     (project / "sites").mkdir(parents=True)
     (project / "sites" / "plant.yaml").write_text(yaml.safe_dump({
-        "apiVersion": "siteops/v1", "kind": "Site", "name": "plant",
+        "apiVersion": "siteops/v1", "kind": "Site", "name": "plant", **({"requiredFeatures": list(features)} if features else {}),
         "subscription": "00000000-0000-0000-0000-000000000001", "resourceGroup": "rg-existing", "location": "eastus",
         "properties": {"aioRelease": "2609", "deployOptions": {
             "enableGlobalSite": False, "enableEdgeSite": False, "enableSecretSync": False, "enableCertManager": True,
@@ -61,25 +64,28 @@ def test_the_skip_option_reaches_the_role_step_on_every_install_route(
     Registry Administrator."""
     if route == "typed":
         contract = load_contract(workspace / "manifests" / "aio-install" / "manifest.yaml")
-        site = contract.resolve(inline=[*MANUAL, f"skipSchemaRegistryRoleAssignment={str(skip).lower()}"])
+        site = contract.resolve(inline=[*MANUAL, f"skipAioSchemaRegistryRoleAssignments={str(skip).lower()}"])
+        # As `inputs` and `plan --input` do, the Site lists the feature that its skip needs.
+        site = Orchestrator(workspace).declare_needed_features(site)
+        assert site.required_features == ((FEATURE,) if skip else ())
         plan = _plan(workspace, tmp_path, "aio-install", monkeypatch, sites=[site])
     else:
-        project = _configured(tmp_path, {"skipSchemaRegistryRoleAssignment": skip})
+        project = _configured(tmp_path, {"skipAioSchemaRegistryRoleAssignments": skip}, (FEATURE,) if skip else ())
         plan = _plan(workspace, tmp_path, "aio-install", monkeypatch, selector="name=plant", site_config_root=project)
-    value = resolve_plan_value(_parameters(plan, "schema-registry-role")["skipSchemaRegistryRoleAssignment"], {})
+    value = resolve_plan_value(_parameters(plan, "schema-registry-role")["skipAioSchemaRegistryRoleAssignments"], {})
     assert value is skip
     # Planning allows no real tools. The template's effect needs the Bicep snapshot.
     monkeypatch.undo()
-    roles = _assigned_roles(role_template, f"{route}-{skip}", {"skipSchemaRegistryRoleAssignment": value})
+    roles = _assigned_roles(role_template, f"{route}-{skip}", {"skipAioSchemaRegistryRoleAssignments": value})
     assert roles == ([] if skip else [ADMINISTRATOR])
 
 
 def test_the_role_is_assigned_unless_a_site_asks_otherwise(workspace, tmp_path, monkeypatch, role_template):
     contract = load_contract(workspace / "manifests" / "aio-install" / "manifest.yaml")
-    assert contract.resolve(inline=MANUAL).parameters["skipSchemaRegistryRoleAssignment"] is False
+    assert "skipAioSchemaRegistryRoleAssignments" not in contract.resolve(inline=MANUAL).parameters
     plan = _plan(workspace, tmp_path, "aio-install", monkeypatch, selector="name=plant",
                  site_config_root=_configured(tmp_path, {}))
-    assert "skipSchemaRegistryRoleAssignment" not in _parameters(plan, "schema-registry-role")
+    assert "skipAioSchemaRegistryRoleAssignments" not in _parameters(plan, "schema-registry-role")
     monkeypatch.undo()
     assert _assigned_roles(role_template, "default", {}) == [ADMINISTRATOR]
 

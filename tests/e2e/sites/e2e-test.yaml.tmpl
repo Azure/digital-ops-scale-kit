@@ -31,11 +31,15 @@
 #   E2E_ENABLE_SECRET_SYNC
 #                        Whether the site enables Secret Sync (`true` or `false`)
 #   E2E_OPCUA_MODE       `Disabled` adds a feature override. `Stable` omits features.
+#   E2E_ROLE_ASSIGNMENT_MODE
+#                        `skip-all` or `storage-existing` adds that role skip and
+#                        the feature it needs. `managed` adds neither.
 
 apiVersion: siteops/v1
 kind: Site
 name: ${E2E_SITE_NAME}
 inherits: base-site.yaml
+${E2E_ROLE_FEATURES}
 
 subscription: "${E2E_SUBSCRIPTION}"
 resourceGroup: "${E2E_RESOURCE_GROUP}"
@@ -61,6 +65,7 @@ properties:
 parameters:
   clusterName: "${E2E_CLUSTER_NAME}"
 ${E2E_OPCUA_FEATURES}
+${E2E_ROLE_PARAMETERS}
   brokerConfig:
     memoryProfile: Low
   defaultDataflowInstanceCount: 1

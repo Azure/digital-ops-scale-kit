@@ -3,6 +3,7 @@
 
 """Tests for immutable prepared plan models."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -1347,6 +1348,85 @@ def test_private_plan_discloses_target_scope_without_publishing_it(kind):
     assert "private-subscription" not in public
     assert "private-group" not in public
     assert "private-site" not in public
+
+
+def _site_plan(*targets: PreparedTarget) -> PlanBuildResult:
+    return PlanBuildResult(
+        status=PlanStatus.PLANNED, executable=False,
+        plan=DeploymentPlan(
+            manifest_name="install", source_path=Path("manifest.yaml"),
+            intent=PlanIntent.DESCRIBE, description=None, max_parallel_sites=1,
+            steps=(), targets=targets,
+        ),
+    )
+
+
+def test_private_plan_lists_site_features_and_changed_settings_without_publishing_them():
+    def target(name, **fields):
+        return PreparedTarget(
+            name=name, kind=TargetKind.RESOURCE_GROUP, subscription="sub", resource_group="rg",
+            location="eastus", operations=(), **fields,
+        )
+
+    result = _site_plan(
+        target(
+            "private-site", features=("example.widget-control/v1", "example.gadget-sets/v1"),
+            changed_settings=(("parameters.skipAllWidgetGrants", True), ("properties.widget.mode", "true")),
+        ),
+        target("quiet-site"),
+        target("feature-only-site", features=("example.gadget-sets/v1",)),
+    )
+    assert render_plain_plan(result, redacted=False).split("  Sites (3):\n", 1)[1].split("\n\n", 1)[0] == (
+        "    private-site (eastus)\n"
+        "      Subscription: sub\n"
+        "      Resource group: rg\n"
+        "      Required features: example.widget-control/v1, example.gadget-sets/v1\n"
+        "      Settings changed from their defaults:\n"
+        "        parameters.skipAllWidgetGrants: true\n"
+        '        properties.widget.mode: "true"\n'
+        "    quiet-site (eastus)\n"
+        "      Subscription: sub\n"
+        "      Resource group: rg\n"
+        "    feature-only-site (eastus)\n"
+        "      Subscription: sub\n"
+        "      Resource group: rg\n"
+        "      Required features: example.gadget-sets/v1"
+    )
+    local = json.loads(serialize_plan_json(result, PlanProjection.LOCAL_PRIVATE, engine_version="1.0.0"))
+    assert [(item["requiredFeatures"], item["changedSettings"]) for item in local["plan"]["targets"]] == [
+        (["example.widget-control/v1", "example.gadget-sets/v1"], [
+            {"path": "parameters.skipAllWidgetGrants", "value": True},
+            {"path": "properties.widget.mode", "value": "true"},
+        ]),
+        ([], []),
+        (["example.gadget-sets/v1"], []),
+    ]
+    for public in (
+        serialize_plan_json(result, PlanProjection.PUBLISHABLE, engine_version="1.0.0"),
+        render_plain_plan(result, redacted=True),
+    ):
+        assert all(text not in public for text in ("widget", "gadget", "Feature", "Settings", "skipAll"))
+
+
+def test_plain_plan_lists_preparation_warnings_with_the_sites_that_share_them():
+    target = PreparedTarget(
+        name="private-site", kind=TargetKind.RESOURCE_GROUP, subscription="sub", resource_group="rg",
+        location="eastus", operations=(),
+    )
+    warnings = (("A shared warning.", 3), ("One Site's warning.", 1), ("An engine warning.", 0))
+    rendered = render_plain_plan(_site_plan(target), redacted=False, warnings=warnings)
+    assert (
+        "\n  Diagnostics:\n"
+        "    Warning (3 Sites): A shared warning.\n"
+        "    Warning: One Site's warning.\n"
+        "    Warning: An engine warning.\n"
+        "\n  Operations: 0 total, 0 to run\n"
+    ) in rendered
+    unavailable = PlanBuildResult(status=PlanStatus.INVALID, executable=False, plan=None)
+    assert render_plain_plan(unavailable, redacted=False, warnings=warnings[:1]) == (
+        "Deployment plan is unavailable.\n  Warning (3 Sites): A shared warning.\n\n"
+    )
+    assert "warning." not in render_plain_plan(_site_plan(target), redacted=True, warnings=warnings)
 
 
 def test_local_private_projection_omits_prepared_wait_values():

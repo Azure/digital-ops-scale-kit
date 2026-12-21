@@ -215,3 +215,36 @@ def test_context_interruption_reports_whether_deployment_could_have_started(prep
         engine.execute_plan.assert_called_once()
         assert "No operations were submitted" not in error
         assert "Inspect" in error
+
+
+SHARED = "sites/fleet.yaml sets a renamed setting."
+
+
+@pytest.mark.parametrize("mode", ["review", "nothing to review", "yes"])
+def test_deploy_shows_preparation_warnings_in_the_reviewed_plan_or_else_on_stderr(
+    prepared, monkeypatch, stderr_log, mode,
+):
+    import logging
+
+    from siteops.diagnostics import SITE_PATH_RENAMED, warn
+
+    workspace, manifest, result, engine = prepared
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdin, "readline", lambda: "no\n")
+    result.plan.targets = () if mode == "nothing to review" else (object(),)
+
+    def build_plan(*args, **kwargs):
+        for site in ("plant-a", "plant-b"):
+            warn(logging.getLogger("siteops.orchestrator"), SITE_PATH_RENAMED, SHARED, site=site)
+        return result
+
+    engine.build_plan.side_effect = build_plan
+    arguments = ["-w", str(workspace), "deploy", str(manifest), *(["--yes"] if mode == "yes" else [])]
+    assert invoke(arguments) == (130 if mode == "review" else 0)
+    if mode == "review":
+        assert cli.render_plain_plan.call_args.kwargs["warnings"] == ((SHARED, 2),)
+        assert stderr_log.getvalue() == ""
+    else:
+        cli.render_plain_plan.assert_not_called()
+        assert stderr_log.getvalue().splitlines() == [SHARED]

@@ -11,7 +11,9 @@
 // Resources provisioned/managed:
 //   1. User-Assigned Managed Identity (idempotent PUT)
 //   2. Key Vault with RBAC authorization (idempotent PUT)
-//   3. Key Vault role assignments: Key Vault Secrets User + Key Vault Reader
+//   3. Key Vault role assignments: Key Vault Secrets User + Key Vault Reader, unless
+//      skipSecretSyncKeyVaultRoleAssignments, its earlier name skipRoleAssignments, or
+//      skipAllRoleAssignments is true
 //   4. Federated Identity Credential on the managed identity
 //   5. AzureKeyVaultSecretProviderClass (SPC) on the custom location
 //   6. IoT Operations instance update: sets defaultSecretProviderClassRef to the SPC
@@ -111,8 +113,14 @@ param keyVaultName string = ''
 @description('Name override for the Secret Provider Class. Auto-generated if empty.')
 param spcName string = ''
 
-@description('Skip Key Vault role assignments (use when roles are already configured).')
-param skipRoleAssignments bool = false
+@description('Assign neither Key Vault role to the Secret Sync identity. Set true only when it already has Key Vault Secrets User and Key Vault Reader, or equivalent roles, on the vault.')
+param skipSecretSyncKeyVaultRoleAssignments bool?
+
+@description('Earlier name of skipSecretSyncKeyVaultRoleAssignments, with the same meaning. Set one of the two.')
+param skipRoleAssignments bool?
+
+@description('Create none of the role assignments in this workspace\'s Manifests and samples. Set true when the deployment identity cannot create role assignments. An administrator grants each role afterwards, as Deploy without role assignment rights in the CI/CD setup guide lists.')
+param skipAllRoleAssignments bool = false
 
 @description('Key Vault secrets this site synchronizes, the same array the sync step consumes. Both writers derive the Secret Provider Class object list from this one declaration. Leave empty to keep whatever the cluster already has.')
 param secrets array = []
@@ -146,6 +154,14 @@ var resolvedSpcName = !empty(spcName)
   : 'spc-ops-${uniqueString(connectedClusterName, resourceGroup().name, aioInstanceName)}'
 
 var fedCredName = 'fc-${uniqueString(connectedClusterName, customLocationName, aioInstanceName)}'
+
+// Site Ops passes the old name under the new one from each Site and parameter file,
+// so both names arrive together only from a deployment outside Site Ops or from a
+// parameter name that a prior step's output supplies. They must then agree. The
+// check runs before the global skip, so a conflict is never hidden by it.
+var skipSecretSyncKeyVaultRoles = skipSecretSyncKeyVaultRoleAssignments != null && skipRoleAssignments != null && skipSecretSyncKeyVaultRoleAssignments != skipRoleAssignments
+  ? fail('Set skipSecretSyncKeyVaultRoleAssignments or skipRoleAssignments, not both with different values.')
+  : skipAllRoleAssignments || (skipSecretSyncKeyVaultRoleAssignments ?? skipRoleAssignments ?? false)
 
 // Kubernetes service account subject for the secret sync controller
 var credSubject = 'system:serviceaccount:${customLocationNamespace}:${aioSecretSyncServiceAccountName}'
@@ -196,7 +212,7 @@ resource newKeyVault 'Microsoft.KeyVault/vaults@2023-07-01' = if (!useExistingKv
 //   The module scope targets the Key Vault's resource group.
 // =====================================================================================
 
-module kvRoles './modules/keyvault-roles.bicep' = if (!skipRoleAssignments) {
+module kvRoles './modules/keyvault-roles.bicep' = if (!skipSecretSyncKeyVaultRoles) {
   name: 'kv-roles-${uniqueString(resolvedKvName, aioInstanceName)}'
   scope: resourceGroup(kvRgName)
   params: {

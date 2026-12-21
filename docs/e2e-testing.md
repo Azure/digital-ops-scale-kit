@@ -72,7 +72,7 @@ No Site file specific to Azure is committed. The E2E Site is rendered at run tim
 | persistent | Operator supplies an existing RG. Only resources created during the run are deleted (snapshot delta). The cluster itself is always a fresh k3s on the runner. | The same roles on the RG. | Restricted subscriptions where roles at subscription level are not acceptable. Matrices with several AIO releases are serialized in the shared RG. |
 | pool | In an `aio` run with an empty `resource-group` and the `E2E_SITE_RESOURCE_GROUPS` secret set, each cell runs as a persistent run on the pool member assigned to its run and attempt. | The same roles on each member. | Persistent runs in parallel, up to the number of members. Release acceptance uses the pool for its Site cases with its own cleanup, as [Choose ephemeral or persistent resource groups](#choose-ephemeral-or-persistent-resource-groups) describes. |
 
-AIO deployments assign roles, for example on the schema registry and Key Vault, so the SP needs role assignment rights as well as `Contributor`. [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) shows the condition that limits Role Based Access Control Administrator to those roles. The OPC UA solution phase also assigns Azure Event Hubs Data Sender to the AIO extension, and its [Event Hub check](#check-that-opc-ua-telemetry-reaches-the-event-hub) assigns Azure Event Hubs Data Receiver to the SP.
+AIO deployments assign roles, for example on the schema registry and Key Vault, so the SP needs role assignment rights as well as `Contributor`. [Assign Azure roles](ci-cd-setup.md#assign-azure-roles) shows the condition that limits Role Based Access Control Administrator to those roles. The OPC UA solution phase also assigns Azure Event Hubs Data Sender to the AIO extension, and its [Event Hub check](#check-that-opc-ua-telemetry-reaches-the-event-hub) assigns Azure Event Hubs Data Receiver to the SP. The `sync-secrets` phase checks a secret that already exists in Key Vault, so it assigns Key Vault Secrets Officer (`b86a8fe4-44ce-4948-aee5-eccb2c155cd7`) on the run's vault to the SP and removes it afterward. If a condition limits the roles the SP can assign, add the ID of each role a phase assigns, Data Sender, Data Receiver and Key Vault Secrets Officer included, to both of its role lists.
 
 ## Prerequisites
 
@@ -142,6 +142,7 @@ From the **Actions** tab, dispatch **E2E Tests** with the defaults to run one AI
 | `upgrade-first-hop` | empty | Set it when `aio-upgrade` should refuse `upgrade-to`. It names the AIO release that the refusal must name to upgrade to first. The upgrade phase then checks only that refusal. |
 | `secret-sync-modes` | `enabled` or `enabled,disabled` | Matrix modes for Secret Sync and workload identity. Use `enabled,disabled` with `tests=aio-upgrade` to qualify upgrade behavior with and without the OIDC profile. |
 | `opcua-modes` | `Stable` or `Stable,Disabled` | Source AIO runs only. `Disabled` requires explicit tests limited to `aio-install`, `enable-secretsync`, `sync-secrets` and `aio-upgrade`. Published and candidate acceptance runs require `Stable`. |
+| `role-assignment-modes` | `managed` | Source AIO runs only, one mode for each run. `skip-all` and `storage-existing` deploy without some of the content's role assignments, as [Check the role assignment modes](#check-the-role-assignment-modes) describes. |
 | `published-release` | empty or an exact tag | Empty keeps the integration suite that runs from the checkout source. A tag selects the bounded, verified published package mode below. |
 | `published-source-sha` | empty or a full commit | Required with `published-release`. Must be the exact commit targeted by the published tag. |
 | `published-journey` | `configured` | Applies only with `published-release`. `configured` deploys a configured Site, and `guided` deploys one guided Site. See below. |
@@ -705,7 +706,7 @@ telemetry to its Event Hub. Early in the phase, the test harness creates the
 consumer group `siteops-receipt-check` on the sample's event hub and assigns
 Azure Event Hubs Data Receiver there to the identity that runs the tests. If a
 condition limits the roles that identity can assign, as in [Assign Azure
-roles](ci-cd-setup.md#3-assign-azure-roles), add the role's ID
+roles](ci-cd-setup.md#assign-azure-roles), add the role's ID
 `a638d3c7-ab3a-418d-83e6-5f17a39d4fde` to both of its role lists. Owner
 without a condition needs no change, and the identities that deploy your Sites
 never need this role. The last check of the phase reads through the consumer
@@ -728,6 +729,78 @@ bodies or property values. A failure starts with its outcome:
 
 A failed deployment errors in the test fixture instead. Releases that send no
 oven telemetry skip this check, as they skip the MQTT telemetry check.
+
+### Check the role assignment modes
+
+AIO content assigns roles to the managed identities it uses, unless a Site
+skips them as [Deploy without role assignment
+rights](ci-cd-setup.md#deploy-without-role-assignment-rights) describes. The
+`role-assignment-modes` input selects how a source run treats those roles:
+
+| Mode | Secret Sync | What the run checks |
+|---|---|---|
+| `managed`, the default | Any | The content assigns each role under the name it has always given it, a `guid()` of the scope, the principal and the role. The `aio-install`, `enable-secretsync` and `opc-ua-solution` phases check each name, since another name makes a later deployment of an existing installation fail with `RoleAssignmentExists`. |
+| `skip-all` | `enabled` | The run saves its Site with `siteops inputs aio-install --input skipAllRoleAssignments=true --read-resources --save-site`, and the saved Site must list `aio.role-assignment-control/v1`. After `aio-install` and the OPC UA solution sample deploy, no role may be assigned at the schema registry's storage container, the schema registry, the Key Vault or the sample's Event Hubs namespace. The test harness then grants every role, as an administrator would. The `aio-install`, `enable-secretsync`, `sync-secrets` and `opc-ua-solution` phases run next and need those grants for AIO health, a secret delivered to the cluster, a schema write and telemetry that reaches the Event Hub. |
+| `storage-existing` | `disabled` | The Site sets `skipSchemaRegistryStorageRoleAssignments: true`, so the install assigns no role on the storage container. The harness grants Storage Blob Data Contributor there under another name and deploys the schema registry again with the skip. The deployment must succeed and leave that one assignment in place. The `aio-install` phase runs next. |
+
+A mode other than `managed` needs one AIO release, `opcua-modes=Stable` and
+an empty `tests` input, since it selects its own phases. It cannot run with
+`upgrade-to`, `published-release` or `candidate`. Such a run also starts a job
+with no cluster and no Azure sign-in. That job installs the official v1.0.0b7
+engine and workspace from Azure/digital-ops-scale-kit, the last release before
+the feature, so it runs from a fork too. It checks that they refuse a saved
+Site with the mode's skip before any operation, as a configured Site and
+through `--site-file`. A fork's run log is public, so that job shows only
+fixed outcomes for each stage and route, such as the exit status, the result
+status, the operation and target counts and known diagnostic codes, and keeps
+the engine's output on the runner.
+
+The live role checks publish as little. A failed check names only the Site,
+the role and counts, and ends without a traceback, since the job's
+`--tb=long` prints the values in each frame. The harness also writes each
+private name it reads, such as the storage account's, to the file that
+`MASK_VALUES_FILE` names, so the log and report maskers hide it wherever else
+it appears.
+
+```bash
+gh workflow run e2e-test.yaml \
+  -f aio-releases=2609 \
+  -f secret-sync-modes=enabled \
+  -f role-assignment-modes=skip-all
+```
+
+```bash
+gh workflow run e2e-test.yaml \
+  -f aio-releases=2609 \
+  -f secret-sync-modes=disabled \
+  -f role-assignment-modes=storage-existing
+```
+
+The harness grants each role to a service principal, with the identity that
+runs the tests, at the scope where the content would assign it, on resources
+the run creates in its resource group:
+
+| Mode | Role | ID | Scope |
+|---|---|---|---|
+| `skip-all` | Storage Blob Data Contributor | `ba92f5b4-2d11-453d-a403-e96b0029c9fe` | The schema registry's storage container |
+| `skip-all` | Azure Device Registry Administrator | `12675fd7-7f59-493f-9201-f7944860a2f1` | The schema registry |
+| `skip-all` | Key Vault Secrets User | `4633458b-17de-408a-b874-0445c86b69e6` | The Key Vault |
+| `skip-all` | Key Vault Reader | `21090545-7ca7-4776-b22c-e363652d74d2` | The Key Vault |
+| `skip-all` | Azure Event Hubs Data Sender | `2b629674-e913-4c01-ae53-ef4638d8f975` | The OPC UA solution sample's Event Hubs namespace |
+| `storage-existing` | Storage Blob Data Contributor | `ba92f5b4-2d11-453d-a403-e96b0029c9fe` | The schema registry's storage container |
+
+These are the roles and scopes in the table in
+[Assign Azure roles](ci-cd-setup.md#assign-azure-roles). A condition on that
+identity's Role Based Access Control Administrator must allow, in both of its
+role lists, each ID that the mode grants: all five for `skip-all`, as for
+`aio-install` with Secret Sync and the OPC UA solution sample together, and
+Storage Blob Data Contributor for `storage-existing`. A condition that allows
+only one operation's roles, such as the sample's Data Sender alone, refuses
+the other grants. The `sync-secrets` and `opc-ua-solution` phases of a
+`skip-all` run also assign Key Vault Secrets Officer and Azure Event Hubs Data
+Receiver to that identity, as [Modes](#modes) describes, so the condition
+allows those two IDs too. Owner without a condition needs no change.
+Teardown removes the harness's grants with the resources the run creates.
 
 ### Check a Windows runner before installer qualification
 
@@ -768,6 +841,7 @@ Set the required variables. The renderer fills in defaults for the optional ones
 | `E2E_SUBSCRIPTION` | no | `az account show --query id -o tsv` |
 | `E2E_LOCATION` | no | `az group show -n $E2E_RESOURCE_GROUP --query location -o tsv` |
 | `E2E_ENABLE_SECRET_SYNC` | no | `true` |
+| `E2E_ROLE_ASSIGNMENT_MODE` | no | `managed`. `skip-all` or `storage-existing` adds that role skip and its feature to the Site. Run `tests/integration/test_role_assignment_modes.py` first, since it grants the roles the later phases need. |
 | `E2E_OPCUA_MODE` | no | `Stable`. `Disabled` sets `parameters.features.opcua.mode: Disabled` on the Site. |
 
 ### PowerShell (Windows)
@@ -835,7 +909,7 @@ When `AIO_RELEASE_FROM` and `AIO_RELEASE_TO` differ, as the workflow sets them, 
 | `azure/login` fails with `AADSTS70021` | Federated credential `sub` claim mismatch. | Confirm the credential matches `repo:<org>/<repo>:environment:<env>` (or branch ref) exactly. See [CI/CD setup](ci-cd-setup.md#azure-oidc-configuration). |
 | Pytest collects 0 integration tests | Selector does not match the rendered Site, or `SITEOPS_EXTRA_SITES_DIRS` is unset. | Check `INTEGRATION_SELECTOR` equals the rendered Site's `name:` field. |
 | Rendered output still contains `${...}` | Template references a variable not in `ALL_VARS`. | Add it to `REQUIRED_VARS` or `OPTIONAL_VARS` in `scripts/render-e2e-site.py`. |
-| AIO deploy fails with `AuthorizationFailed` on role assignment | The SP cannot assign the role, or the condition does not list it. | Grant Role Based Access Control Administrator with the condition in [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles), and add any role your phases assign, such as Azure Event Hubs Data Sender, to both role lists. |
+| AIO deploy fails with `AuthorizationFailed` on role assignment | The SP cannot assign the role, or the condition does not list it. | Grant Role Based Access Control Administrator with the condition in [Assign Azure roles](ci-cd-setup.md#assign-azure-roles), and add any role your phases assign, such as Azure Event Hubs Data Sender, to both role lists. |
 | An OPC UA test fails with `Event Hub receipt not observed.` or `Event Hub access denied.` | Telemetry did not reach the sample's Event Hub, or the SP could not read it. | See [Check that OPC UA telemetry reaches the Event Hub](#check-that-opc-ua-telemetry-reaches-the-event-hub). |
 | Teardown in persistent mode leaves resources | The snapshot step failed or was skipped. | Inspect the step summary warning and the `Snapshot RG resources (persistent mode)` step log. Clean up residual resources manually. |
 | Step summary shows `Persistent-mode teardown incomplete (N residual resource(s))` | One or more delta deletes did not converge in 5 retry passes. | The `[delete-failed pass=*]` warnings in the teardown step log name only the kind of each failed delete, `connectedk8s ARM` or `resource`. List the dedicated RG privately, for example with `az resource list -g <rg>`, and delete what the run created. Delete a connectedCluster through ARM, because `az connectedk8s delete` needs a connection to the cluster: `az rest --method DELETE --uri "/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Kubernetes/connectedClusters/<name>?api-version=2024-01-01"`. |

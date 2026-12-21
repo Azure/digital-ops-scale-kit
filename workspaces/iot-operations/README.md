@@ -95,7 +95,7 @@ mutation. `deploy` creates or updates provider resources. See
 | [`sites/`](sites/README.md) | Committed Sites and inherited defaults |
 | `sites.local/` | Gitignored local overlays |
 | [`manifests/`](manifests/README.md) | Core manifest directories and shared `_partials/` |
-| [`contracts/`](contracts/README.md) | Composition identities and reference rules |
+| [`contracts/`](contracts/README.md) | Composition identities and reference rules, and the content interface with the role assignment skips |
 | [`parameters/`](parameters/README.md) | Shared defaults, AIO release pins and step wiring |
 | [`resource-sets/`](resource-sets/README.md) | Reusable workload definitions that Sites select |
 | [`templates/`](templates/README.md) | Bicep and implementation content delivered to hosts |

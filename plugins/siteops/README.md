@@ -64,8 +64,10 @@ does not roll back or delete resources after a failure.
   enablement also writes the two Key Vault roles on the vault: delegate them
   at the vault for an existing vault, which also needs permission to deploy
   in its resource group when that is another one. `upgrade-aio` needs only
-  Contributor.
-  [Assign Azure roles](../../docs/ci-cd-setup.md#3-assign-azure-roles) lists
+  Contributor, and so does a Site that sets `skipAllRoleAssignments: true`
+  and lists `aio.role-assignment-control/v1`, which leaves every grant to an
+  administrator.
+  [Assign Azure roles](../../docs/ci-cd-setup.md#assign-azure-roles) lists
   the roles and the condition. With v1.0.0b7, `aio-install` assigns
   Contributor to the AIO extension on the schema registry instead of Azure
   Device Registry Administrator, so the condition allows Contributor's ID in

@@ -78,8 +78,11 @@ match how you use Scale Kit.
 | If you... | Do this |
 |---|---|
 | Use Site Ops in any way | Install the v1.0.0b8 engine, and take workspace content, Azure Pipelines templates and helper scripts from the same release. See [the v1.0.0b8 engine](#install-the-v100b8-engine). |
+| Keep a v1.0.0b7 pipeline, or return to v1.0.0b7, where a Site lists `requiredFeatures` | So that v1.0.0b7 never creates the grants a Site skips, it refuses every Site that lists the field, and a run that selects Sites by label with `-l` stops when any Site in its directory lists it. Move every pipeline that reads the Site directory to v1.0.0b8 first. To return to v1.0.0b7, remove each feature only together with the settings that need it. See [the v1.0.0b8 engine](#install-the-v100b8-engine). |
 | Write a step field or `type` that Site Ops does not define, such as a misspelled one | Correct or remove it. See [unknown step fields and types](#unknown-step-fields-and-types). |
-| Limit the roles your deployment identity can assign | Allow Azure Device Registry Administrator, or set `skipSchemaRegistryRoleAssignment`. See [schema registry role](#schema-registry-role). |
+| Set `skipRoleAssignments` | Once every pipeline that reads the Site directory uses v1.0.0b8, rename it `skipSecretSyncKeyVaultRoleAssignments`. Until then the old name still works. Add `aio.role-assignment-control/v1` to the Site's `requiredFeatures` when the new name is `true`, and also when it overrides a different value that another of the Site's files sets under the old name. See [Key Vault role skip](#key-vault-role-skip). |
+| Use a template in a parameter name at the top level of a Site's `parameters` | Write the name without a template. See [templated parameter names](#templated-parameter-names). |
+| Limit the roles your deployment identity can assign | Allow Azure Device Registry Administrator, or skip that grant. See [schema registry role](#schema-registry-role). |
 | Set `brokerConfig.backendRedundancyFactor` to 1, or upgrade an instance whose broker uses 1 | Use 2 or more. An existing instance needs a new installation. See [broker redundancy](#broker-redundancy). |
 | Upgrade AIO with `aio-upgrade` | Follow a supported upgrade path. When the upgrade stops, upgrade to the AIO release the message names first. See [upgrade path check](#upgrade-path-check). |
 | Enable Secret Sync | Enable the OIDC issuer and workload identity on the Arc cluster first. See [Secret Sync prerequisites](#secret-sync-prerequisites). |
@@ -104,6 +107,35 @@ Install the v1.0.0b8 engine, and take the Azure Pipelines templates and their
 helper scripts, such as `scripts/render-siteops-output.py`, from the same
 release.
 
+```text
+Site 'plant-a' has unknown top-level key(s): `requiredFeatures`. Allowed: [...]. Merged from: sites/plant-a.yaml.
+The selected target set is incomplete. Fix Sites that could not be loaded or narrow the selector.
+```
+
+A Site lists a feature in `requiredFeatures` so that content or an engine
+that cannot honor the Site's settings refuses the Site instead of ignoring
+them. v1.0.0b7 has only the earlier Key Vault skip, `skipRoleAssignments`,
+and none of the new ones, so its refusal is what keeps it from creating the
+role assignments that a v1.0.0b8 Site skips. The v1.0.0b7 engine
+refuses such a Site with the first message above, or with
+`has unknown spec key(s)` for a Site in the `metadata` and `spec` shape. A
+v1.0.0b7 run that selects Sites by label with `-l` loads every Site in its Site
+directories, so one Site that lists the field stops the run with the second
+message, even when the selector does not match that Site. A run that names
+its Sites, such as `-l name=plant-b`, still loads only those. With redacted
+output, as in a pipeline, v1.0.0b7 reports only
+[`content.unknown-field`](diagnostics.md#contentunknown-field), with the
+guidance `Use a supported field in the correct container. Put operator
+metadata in labels or properties.`, and
+[`plan.target-set-incomplete`](diagnostics.md#plantarget-set-incomplete). The
+v1.0.0b8 engine with v1.0.0b7 content refuses it with
+`which the selected content does not provide`. The advice about operator
+metadata does not apply. Keep the field and use the v1.0.0b8 engine and
+content. Move every pipeline that reads a Site directory to v1.0.0b8 before
+any Site there lists the field, including a Site that
+`siteops inputs --save-site` writes there. To return to v1.0.0b7, remove a
+feature only together with the settings that need it.
+
 ### Unknown step fields and types
 
 ```text
@@ -127,19 +159,101 @@ or `when`, applies it for the first time, so review the plan before you
 deploy. If the content was written for a newer Site Ops engine, install that
 engine.
 
+### Key Vault role skip
+
+```text
+sites/plant-a.yaml sets parameters.skipRoleAssignments, renamed parameters.skipSecretSyncKeyVaultRoleAssignments. The old name still works, and content from before the rename reads only it. Once every pipeline that reads that file uses content with the new name and Site Ops v1.0.0b8 or later, use the new name in that file, and add aio.role-assignment-control/v1 to its requiredFeatures.
+Site 'plant-a' sets parameters.skipSecretSyncKeyVaultRoleAssignments, which needs aio.role-assignment-control/v1. Add aio.role-assignment-control/v1 to the Site's requiredFeatures, so content that cannot honor the setting refuses the Site.
+Site 'plant-a' sets parameters.skipSecretSyncKeyVaultRoleAssignments, which overrides parameters.skipRoleAssignments from sites/fleet.yaml and needs aio.role-assignment-control/v1. Add aio.role-assignment-control/v1 to the Site's requiredFeatures, so content that cannot honor the setting refuses the Site.
+Set skipSecretSyncKeyVaultRoleAssignments or skipRoleAssignments, not both with different values.
+```
+
+The new name says whose grants the setting skips and on what, Secret Sync's
+on the Key Vault, so it reads apart from `skipAllRoleAssignments`, which
+skips every grant, and from any grant that later content adds on a vault,
+which gets its own setting. Deprecated, with the old name still working:
+`skipRoleAssignments` is now `skipSecretSyncKeyVaultRoleAssignments`. A
+Site that sets the old name keeps its meaning, and each selected Site warns
+once on `validate`, `plan` and `deploy` with
+[`deprecation.site-path-renamed`](diagnostics.md#deprecationsite-path-renamed),
+without changing the status or exit code.
+
+Rename it in the file that the warning names. When the value is `true`, also
+add `aio.role-assignment-control/v1` to the Site's `requiredFeatures`, or
+validation refuses the Site with
+[`content.site-feature-undeclared`](diagnostics.md#contentsite-feature-undeclared),
+the second message above. So that content without the new name cannot skip
+grants that the Site means to create, add the feature also when the new name
+overrides a different value that another of the Site's files sets under the
+old name, such as `false` in a Site whose parent template sets
+`skipRoleAssignments: true`. Without it, validation refuses the Site with
+the same code and the third message, which names the file that sets the old
+name. With the feature, v1.0.0b7 refuses the Site, so keep the old name
+while any pipeline that reads the Site directory still uses v1.0.0b7. A
+v1.0.0b7 run that selects Sites by label with `-l` reads every Site there, including
+Sites it does not deploy.
+
+Manifest and step parameter files keep working under either name, so a
+shared default in a manifest parameter file still yields to a Site's value,
+and a step parameter file still overrides the Site, whichever name each one
+uses. That includes a name that a manifest parameter file computes from the
+Site. A step parameter file that computes the name while another source sets
+the parameter stops with `resolve to the same name`, under either name, as
+for any other parameter, or, when two keys that still compete after the merge
+compute it from the same expression, with a message that names that expression
+once. Each parameter file that sets `skipRoleAssignments`
+warns once with
+[`deprecation.parameter-path-renamed`](diagnostics.md#deprecationparameter-path-renamed).
+Rename it in that file once every pipeline that reads the file uses content
+with the new name. A parameter file needs no `requiredFeatures`. A Site file
+or parameter file that sets both names, as written or once its templates
+resolve for a Site, is refused with
+[`content.site-path-conflict`](diagnostics.md#contentsite-path-conflict).
+Site Ops does not carry a parameter name that a prior step's output supplies,
+so if both names reach the template with different values, as from a
+deployment outside Site Ops or from such an output, the deployment fails with
+the last message. Keep one name.
+
+### Templated parameter names
+
+```text
+sites/plant-a.yaml names the parameter '{{ site.labels.roleSkip }}' with a template, under parameters, where the content declares settings that validation checks before deployment. Write the name without a template, so validation can see which setting the Site sets.
+```
+
+So that every role skip gets the checks that protect it, validation refuses
+a Site file that names a parameter with a template at the top level of
+`parameters`, with
+[`content.site-path-templated`](diagnostics.md#contentsite-path-templated).
+This applies to every file of a Site: Site and parent template files,
+`sites.local` overlays, including pipeline Site overrides, extra Site
+directories and `--site-file`. Validation reads names as written, and such a
+name can resolve to a role skip at deployment. As
+`skipAllRoleAssignments: true`, it would skip the
+`aio.role-assignment-control/v1` check. As `skipRoleAssignments`, it would
+skip the rename warning and the checks that keep the old and new names from
+disagreeing, though the AIO templates still apply it. Write the name without
+a template. A template in a nested name, as in
+[templates in a parameter name](site-configuration.md#templates-in-a-parameter-name),
+still works.
+
 ### Schema registry role
 
 `aio-install` now gives the AIO extension a narrower role on the schema
 registry, Azure Device Registry Administrator
 (`12675fd7-7f59-493f-9201-f7944860a2f1`), instead of Contributor. If a
 condition limits the roles your deployment identity can assign, allow this
-role, as [Assign Azure roles](ci-cd-setup.md#3-assign-azure-roles) shows.
+role, as [Assign Azure roles](ci-cd-setup.md#assign-azure-roles) shows.
 
 To manage the role yourself, set
-`parameters.skipSchemaRegistryRoleAssignment: true` on the Site, or pass
-`--input skipSchemaRegistryRoleAssignment=true`. Set it also when
-`aio-install` fails with `RoleAssignmentExists`, which means the extension
-already has this role under another assignment.
+`parameters.skipAioSchemaRegistryRoleAssignments: true` on the Site and add
+`aio.role-assignment-control/v1` to its `requiredFeatures`, or pass
+`--input skipAioSchemaRegistryRoleAssignments=true`, which adds the feature.
+Without the feature, validation refuses the Site with
+[`content.site-feature-undeclared`](diagnostics.md#contentsite-feature-undeclared).
+When `aio-install` fails with `RoleAssignmentExists`, the principal already
+holds a role that a step writes, under another assignment.
+[RoleAssignmentExists](troubleshooting.md#roleassignmentexists) names the
+setting for each step.
 
 An existing instance keeps Contributor. To replace it with the narrower
 role, see the
@@ -331,6 +445,27 @@ These need action only in uncommon cases.
 - `Parameter file '<path>' cannot be read:`: Site Ops now bounds the work
   that one parameter file can cause, so it refuses a file that refers to
   itself, nests deeper than 100 levels or holds more than 1,000,000 values.
+- `holds more than 100,000 values`, `nests more than 100 levels deep` or
+  `contains itself`: Site Ops now reads each Site file in bounded memory and
+  time as it loads, and the Site that its files merge into, so a Site file
+  that holds more than 100,000 values, counting each use of a YAML alias,
+  nests more than 100 levels deep, or holds a value that contains itself,
+  fails to load with
+  [`content.site-too-large`](diagnostics.md#contentsite-too-large), as does
+  every Site that inherits it and a Site whose parents and overlays merge
+  past either limit. Like any Site file that fails to load, it
+  stops a command that selects Sites by label with `-l`, even when the Site is not
+  selected. Write repeated values with fewer YAML aliases, nest values in
+  fewer levels, and remove any alias that refers back to the value that
+  holds it.
+- `which no Site file can hold`: a Site that a Python caller builds now holds
+  only what a Site file can, mappings, lists, tuples, sets, strings,
+  numbers, booleans, null, dates and bytes, and validation, planning and
+  deployment refuse any other key or value with
+  [`content.invalid-type`](diagnostics.md#contentinvalid-type). A subclass of
+  one, such as `OrderedDict` or a string enum, is read as that type, so an
+  enum member gives its value. Convert a `frozenset`, a path, a time zone
+  other than a fixed offset, or another object before you pass the Site.
 - `SITEOPS_ARC_PROXY_WAIT must be a whole number of seconds from 1 to 999999999.`:
   a value that `deploy` cannot use now stops the run before any change.
   This, `SITEOPS_ARC_PROXY_MAX_PORT_RETRIES` and
@@ -424,6 +559,50 @@ These need action only in uncommon cases.
   a pin now suggests the command that creates one,
   `siteops --approved-source NAME project pin DIRECTORY --release RELEASE`.
   Its code stays `project.pin-missing`.
+- `A field that a newer Site Ops engine added needs that engine.`: a Site that
+  `content.unknown-field` refuses now gets this guidance first, as a Manifest
+  already did, followed by
+  `Otherwise, put operator metadata in labels or properties.` The code stays
+  `content.unknown-field`. Match the code rather than the text.
+- `Warning (<N> Sites):`: a plain `plan`, and the plan that `deploy` asks you to
+  confirm, now list the warnings logged while the plan is prepared under
+  `Diagnostics:`, rather than on stderr. A warning that several Sites share
+  is shown once, with the number of Sites. With `--output json` or output
+  redaction on, the warnings stay on stderr, and the JSON result counts each
+  Site.
+- `applies only when`: so that a typed answer never reads as applied when
+  the input that controls it turns it off, an answer to a conditional input
+  while that input has another value is refused with
+  `Input '<name>' applies only when '<controller>' is <value>. Remove it, or set '<controller>' to <value>.`,
+  where v1.0.0b7 printed
+  `Input '<name>' was supplied while its condition is inactive.` The code
+  stays [`inputs.invalid`](diagnostics.md#inputsinvalid). Match the code
+  rather than the text.
+- `Did you mean one of:`, or a suggestion that is gone: Site Ops now
+  suggests a name only when the typed one reads as a typing error in it, so
+  that a suggestion is less likely to name another setting, input,
+  Manifest, feature version, field or identity. That is a different case, a
+  trailing `s` after two letters on a declared name of 3 characters or
+  more, or typing errors in letters that keep every word. The edits keep
+  every number and punctuation mark and never edit a version that the
+  declared name holds, such as `v2`. A letter that the typed name attaches
+  to a number is edited like any other, so `registerV7` can suggest
+  `registerx7`. A name that leaves out, adds or rewords a word, such as
+  `skipVaultRoleAssignments` or `aio-uninstall`, gets no suggestion, and so
+  does one that makes two edits together at the start or end of a word
+  other than a swap, such as `aio-install` for `aio-uninstall` or
+  `widget-preactivate` for `widget-deactivate`.
+  A suggestion is only a hint and never selects anything. This
+  covers typed inputs,
+  [`warning.site-path-near-miss`](diagnostics.md#warningsite-path-near-miss),
+  Manifest names, `requiredFeatures`, Manifest and Site fields, and
+  composition identities. Typed inputs and the warning name two to four
+  equally close names, and the others name one or none. A typed input that
+  Site Ops fills from another input's resource, such as `cluster` for
+  `secretsync`, is no longer suggested, even for the old name of a renamed
+  setting, since it cannot be supplied. Without a suggestion, use the full
+  name: the `siteops inputs` command that the message names lists the inputs
+  and what each one does, and `siteops browse` lists the Manifests.
 
 ## To v1.0.0b7
 
@@ -1073,15 +1252,17 @@ Find text from the message in the first column, then follow the link.
 
 | Message contains | Release | See |
 |---|---|---|
-| `This package requires unsupported Site Ops features.`, `has unknown top-level key(s)` naming `requiredFeatures`, or `type must be string, boolean or azureResourceId` | v1.0.0b8 | [Install the v1.0.0b8 engine](#install-the-v100b8-engine) |
+| `This package requires unsupported Site Ops features.`, `has unknown top-level key(s)` or `has unknown spec key(s)` naming `requiredFeatures`, `The selected target set is incomplete.` from a v1.0.0b7 run over such a Site's directory, `type must be string, boolean or azureResourceId`, `which the selected content does not provide`, or `content.unknown-field` from a v1.0.0b7 pipeline | v1.0.0b8 | [Install the v1.0.0b8 engine](#install-the-v100b8-engine) |
 | `has unknown step`, `has unsupported type` or `to text, one of:` | v1.0.0b8 | [Unknown step fields and types](#unknown-step-fields-and-types) |
-| `RoleAssignmentExists` from `aio-install` | v1.0.0b8 | [Schema registry role](#schema-registry-role) |
+| `RoleAssignmentExists` from `aio-install` | v1.0.0b8 | [RoleAssignmentExists](troubleshooting.md#roleassignmentexists) |
+| `renamed parameters.skipSecretSyncKeyVaultRoleAssignments`, `which needs aio.role-assignment-control/v1`, `which overrides parameters.skipRoleAssignments` or `Set skipSecretSyncKeyVaultRoleAssignments or skipRoleAssignments` | v1.0.0b8 | [Key Vault role skip](#key-vault-role-skip) |
+| `with a template, under` or `content.site-path-templated` | v1.0.0b8 | [Templated parameter names](#templated-parameter-names) |
 | `The default broker runs with a backend redundancy factor of 1` | v1.0.0b8 | [Broker redundancy](#broker-redundancy) |
 | `Microsoft's supported upgrade list for AIO release` | v1.0.0b8 | [Upgrade path check](#upgrade-path-check) |
 | `Secret Sync needs` or `Duplicate step name 'check-secretsync-prerequisites'` | v1.0.0b8 | [Secret Sync prerequisites](#secret-sync-prerequisites) |
 | `AIO release 2512 is deprecated` or `AIO release 2602 is deprecated` | v1.0.0b8 | [AIO releases 2512 and 2602](#aio-releases-2512-and-2602) |
 | `Run the installer as your own user, without sudo.`, `with bash, not source.`, `not by dot-sourcing it or through Invoke-Expression.`, `A positional parameter cannot be found that accepts argument`, `Warning: new terminals run`, `CPython 3.14.7 could not be downloaded.` or `Cache paths need trusted ownership and access controls.` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
-| `The trusted-root snapshot must be JSON Lines`, `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `The artifact proof names a runner class`, `Missing required input`, `contains an unresolved or unsupported template`, `may have reached Azure`, `DeploymentQuotaExceeded`, `because it wrote more than 64 MiB to` or `Workspace pin not found` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
+| `The trusted-root snapshot must be JSON Lines`, `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `holds more than 100,000 values`, `nests more than 100 levels deep`, `contains itself`, `which no Site file can hold`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `The artifact proof names a runner class`, `Missing required input`, `applies only when`, `contains an unresolved or unsupported template`, `may have reached Azure`, `DeploymentQuotaExceeded`, `because it wrote more than 64 MiB to`, `Workspace pin not found`, `A field that a newer Site Ops engine added needs that engine.`, `Warning (<N> Sites):` or `Did you mean one of:` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `This read did not start. It needs Azure CLI's TLS certificate verification` or `inputs.resource.tls-verification-disabled` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `This read did not start. It needs the active Azure CLI cloud's Resource Manager endpoint` or `inputs.resource.invalid-endpoint` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `inputs.resource.throttled` or `inputs.resource.server-error` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |

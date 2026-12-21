@@ -27,6 +27,12 @@ bootstrap keeps its own [installation storage](#installation-storage).
 `<config>` is `%LOCALAPPDATA%` on Windows, and `$XDG_CONFIG_HOME` or
 `~/.config` elsewhere. [Cache maintenance](cache.md) describes `<cache>`.
 
+A saved Site lists `requiredFeatures` only when an answer sets a setting that
+needs a content feature. v1.0.0b7 and earlier engines refuse a Site that
+lists it, and a v1.0.0b7 run that selects Sites by label with `-l` stops when any Site
+in its Site directories does. Save such a Site where only v1.0.0b8 pipelines
+read.
+
 ## Installation storage
 
 The bootstrap scripts keep these directories under their data root, `<data>`.

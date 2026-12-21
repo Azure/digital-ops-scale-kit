@@ -216,7 +216,7 @@ before planning and deployment, without compiling. Executable `plan` and
 `deploy` then add template acquisition, checks for required inputs, and local
 capability preflight.
 
-- **Unknown manifest keys are rejected** with a `did you mean` hint sourced
+- **Unknown manifest keys are rejected**, with a `did you mean` hint for a misspelled key, sourced
   from the canonical list (`apiVersion`, `kind`, `name`, `description`,
   `sites`, `selector`, `siteSelector`, `parallel`, `parameters`,
   `parameterCompositions`, `requiredFeatures`, `steps`). `siteSelector` is the deprecated

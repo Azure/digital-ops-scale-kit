@@ -470,6 +470,21 @@ class TestSiteInheritance:
         # template path instead via the cache state.
         assert base_path in orchestrator._inherited_data_cache
 
+    def test_a_caller_that_changes_inherited_data_or_layers_changes_no_later_load(self, tmp_workspace):
+        """The memo keeps its own copy of a template's data and layers, and returns a new copy each time."""
+        template = tmp_workspace / "sites" / "base.yaml"
+        template.write_text(yaml.dump({
+            "apiVersion": "siteops/v1", "kind": "SiteTemplate", "parameters": {"widget": {"items": ["one"]}},
+        }))
+        orchestrator = Orchestrator(tmp_workspace)
+        # The first load misses the memo and the second hits it.
+        for _ in range(2):
+            data, layers = orchestrator._load_inherited_data(template)
+            data["parameters"]["widget"]["items"].append("extra")
+            layers[0].data["parameters"]["widget"]["items"].append("extra")
+        data, layers = orchestrator._load_inherited_data(template)
+        assert data["parameters"] == layers[0].data["parameters"] == {"widget": {"items": ["one"]}}
+
 
 class TestSiteTemplateExclusion:
     """Tests for SiteTemplate handling in site discovery and loading."""
