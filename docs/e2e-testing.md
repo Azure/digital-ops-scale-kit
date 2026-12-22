@@ -768,9 +768,9 @@ A simulator can restart and still pass its tests. Each run records a
 ```
 
 A run is clean when both properties show one pod, no restarts and no
-`unobserved` pod, which is a pod without a restart counter. Anything else is a
-warning at the end of the job log, and does not fail the run. The property
-covers only the pods that exist when the simulator's tests end.
+`unobserved` pod, which is a pod without a restart counter. Anything else is
+listed in the warnings summary after the tests, and does not fail the run. The
+property covers only the pods that exist when the simulator's tests end.
 
 ### Check the role assignment modes
 

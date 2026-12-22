@@ -163,9 +163,10 @@ def test_restarts_that_cannot_be_read_are_recorded_by_category_and_warn(finish_p
     assert PRIVATE not in str(caught[0].message)
 
 
-def test_a_simulator_without_a_pod_is_a_warning(finish_phase):
-    with pytest.warns(UserWarning, match="pods=0"):
-        finish_phase([])
+@pytest.mark.parametrize("count", [0, 2])
+def test_a_simulator_without_exactly_one_pod_is_a_warning(finish_phase, count):
+    with pytest.warns(UserWarning, match=f"pods={count}, restarts=0, .*unobserved=0"):
+        finish_phase([_pod(name=f"opc-plc-{index}", restarts=0) for index in range(count)])
 
 
 def test_a_simulator_that_never_becomes_ready_reports_its_state(monkeypatch):
