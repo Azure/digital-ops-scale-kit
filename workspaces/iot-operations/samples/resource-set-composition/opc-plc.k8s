@@ -25,7 +25,7 @@ spec:
     spec:
       containers:
         - name: opc-plc
-          image: mcr.microsoft.com/iotedge/opc-plc:2.12.48@sha256:e4b50a0496b56d2c036bbaca72ebd2f55e3eb9eb3ad27db080b78990b27032d4
+          image: mcr.microsoft.com/iotedge/opc-plc:2.15.14@sha256:533265435777c90bd7dca296f4045be6af748db9b17d2552062a8dca71032dcc
           args:
             - "--ph=resource-set-opc-plc"
             - "--cdn=resource-set-opc-plc"
@@ -43,6 +43,16 @@ spec:
             - "--drurs"
           ports:
             - containerPort: 50000
+          # The requests reserve node capacity. The simulator has no limits.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          readinessProbe:
+            tcpSocket:
+              port: 50000
+            initialDelaySeconds: 5
+            periodSeconds: 5
           volumeMounts:
             - name: resource-set-opc-plc-cert
               mountPath: /app/pki/own
@@ -217,9 +227,15 @@ kind: Role
 metadata:
   name: resource-set-opc-plc-secret-access
   namespace: azure-iot-operations
+# The trust Job reads the two certificates and reads and patches the two trust lists, no other Secret.
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
+    resourceNames: ["aio-opc-opcuabroker-default-application-cert", "resource-set-opc-plc-cert"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["resource-set-opc-plc-trust", "aio-opc-ua-broker-trust-list"]
     verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

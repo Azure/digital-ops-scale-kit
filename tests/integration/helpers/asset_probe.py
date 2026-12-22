@@ -81,16 +81,7 @@ def _call(deadline: float, call, *args, **kwargs):
     return result
 
 
-def _category(error: BaseException) -> str:
-    if isinstance(error, subprocess.TimeoutExpired):
-        return "timeout"
-    if isinstance(error, OSError):
-        return "kubectl unavailable"
-    stderr = getattr(error, "stderr", "")
-    for reason, category in (("Forbidden", "forbidden"), ("NotFound", "not found")):
-        if isinstance(stderr, str) and f"Error from server ({reason})" in stderr:
-            return category
-    return "failed"
+_category = kube.error_category
 
 
 def _run(name: str, namespace: str, manifest: str, deadline: float, errors: Counter):
@@ -109,7 +100,7 @@ def _run(name: str, namespace: str, manifest: str, deadline: float, errors: Coun
         while True:
             try:
                 if phase not in _ENDED:
-                    pod = _call(deadline, kube.kubectl_json, ["get", "pod", name, "-n", namespace])
+                    pod = _call(deadline, kube.kubectl_object, ["get", "pod", name, "-n", namespace])
                     phase = kube.pod_phase(pod)
                 if phase in _ENDED:
                     pod_log = (name, namespace)
@@ -189,13 +180,21 @@ def _verdict(found: bool, stage: str, observed: int | None, minimum: int, sent: 
 
 
 def _diagnostics(namespace: str, profile_name: str) -> str:
-    """One pod and event snapshot under its own budget. Evidence is best effort, so a failure
-    leaves a short note and the verdict stands."""
+    """One pod, event and node snapshot under its own budget. Evidence is best effort, so a failure
+    leaves a short note and the verdict stands. Nodes that cannot be read leave the rest of the
+    summary in place."""
     ends = monotonic() + DIAGNOSTIC_SECONDS
     try:
-        pods = _call(ends, kube.kubectl_json, ["get", "pods", "-n", namespace])
-        events = _call(ends, kube.kubectl_json, ["get", "events", "-n", namespace])
-        return kube.runtime_summary(pods, events, profile_name)
+        pods = _call(ends, kube.kubectl_list, ["get", "pods", "-n", namespace])
+        events = _call(ends, kube.kubectl_list, ["get", "events", "-n", namespace])
+    except Exception:
+        return "Runtime summary unavailable."
+    try:
+        nodes = _call(ends, kube.kubectl_list, ["get", "nodes"])
+    except Exception:
+        nodes = None
+    try:
+        return kube.runtime_summary(pods, events, profile_name, nodes)
     except Exception:
         return "Runtime summary unavailable."
 

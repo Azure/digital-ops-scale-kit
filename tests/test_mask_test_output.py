@@ -226,6 +226,83 @@ def test_site_overrides_mask_site_names_and_string_values_only():
     assert {"munich", "kv-munich", "zone-a"} <= set(strings) and not {"8080", "1", "True", "true"} & set(strings)
 
 
+@pytest.mark.parametrize(("selector", "masked", "visible"), [
+    ("name=e2e-12345678-1-2609-sync-on", {"e2e-12345678-1-2609-sync-on"}, set()),
+    ("name=munich, name=sites/berlin.yaml ,environment=prod",
+     {"munich", "sites/berlin.yaml", "berlin"}, {"prod", "environment", "sites"}),
+    ("name=sites\\hamburg.YML", {"sites\\hamburg.YML", "hamburg"}, {"sites"}),
+    ("name=site.v2", {"site.v2"}, {"site"}),
+    ("environment=prod", set(), {"prod", "environment"}),
+], ids=["one-name", "names-and-a-label", "windows-file", "dotted-name", "label-only"])
+def test_a_selector_masks_each_selected_site_name(selector, masked, visible):
+    """pytest can print a selected Site's name bare, so the masker reads each `name=` value, and a
+    Site file's name without its folder and YAML suffix, but no other key's value."""
+    module, _ = _masker()
+    _, strings = module.configured({"INTEGRATION_SELECTOR": selector})
+
+    assert masked <= set(strings) and not visible & set(strings)
+
+
+SITE_NAME = "e2e-99887766-1-2609-sync-on"
+# A fixture's repr and an assertion's explanation carry the Site name, whatever the message says.
+SITE_SAMPLE = f'''
+import dataclasses
+import enum
+
+import pytest
+
+
+class Status(enum.Enum):
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+@dataclasses.dataclass
+class SiteResult:
+    target: str
+    status: Status
+
+
+@pytest.fixture
+def result():
+    return SiteResult(target="{SITE_NAME}", status=Status.FAILED)
+
+
+def test_a_masked_failure_message(result):
+    pytest.fail("Site '<site>' did not succeed.")
+
+
+def test_an_assertion_explanation(result):
+    assert result.status is Status.SUCCEEDED, "Site '<site>' did not succeed."
+'''
+
+
+def test_a_selected_site_name_never_reaches_the_log_or_the_report(tmp_path):
+    (tmp_path / "test_site.py").write_text(SITE_SAMPLE, encoding="utf-8")
+    report = tmp_path / "report.xml"
+    raw = subprocess.run(
+        [sys.executable, "-m", "pytest", "-v", "--tb=long", "-p", "no:cacheprovider", f"--junitxml={report}"],
+        cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=120, check=False,
+    )
+    terminal = raw.stdout + raw.stderr
+    # Both fixture arguments and the explanation, as the E2E workflow's `--tb=long` prints them.
+    assert raw.returncode == 1 and terminal.count(SITE_NAME) >= 3, terminal
+    # A cluster name that differs from the Site name, as a dispatch input can set it.
+    environment = {**os.environ, "INTEGRATION_SELECTOR": f"name={SITE_NAME}", "MASK_VALUES": "custom-arc-7"}
+    masked = subprocess.run(
+        [sys.executable, str(SCRIPT), "stream"], input=terminal, env=environment,
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=True,
+    ).stdout
+    published = tmp_path / "published.xml"
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "junit", str(report), str(published)], env=environment, timeout=60,
+        check=True,
+    )
+
+    for output in (masked, _text(published)):
+        assert SITE_NAME not in output and "target='<secret>'" in output
+
+
 def test_the_published_report_is_a_separate_path(tmp_path):
     raw = tmp_path / "report.xml"
     raw.write_text(f"<testcase name='{TENANT}'/>", encoding="utf-8")
@@ -418,6 +495,29 @@ def _masker():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module, module.Masker(*module.configured(CORPUS_ENVIRONMENT))
+
+
+def test_a_caller_rule_meets_credentials_and_values_in_the_same_pass():
+    """A caller's rule is found with everything else. Its overlap with a credential takes the
+    credential's placeholder, one with a configured value is hidden as that value, and an overlap of
+    rule matches and GUIDs alone takes the caller's rewrite."""
+    module, _ = _masker()
+    rule = re.compile(r"/subscriptions/[^\s:]+")
+    mask = module.Masker(secrets=["acct-private"], rules=(rule,), rewrite=lambda text: "<resource>")
+
+    assert mask(f"/subscriptions/{TENANT}/x: denied") == "<resource>: denied"
+    assert mask("/subscriptions/acct-private/x: denied") == "<secret>: denied"
+    assert mask("retry bearer /subscriptions/x/y") == "retry bearer <token>"
+    assert mask(f"tenant {TENANT}") == "tenant <resource>"
+
+
+def test_a_masker_with_a_rewrite_numbers_nothing():
+    """A caller that rewrites can cache its masker, since nothing it masks changes the masker."""
+    module, _ = _masker()
+    mask = module.Masker(groups=["rg-private"], secrets=[TENANT[:8]], rewrite=lambda text: "<rewritten>")
+
+    assert mask(f"id {TENANT} in rg-private") == "id <secret> in <secret>"
+    assert mask.guids == {} and mask.groups == {}
 
 
 def _assert_masked(tmp_path, environment, text, hidden, kept):

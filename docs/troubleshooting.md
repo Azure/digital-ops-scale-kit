@@ -676,6 +676,30 @@ RoleBinding, as the OPC UA sample's simulator does, needs those verbs in the gra
 [ci-cd-setup.md](ci-cd-setup.md#kubernetes-rbac-for-arc-proxy-operations) for the Azure RBAC
 alternative, which keeps the decision in Azure rather than on the cluster.
 
+### Pods restart with exit code 139 on Ubuntu 26.04
+
+**Cause**: One known cause is the default AppArmor profile of containerd, the host's container runtime.
+On Ubuntu 26.04 with a recent kernel, the profile can block signals between the processes and threads
+of one container. The .NET runtime needs those signals and stops when they are refused, often without
+an error message, so a .NET pod, such as the OPC PLC simulator in the samples, can restart with exit
+code 139. PostgreSQL and other programs that signal their own processes can fail too.
+[containerd 2.3.8 and 2.4.3 fix it](https://github.com/containerd/containerd/pull/14487). Other faults
+can end with the same exit code.
+
+To check for it, look for denied signals in the host's kernel log:
+
+```bash
+sudo journalctl -k | grep 'apparmor="DENIED" operation="signal"'
+```
+
+A line from this cause names the profile `cri-containerd.apparmor.d` and the peer
+`cri-containerd.apparmor.d//&unconfined`. No match does not rule the cause out. Where auditd runs,
+search `/var/log/audit/audit.log` too.
+
+**Solution**: Use a K3s release with the fix, v1.36.8, v1.37.4 or later in either line, or run the
+cluster on Ubuntu 24.04. Before you change the Kubernetes version, check the versions that
+[Azure IoT Operations supports](https://learn.microsoft.com/azure/iot-operations/overview-support).
+
 ### Partial deployment failure
 
 **Cause**: One step failed, stopping the deployment to that Site.
