@@ -372,14 +372,12 @@ step.
 
 Masking guarantees these forms, which `scripts/mask-test-output.py` describes
 exactly. Configured values (resource groups, the Arc cluster name, Site names
-and string values in the overrides, and the Site selector, whole and as each
-`name=` value it selects) are masked in their plain form under full Unicode
-case folding, and GUIDs in any case. A `name=` value that names a Site file is
-also masked without its folder and YAML suffix, since pytest can print a
-selected Site's name bare, such as in an assertion or a fixture's value. The
-masker does not know the name of a Site selected by other keys alone, or by a
-file name that differs from the `name:` field in that file. Configured values
-and GUIDs are also masked in the single layer URL encoding, form encoding,
+and string values in the overrides, and the Site selector with each `name=`
+value in it) are masked in their plain form under full Unicode case folding,
+and GUIDs in any case. In a public run, select each Site with `name=` and the
+value of its `name:` field. The masker does not know the name of a Site selected
+only by other keys, or by a file name that differs from that field. Configured
+values and GUIDs are also masked in the single layer URL encoding, form encoding,
 JSON escaping and Python escaping forms that the script lists, and in the
 Python `repr` of a JSON string, as pytest prints it. In an encoded form, ASCII
 letters match in any case, and a value written entirely in upper case, lower
@@ -737,58 +735,42 @@ oven telemetry skip this check, as they skip the MQTT telemetry check.
 
 ### Diagnose a simulator or telemetry failure
 
-When either sample's simulator never becomes Ready, or the OPC UA solution
-sample's oven telemetry never reaches the broker, the failure message reports
-what the harness can read about the simulator. It starts with the simulator's
-closed state: each pod's phase, QoS class and the conditions that do not hold,
-each container's restart count and state, the reason, exit code, signal and
-times of its last termination, and the node pressure conditions. The error of
-the wait that failed follows. Open text comes last: for a telemetry failure
-the subscriber pod's last 40 log lines and the connector's status queries,
-then the last lines of each simulator container's previous and current log,
-each line cut near a bounded length. A payload that is not JSON shows its
-first line. Each read stands alone. A pod or log read that is refused, times
-out or cannot start reports only its category, such as `forbidden` or
-`timeout`, a failed node read reports `nodePressure=unavailable`, and the
-others still report. Output that is not UTF-8 shows each such byte as U+FFFD
-in logs and error text. A JSON read reports `unreadable output` when its
-output is not UTF-8, not JSON, or a list where it asked for one resource, or
-the reverse, so such an answer never reads as absent, present or empty. In CI each log
-line, before it is cut, and then each part go through the output masker's own
-pass, with the Site name, the kubeconfig path as configured, which is how
-kubectl prints it, and the engine's scrub rules added. The credential formats
-the masker knows, GUIDs, the values it reads from the environment and from the
-file that `MASK_VALUES_FILE` names, read at each call, the Site name, the
-path, resource IDs, tokens, addresses and Azure hosts are all found in the
-original text, and an overlap is replaced once, so no part of one is left.
-After masking, a message longer than 50,000 characters is cut once, at its
-last line end within that length, or at that length when one line is longer,
-and says so. The closed state comes first, so the cut takes open text before
-it. The job log's masker then reads the message like the rest of the test
-output.
+When a sample's simulator never becomes Ready, or the OPC UA solution sample's
+oven telemetry never reaches the broker, the test's failure message lists what
+it could read, in this order:
 
-Each simulator's phase records the JUnit property `simulator_restarts` when it
-ends. It holds the Deployment's name, its pod count, its containers' restart
-count, the reason and exit code of each container's last termination, and the
-count of unobserved pods, whose status gives no restart counter for one of
-their containers, such as a Pending pod. An example is
-`{"deployment": "opc-plc-000000", "pods": 1, "restarts": 0, "terminatedReasons": "none", "unobserved": 0}`.
-A read that fails gives `unavailable` with a category instead. A restart or an
-unobserved pod does not fail the run. It is a pytest warning, which the job log
-lists in the warnings summary at the end of the tests. When both properties
-read `"pods": 1`, `"unobserved": 0` and `"restarts": 0`, both final pod
-snapshots report zero restarts and no missing counter. The property describes
-the pods that exist when it is read, so a pod replaced earlier in the phase is
-not in it, and Kubernetes can reset a restart count when the kubelet loses its
-state, for example after a node restart. The E2E workflow runs these phases
-without pytest-xdist, which drops testsuite properties.
+1. **Simulator pods.** Each pod's phase and failed conditions, and each
+   container's restart count, state and last termination.
+2. **Node pressure**, such as `MemoryPressure`.
+3. **The error** of the wait that failed.
+4. **Logs.** A telemetry failure also shows the MQTT subscriber's log and the
+   status of the device, asset and dataflow.
 
-The resource set sample's probes and its dataflow health check end a failure
-with a runtime summary of allowlisted counts. `terminatedReasons` counts each
-container's last termination before a restart by reason and exit code, such as
-`OOMKilled(137)` when the kernel's out of memory killer stopped it, or
-`Error(1)` when the process exited with code 1. `nodePressure` counts the node
-conditions that hold, such as `MemoryPressure`.
+Start with the last termination:
+
+| Last termination | Likely cause |
+|---|---|
+| `OOMKilled`, exit code 137 | The container ran out of memory |
+| Exit code 139 | Often signals that the host blocks. See [Pods restart with exit code 139](troubleshooting.md#pods-restart-with-exit-code-139-on-ubuntu-2604) |
+| None, with the pod `Pending` | The pod is not scheduled, or its image is not pulled. Read its conditions, its container state and the node pressure |
+
+A read that fails shows its category, such as `forbidden` or `timeout`, and the
+rest still report. In CI the message is masked like other test output, and one
+longer than 50,000 characters is cut at its end, after the pod state.
+
+#### Check that a passing run had no restarts
+
+A simulator can restart and still pass its tests. Each run records a
+`simulator_restarts` property for each simulator in its JUnit report, such as:
+
+```json
+{"deployment": "opc-plc-000000", "pods": 1, "restarts": 0, "terminatedReasons": "none", "unobserved": 0}
+```
+
+A run is clean when both properties show one pod, no restarts and no
+`unobserved` pod, which is a pod without a restart counter. Anything else is a
+warning at the end of the job log, and does not fail the run. The property
+covers only the pods that exist when the simulator's tests end.
 
 ### Check the role assignment modes
 
