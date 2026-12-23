@@ -93,12 +93,16 @@ CONNECTOR_CERTIFICATE = "aio-opc-opcuabroker-default-application-cert"
 CONNECTOR_TRUST = "aio-opc-ua-broker-trust-list"
 # As kubectl does, a read of a Secret that does not exist yet fails. A certificate's Secret then
 # exists without its certificate for one more read. Reads and patches are logged, and so is one
-# without a request timeout, which could wait for the API server without end.
+# outside `timeout`, which could wait for the API server without end. In a pod, kubectl finds the
+# API server only while no connection option is set, so a call with one fails, as it does there.
 KUBECTL = r"""
+timeout() { (shift; bounded=1; "$@"); }
 kubectl() {
   case "$*" in
-    *"get secret "*--request-timeout=*|*"patch secret "*--request-timeout=*) ;;
-    *"get secret "*|*"patch secret "*) echo "unbounded $*" >> calls.log ;;
+    *--request-timeout*|*--server*|*--token*|*--certificate-authority*|*--context*|*--cluster*)
+      echo "localhost:8080 $*" >> calls.log; return 1 ;;
+    *"get secret "*|*"patch secret "*)
+      [ -n "${bounded:-}" ] || echo "unbounded $*" >> calls.log ;;
   esac
   case "$*" in
     *"get secret "*)

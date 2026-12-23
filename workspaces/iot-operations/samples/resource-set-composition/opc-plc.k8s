@@ -176,12 +176,13 @@ data:
     set -eu
 
     # Each call to the API server is bounded. A read that fails is tried again, and a patch that fails ends
-    # the script, so the Job retries it whole. A repeated patch writes the same certificate.
+    # the script, so the Job retries it whole. A repeated patch writes the same certificate. The bound is
+    # `timeout`, since kubectl's `--request-timeout` makes it ignore the pod's own cluster configuration.
     wait_for_certificate() {
       secret_name="$1"
       attempts=0
       while [ "$attempts" -lt 60 ]; do
-        encoded=$(kubectl -n azure-iot-operations get secret "$secret_name" --request-timeout=10s -o jsonpath='{.data.tls\.crt}' 2>/dev/null || true)
+        encoded=$(timeout 10 kubectl -n azure-iot-operations get secret "$secret_name" -o jsonpath='{.data.tls\.crt}' 2>/dev/null || true)
         if [ -n "$encoded" ]; then
           printf '%s' "$encoded" | base64 -d
           return 0
@@ -197,7 +198,7 @@ data:
       secret_name="$1"
       attempts=0
       while [ "$attempts" -lt 60 ]; do
-        if kubectl -n azure-iot-operations get secret "$secret_name" --request-timeout=10s >/dev/null 2>&1; then
+        if timeout 10 kubectl -n azure-iot-operations get secret "$secret_name" >/dev/null 2>&1; then
           return 0
         fi
         attempts=$((attempts + 1))
@@ -209,12 +210,12 @@ data:
 
     connector_cert=$(wait_for_certificate aio-opc-opcuabroker-default-application-cert)
     connector_data=$(kubectl create secret generic temp --from-literal=opcuabroker.crt="$connector_cert" --dry-run=client -o jsonpath='{.data}')
-    kubectl patch secret resource-set-opc-plc-trust -n azure-iot-operations --request-timeout=10s -p "{\"data\": $connector_data}"
+    timeout 10 kubectl patch secret resource-set-opc-plc-trust -n azure-iot-operations -p "{\"data\": $connector_data}"
 
     simulator_cert=$(wait_for_certificate resource-set-opc-plc-cert)
     simulator_data=$(kubectl create secret generic temp --from-literal=resource-set-opc-plc.crt="$simulator_cert" --dry-run=client -o jsonpath='{.data}')
     wait_for_secret aio-opc-ua-broker-trust-list
-    kubectl patch secret aio-opc-ua-broker-trust-list -n azure-iot-operations --request-timeout=10s -p "{\"data\": $simulator_data}"
+    timeout 10 kubectl patch secret aio-opc-ua-broker-trust-list -n azure-iot-operations -p "{\"data\": $simulator_data}"
 ---
 apiVersion: v1
 kind: ServiceAccount

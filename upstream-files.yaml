@@ -8,7 +8,7 @@
 
 files:
   - path: workspaces/iot-operations/samples/opc-ua-solution/opc-plc-simulator.k8s
-    sha256: ccf09453082499ddc2c200c7abf548d055b941eeb451e51b209c9b60391dc94e
+    sha256: a6c2b19ded446f5d7ea757209c9e37c2eac4c4c6a7f3b911e5b46bb2a13b25ad
     upstream:
       repository: https://github.com/Azure-Samples/explore-iot-operations
       commit: 0072eb6cdd3602bbd48858f21cf097e36a6b0b7e
@@ -23,7 +23,7 @@ files:
           reason: Pins OPC PLC 2.15.14 by tag and digest.
       edits: Gives the simulator resource requests and a TCP readiness probe on its OPC UA port. The trust Job bounds each call to the API server, waits for both certificates and the connector's trust list, retries up to six times, and keeps the upstream kubectl image, as earlier deployments applied it, because a Job's pod template cannot change in place. Its Role grants get on the two certificate Secrets and get and patch on the two trust lists only.
   - path: workspaces/iot-operations/samples/resource-set-composition/opc-plc.k8s
-    sha256: 656ee7faa8898dd2ad797ddc656629eb136aa07b6cc13a2b1001071e00d67ee9
+    sha256: d12d7f04f49e2318a914d1410def05d84eca11290848a8b7ecc0de225021d626
     upstream:
       repository: https://github.com/Azure-Samples/explore-iot-operations
       commit: 0072eb6cdd3602bbd48858f21cf097e36a6b0b7e
