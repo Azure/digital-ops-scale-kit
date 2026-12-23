@@ -636,8 +636,8 @@ These need action only in uncommon cases.
   `Input '<name>' applies only when '<controller>' is <value>. Remove it, or set '<controller>' to <value>.`,
   where v1.0.0b7 printed
   `Input '<name>' was supplied while its condition is inactive.` Redacted
-  output leaves the value out. The diagnostic code does not change, so match
-  the code rather than the text.
+  output leaves out a value that is text. The diagnostic code does not change,
+  so match the code rather than the text.
 - `Did you mean one of:`, or a suggestion that is gone: Site Ops now
   suggests a name only when the typed one reads as a typing error in it, so
   that a suggestion is less likely to name another setting, input,

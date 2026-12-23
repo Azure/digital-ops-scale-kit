@@ -1041,15 +1041,18 @@ class InputContract:
                     if field.name in file_values or field.name in inline_values:
                         expected = json.dumps(field.when.equals)
                         from_file = field.name in map_sources or field.name not in inline_values
+                        detail = (
+                            f"Input '{field.name}' applies only when '{field.when.input}' is {expected}. "
+                            f"Remove it, or set '{field.when.input}' to {expected}."
+                        )
+                        # A condition's text can be private. True and false are not.
                         error = GuidedInputError(
+                            detail if isinstance(field.when.equals, bool) else
                             f"Input '{field.name}' applies only for another value of '{field.when.input}'. "
                             f"Remove it, or change '{field.when.input}'.",
                             subject="inputs",
                         )
-                        error.private_message = (
-                            f"Input '{field.name}' applies only when '{field.when.input}' is {expected}. "
-                            f"Remove it, or set '{field.when.input}' to {expected}."
-                        )
+                        error.private_message = detail
                         with naming_file(values_file, subject="inputs") if from_file else nullcontext():
                             raise error
                     continue

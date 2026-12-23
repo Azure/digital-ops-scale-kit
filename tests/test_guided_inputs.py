@@ -850,7 +850,7 @@ def test_two_named_resources_bind_independently_without_forcing_same_group(tmp_p
         contract.bind(inline=[
             "enableSecretSync=true", f"cluster={cluster_id}", f"existingVault={conflicting}",
         ])
-    with pytest.raises(ValueError, match="another value of 'enableSecretSync'"):
+    with pytest.raises(ValueError, match="applies only when 'enableSecretSync' is true"):
         contract.bind(inline=[f"cluster={cluster_id}", f"existingVault={vault_id}"])
 
 
