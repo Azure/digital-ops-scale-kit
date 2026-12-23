@@ -27,18 +27,39 @@ misconfigured workflow does not silently lose the headline coverage.
 """
 
 import base64
+import functools
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
 from collections import Counter
+from pathlib import Path
 from typing import Any, Callable
+
+from siteops import sanitize
+from siteops.sanitize import GUID_PLACEHOLDER, is_redaction_enabled, scrub, scrub_command
 
 # Hard timeout per kubectl call so a flaky API server cannot hang a test.
 KUBECTL_REQUEST_TIMEOUT = "10s"
+KUBECONFIG_ENV = "SITEOPS_TEST_KUBECONFIG"
+# The engine's scrub rules. `text_for_output` passes them to the output masker, which finds their
+# matches in the same pass as credentials and known values.
+SCRUB_RULES = (
+    sanitize._RESOURCE_ID_PATTERN,
+    sanitize._JWT_PATTERN,
+    sanitize._UPN_PATTERN,
+    sanitize._AZURE_HOST_PATTERN,
+    sanitize._RESOURCE_GROUP_PATTERN,
+    sanitize._GUID_PATTERN,
+)
+# The groups and values that the output masker reads from the environment.
+_CONFIGURED_ENV = ("MASK_RESOURCE_GROUPS", "MASK_VALUES", "SITE_OVERRIDES", "INTEGRATION_SELECTOR")
+_MASKER = Path(__file__).resolve().parents[3] / "scripts" / "mask-test-output.py"
 
 
 def _kubectl_base() -> list[str]:
@@ -49,19 +70,161 @@ def _kubectl_base() -> list[str]:
     kubeconfig discovery.
     """
     base = ["kubectl"]
-    override = os.environ.get("SITEOPS_TEST_KUBECONFIG")
+    override = os.environ.get(KUBECONFIG_ENV)
     if override:
         base.extend(["--kubeconfig", override])
     return base
 
 
-class KubectlError(RuntimeError):
-    """Raised when a kubectl invocation fails for any reason other than NotFound."""
+@functools.cache
+def _masker() -> Any:
+    """The output masker's module, loaded from its script."""
+    spec = importlib.util.spec_from_file_location("mask_test_output", _MASKER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-    def __init__(self, message: str, returncode: int, stderr: str) -> None:
+
+@functools.lru_cache(maxsize=16)
+def _output_masker(
+    kubeconfig: str, site_name: str, configured: tuple[str | None, ...], file_values: tuple[str, ...]
+) -> Callable[[str], str]:
+    """The output masker for the configured values, the values file's values, the kubeconfig path and
+    the Site name, with the engine's scrub rules in its pass. The values file's values are part of
+    the cache key, so a value a test adds makes a new masker.
+
+    Groups pass as values, and a masker with a rewrite numbers nothing, so this masker holds no
+    state between calls and no number that the job log's masker could use for another value. The
+    rewrite also masks a GUID inside a word, such as in an address's domain, which the engine's
+    bounded GUID rule leaves.
+
+    Raises:
+        ValueError: the configured values cannot be read, as the job log's masker would refuse.
+    """
+    module = _masker()
+    environment = {name: value for name, value in zip(_CONFIGURED_ENV, configured) if value is not None}
+    groups, values = module.configured(environment)
+    # kubectl prints the kubeconfig path as it was given, so the path is masked as configured.
+    known = [value for value in (*groups, *values, *file_values, kubeconfig, site_name) if value.strip()]
+    return module.Masker(
+        secrets=known, rules=SCRUB_RULES,
+        rewrite=lambda segment: module.GUID.sub(GUID_PLACEHOLDER, scrub(segment) or ""),
+    )
+
+
+def text_for_output(text: str, site_name: str | None = None) -> str:
+    """Mask text that a published failure or warning carries.
+
+    When output is published, the output masker's own pass masks it, with the test kubeconfig
+    path, `site_name` and the engine's scrub rules added. The configured values include those in
+    the file that `MASK_VALUES_FILE` names, read at each call, so a value a test adds there masks
+    the next text, such as a log line before it is cut. Credentials, GUIDs, configured values, the
+    path, the Site name and the rules' matches (resource IDs, tokens, addresses, Azure hosts and
+    quoted resource groups) are all found in the original text, and each overlap is replaced once.
+    An overlap with a credential takes the credential's placeholder, one with a known value becomes
+    `<secret>`, and one of rule matches and GUIDs alone takes the engine's replacement. Text whose
+    configured values or values file cannot be read is withheld, while a values file not written
+    yet holds no value. A local run keeps the text whole.
+    """
+    if not is_redaction_enabled() or not text:
+        return text
+    try:
+        mask = _output_masker(
+            os.environ.get(KUBECONFIG_ENV, ""), site_name or "",
+            tuple(os.environ.get(name) for name in _CONFIGURED_ENV),
+            tuple(_masker().file_values(os.environ)),
+        )
+    except (ValueError, OSError):
+        return "(text withheld: the configured values could not be read)"
+    return mask(text)
+
+
+# kubectl writes the error it failed with at the start of a line. That error's text can quote
+# another, such as a webhook's, so only the first such line names the failure.
+_SERVER_ERROR = re.compile(r"^Error from server \((\w+)\)", re.MULTILINE)
+# How kubectl ends when its own limit expires: `--request-timeout` before or partway through an
+# answer, or `--timeout` in `kubectl wait`. Its log lines for retried requests start otherwise.
+_CLIENT_TIMEOUT = re.compile(
+    r"^(?:Unable to connect to the server|error): .*(?:context deadline exceeded|\(Client\.Timeout )"
+    r"|^error: timed out waiting for the condition on ",
+    re.MULTILINE,
+)
+
+
+def _primary_reason(stderr: Any) -> str | None:
+    """The reason of the error kubectl failed with, such as `NotFound`, or None."""
+    match = _SERVER_ERROR.search(stderr) if isinstance(stderr, str) else None
+    return match[1] if match else None
+
+
+def error_category(error: BaseException) -> str:
+    """A closed category for a failed kubectl call, for a report that holds no cluster text."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "timeout"
+    if isinstance(error, OSError):
+        return "kubectl unavailable"
+    if getattr(error, "category", None):
+        return error.category
+    stderr = getattr(error, "stderr", "")
+    reason = _primary_reason(stderr)
+    if reason is None and isinstance(stderr, str) and _CLIENT_TIMEOUT.search(stderr):
+        return "timeout"
+    return {
+        "Forbidden": "forbidden", "NotFound": "not found", "BadRequest": "bad request",
+        "Timeout": "timeout", "ServerTimeout": "timeout",
+    }.get(reason, "failed")
+
+
+# The category of a kubectl result that is not UTF-8, or not the JSON document it should be.
+UNREADABLE_OUTPUT = "unreadable output"
+
+
+def _decoded(data: bytes | None) -> str:
+    """kubectl output as text, with U+FFFD for each byte that is not UTF-8, so a message keeps the
+    readable text and never carries a raw byte."""
+    return (data or b"").decode("utf-8", errors="replace")
+
+
+def _run(full_args: list[str], *, timeout: float, input: str | None = None) -> subprocess.CompletedProcess:
+    """Run kubectl and read its output as bytes, the one place kubectl output is decoded.
+
+    Text decoding in the process would fail on a byte that is not UTF-8, and on Windows it would
+    turn the whole stream into None. Here stderr becomes text with U+FFFD for such a byte, and each
+    reader decodes stdout as it needs: as text the same way, or as JSON strictly.
+
+    Raises:
+        KubectlError: with category `timeout` when kubectl does not finish within `timeout`, so a
+            poll retries it as it retries a request that timed out. kubectl repeats its first
+            request to a silent API server, so it can outlast this limit. The message names the
+            command with its kubeconfig path replaced.
+    """
+    try:
+        proc = subprocess.run(
+            full_args, input=None if input is None else input.encode("utf-8"),
+            capture_output=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise KubectlError(
+            str(subprocess.TimeoutExpired(scrub_command(full_args), error.timeout)), 1, "", "timeout"
+        ) from None
+    proc.stderr = _decoded(proc.stderr)
+    return proc
+
+
+class KubectlError(RuntimeError):
+    """Raised when a kubectl invocation fails for any reason other than NotFound.
+
+    The message carries kubectl's error output scrubbed by `text_for_output`, and
+    `stderr` keeps it whole for code that classifies the failure. `category`
+    names a failure that kubectl's error output does not, such as output that
+    cannot be read.
+    """
+
+    def __init__(self, message: str, returncode: int, stderr: str, category: str | None = None) -> None:
         super().__init__(message)
         self.returncode = returncode
         self.stderr = stderr
+        self.category = category
 
 
 def kubectl_json(args: list[str], *, timeout: int = 30) -> Any:
@@ -73,11 +236,13 @@ def kubectl_json(args: list[str], *, timeout: int = 30) -> Any:
         timeout: subprocess timeout in seconds.
 
     Returns:
-        Parsed JSON document. A single `get` returns a dict. A list `get`
-        returns a dict with `items`.
+        The parsed document, as `get -o=json` prints it: a resource, with a `metadata` object, or
+        a list, with an `items` array.
 
     Raises:
-        KubectlError: if kubectl returns non-zero or the output is not valid JSON.
+        KubectlError: if kubectl returns non-zero, or with category `unreadable output` if the
+            output is not UTF-8, not valid JSON, or neither a resource nor a list. A document is
+            never repaired, since a repaired one could change a value that a check then reads.
     """
     full_args = [
         *_kubectl_base(),
@@ -85,21 +250,78 @@ def kubectl_json(args: list[str], *, timeout: int = 30) -> Any:
         "-o=json",
         f"--request-timeout={KUBECTL_REQUEST_TIMEOUT}",
     ]
-    proc = subprocess.run(full_args, capture_output=True, text=True, timeout=timeout)
+    proc = _run(full_args, timeout=timeout)
     if proc.returncode != 0:
+        detail = text_for_output(proc.stderr.strip())
         raise KubectlError(
-            f"kubectl {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip()}",
+            f"kubectl {' '.join(args)} failed (exit {proc.returncode}): {detail}",
             proc.returncode,
             proc.stderr,
         )
     try:
-        return json.loads(proc.stdout)
+        document = json.loads(proc.stdout.decode("utf-8"))
+    except UnicodeDecodeError as e:
+        raise KubectlError(
+            f"kubectl {' '.join(args)} returned output that is not UTF-8, at byte {e.start}.",
+            0,
+            proc.stderr,
+            UNREADABLE_OUTPUT,
+        ) from None
     except json.JSONDecodeError as e:
+        # The decoder's frames hold the output, which can be a Secret, and a long traceback prints them.
         raise KubectlError(
             f"kubectl {' '.join(args)} returned non-JSON output: {e}",
             0,
             proc.stderr,
-        ) from e
+            UNREADABLE_OUTPUT,
+        ) from None
+    if not _resource_or_list(document):
+        raise KubectlError(
+            f"kubectl {' '.join(args)} returned JSON that is neither a resource nor a list.",
+            0,
+            proc.stderr,
+            UNREADABLE_OUTPUT,
+        )
+    return document
+
+
+def _resource_or_list(document: Any) -> bool:
+    """Whether `document` is a resource, with a `metadata` object, or a list, with an `items` array."""
+    if not isinstance(document, dict):
+        return False
+    if "items" in document:
+        return isinstance(document["items"], list)
+    return isinstance(document.get("metadata"), dict)
+
+
+def kubectl_object(args: list[str], *, timeout: int = 30) -> dict[str, Any]:
+    """`kubectl_json` for a read of one named resource, which a list does not answer.
+
+    Raises:
+        KubectlError: as `kubectl_json`, and with category `unreadable output` for a list.
+    """
+    document = kubectl_json(args, timeout=timeout)
+    if not isinstance(document, dict) or "items" in document:
+        raise KubectlError(
+            f"kubectl {' '.join(args)} did not return one resource.", 0, "", UNREADABLE_OUTPUT
+        )
+    return document
+
+
+def kubectl_list(args: list[str], *, timeout: int = 30) -> dict[str, Any]:
+    """`kubectl_json` for a list read. It returns the whole list, which a summary reads.
+
+    Raises:
+        KubectlError: as `kubectl_json`, and with category `unreadable output` for one resource
+            or for a list with an item that is not an object.
+    """
+    document = kubectl_json(args, timeout=timeout)
+    items = document.get("items") if isinstance(document, dict) else None
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise KubectlError(
+            f"kubectl {' '.join(args)} did not return a list.", 0, "", UNREADABLE_OUTPUT
+        )
+    return document
 
 
 def kubectl_text(args: list[str], *, timeout: int = 30) -> str:
@@ -118,14 +340,15 @@ def kubectl_text(args: list[str], *, timeout: int = 30) -> str:
         *args,
         f"--request-timeout={KUBECTL_REQUEST_TIMEOUT}",
     ]
-    proc = subprocess.run(full_args, capture_output=True, text=True, timeout=timeout)
+    proc = _run(full_args, timeout=timeout)
     if proc.returncode != 0:
+        detail = text_for_output(proc.stderr.strip())
         raise KubectlError(
-            f"kubectl {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip()}",
+            f"kubectl {' '.join(args)} failed (exit {proc.returncode}): {detail}",
             proc.returncode,
             proc.stderr,
         )
-    return proc.stdout
+    return _decoded(proc.stdout)
 
 
 OPCUA_TEMPLATE_PREFIX = "azureiotoperationsconnectorforopcua-"
@@ -134,10 +357,10 @@ OPCUA_TEMPLATE_PREFIX = "azureiotoperationsconnectorforopcua-"
 def list_opcua_connector_templates(namespace: str) -> list[str]:
     """Return OPC UA template names, including when the feature installs no CRD."""
     resource = "connectortemplates.akri.iotoperations.azure.com"
-    crds = kubectl_json(["get", "customresourcedefinitions"])
+    crds = kubectl_list(["get", "customresourcedefinitions"])
     if not any(item["metadata"]["name"] == resource for item in crds["items"]):
         return []
-    templates = kubectl_json(["get", resource, "-n", namespace])
+    templates = kubectl_list(["get", resource, "-n", namespace])
     return [
         item["metadata"]["name"] for item in templates["items"]
         if item["metadata"]["name"].startswith(OPCUA_TEMPLATE_PREFIX)
@@ -145,9 +368,9 @@ def list_opcua_connector_templates(namespace: str) -> list[str]:
 
 
 def _is_not_found(error: KubectlError) -> bool:
-    """True when the error is the standard kubectl NotFound diagnostic."""
-    text = error.stderr.lower()
-    return "notfound" in text or "not found" in text
+    """True when kubectl failed with NotFound, not when its error only quotes one, and not when
+    the failure has its own category, such as output that cannot be read."""
+    return error.category is None and _primary_reason(error.stderr) == "NotFound"
 
 
 def get_secret(name: str, namespace: str) -> dict[str, Any] | None:
@@ -157,7 +380,7 @@ def get_secret(name: str, namespace: str) -> dict[str, Any] | None:
         KubectlError: on errors other than NotFound.
     """
     try:
-        return kubectl_json(["get", "secret", name, "-n", namespace])
+        return kubectl_object(["get", "secret", name, "-n", namespace])
     except KubectlError as e:
         if _is_not_found(e):
             return None
@@ -223,7 +446,7 @@ def wait_for_secret(
             else:
                 last_error = "Secret not yet present"
         except KubectlError as e:
-            last_error = f"kubectl error during poll: {e}"
+            last_error = f"kubectl error during poll: {error_category(e)}"
         time.sleep(interval)
     raise TimeoutError(
         f"Timed out after {timeout}s waiting for Secret `{name}` in namespace "
@@ -252,7 +475,7 @@ def get_custom_resource(
     group = api_version.split("/", 1)[0] if "/" in api_version else ""
     type_arg = f"{kind.lower()}.{group}" if group else kind.lower()
     try:
-        return kubectl_json(["get", type_arg, name, "-n", namespace])
+        return kubectl_object(["get", type_arg, name, "-n", namespace])
     except KubectlError as e:
         if _is_not_found(e):
             return None
@@ -297,7 +520,7 @@ def wait_for_cr(
     last: KubectlError | None = None
     while True:
         try:
-            return kubectl_json(["get", resource_type, name, "-n", namespace])
+            return kubectl_object(["get", resource_type, name, "-n", namespace])
         except KubectlError as e:
             last = e
             if time.monotonic() >= deadline:
@@ -308,6 +531,7 @@ def wait_for_cr(
                     f"resource was never created. Last kubectl error: {last}",
                     last.returncode,
                     last.stderr,
+                    last.category,
                 ) from last
             time.sleep(interval)
 
@@ -325,7 +549,7 @@ def wait_for_cr_deleted(
     last: KubectlError | None = None
     while True:
         try:
-            kubectl_json(["get", resource_type, name, "-n", namespace])
+            kubectl_object(["get", resource_type, name, "-n", namespace])
             last = None
         except KubectlError as error:
             if _is_not_found(error):
@@ -342,6 +566,7 @@ def wait_for_cr_deleted(
                 f"'{namespace}' after {timeout}s.{detail}",
                 last.returncode if last is not None else 1,
                 last.stderr if last is not None else "",
+                last.category if last is not None else None,
             )
         time.sleep(interval)
 
@@ -442,10 +667,119 @@ _WARNING_EVENT_REASONS = {
     "NodeNotReady",
     "Unhealthy",
 }
+_CONTAINER_TERMINATED_REASONS = {
+    "Completed",
+    "ContainerCannotRun",
+    "DeadlineExceeded",
+    "Error",
+    "OOMKilled",
+    "StartError",
+}
+_NODE_PRESSURE_CONDITIONS = {
+    "DiskPressure",
+    "MemoryPressure",
+    "PIDPressure",
+}
 
 
 def _allowlisted_reason(value: Any, allowed: set[str]) -> str:
     return value if isinstance(value, str) and value in allowed else "Other"
+
+
+def _render_counts(counts: Counter[str]) -> str:
+    return ",".join(f"{name}:{counts[name]}" for name in sorted(counts)) or "none"
+
+
+def _last_termination(container: Any) -> str | None:
+    """The allowlisted reason for a container's last termination, with its exit code when valid."""
+    last = container.get("lastState") if isinstance(container, dict) else None
+    terminated = last.get("terminated") if isinstance(last, dict) else None
+    if not isinstance(terminated, dict) or not terminated:
+        return None
+    reason = _allowlisted_reason(terminated.get("reason"), _CONTAINER_TERMINATED_REASONS)
+    code = terminated.get("exitCode")
+    valid = isinstance(code, int) and not isinstance(code, bool) and 0 <= code <= 255
+    return f"{reason}({code})" if valid else reason
+
+
+def _restart_count(container: dict[str, Any]) -> int | None:
+    count = container.get("restartCount")
+    return count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else None
+
+
+def restart_evidence(pod_list: Any) -> dict[str, Any]:
+    """Closed restart evidence for one workload's pods: their count, their containers' restarts,
+    the allowlisted reason and exit code of each container's last termination, and how many pods
+    are unobserved.
+
+    A pod is unobserved when its status gives no restart counter for one of its containers, as
+    for a Pending pod with no container statuses yet, so its restarts are unknown rather than
+    zero. The evidence describes the pods that exist when it is read, not pods replaced earlier.
+    """
+    pods = pod_list.get("items") if isinstance(pod_list, dict) else None
+    pods = [pod for pod in pods if isinstance(pod, dict)] if isinstance(pods, list) else []
+    restarts = unobserved = 0
+    terminated: Counter[str] = Counter()
+    for pod in pods:
+        spec, status = pod.get("spec"), pod.get("status")
+        declared = spec.get("containers") if isinstance(spec, dict) else None
+        expected = {item.get("name") for item in declared if isinstance(item, dict)} if isinstance(
+            declared, list
+        ) else set()
+        containers = status.get("containerStatuses") if isinstance(status, dict) else None
+        containers = [item for item in containers if isinstance(item, dict)] if isinstance(
+            containers, list
+        ) else []
+        counted, complete = set(), bool(containers)
+        for container in containers:
+            count = _restart_count(container)
+            if count is None:
+                complete = False
+            else:
+                restarts += count
+                counted.add(container.get("name"))
+            termination = _last_termination(container)
+            if termination is not None:
+                terminated[termination] += 1
+        unobserved += not (complete and expected <= counted)
+    return {
+        "pods": len(pods), "restarts": restarts, "terminatedReasons": _render_counts(terminated),
+        "unobserved": unobserved,
+    }
+
+
+def workload_restarts(namespace: str, label_selector: str) -> dict[str, Any]:
+    """Restart evidence for the pods that match `label_selector`, closed values only.
+
+    A read that fails gives `unavailable` with the error's category instead.
+    """
+    try:
+        return restart_evidence(
+            kubectl_list(["get", "pods", "-n", namespace, "-l", label_selector])
+        )
+    except (KubectlError, subprocess.TimeoutExpired, OSError) as error:
+        return {"unavailable": error_category(error)}
+
+
+def node_pressure(node_list: Any) -> str:
+    """Count the node pressure conditions that hold, or `unavailable` when the nodes were not read.
+
+    Only condition types and their count are reported, never a node name or message.
+    """
+    if not isinstance(node_list, dict):
+        return "unavailable"
+    counts: Counter[str] = Counter()
+    for node in node_list.get("items") or []:
+        status = node.get("status") if isinstance(node, dict) else None
+        conditions = status.get("conditions") if isinstance(status, dict) else None
+        for condition in conditions if isinstance(conditions, list) else ():
+            if (
+                isinstance(condition, dict)
+                and condition.get("status") == "True"
+                and condition.get("type") in _NODE_PRESSURE_CONDITIONS
+            ):
+                counts[condition["type"]] += 1
+    return _render_counts(counts)
 
 
 def dataflow_runtime_summary(
@@ -453,16 +787,28 @@ def dataflow_runtime_summary(
     namespace: str,
 ) -> str:
     """Return allowlisted workload counts for a failed dataflow profile."""
+    errors = (KubectlError, subprocess.TimeoutExpired, OSError)
     try:
-        pod_list = kubectl_json(["get", "pods", "-n", namespace])
-        event_list = kubectl_json(["get", "events", "-n", namespace])
-    except (KubectlError, subprocess.TimeoutExpired, OSError):
+        pod_list = kubectl_list(["get", "pods", "-n", namespace])
+        event_list = kubectl_list(["get", "events", "-n", namespace])
+    except errors:
         return "Runtime summary unavailable."
-    return runtime_summary(pod_list, event_list, profile_name)
+    try:
+        node_list = kubectl_list(["get", "nodes"])
+    except errors:
+        node_list = None
+    return runtime_summary(pod_list, event_list, profile_name, node_list)
 
 
-def runtime_summary(pod_list: Any, event_list: Any, profile_name: str) -> str:
-    """Return allowlisted workload counts from one pod and event snapshot."""
+def runtime_summary(
+    pod_list: Any, event_list: Any, profile_name: str, node_list: Any = None
+) -> str:
+    """Return allowlisted workload counts from one pod, event and node snapshot.
+
+    `terminatedReasons` counts each container's last termination before a restart by its reason
+    and exit code, so a memory kill reads apart from a crash. `nodePressure` reads `unavailable`
+    when `node_list` is None, as it is when the nodes could not be read.
+    """
     pods = pod_list.get("items", []) if isinstance(pod_list, dict) else []
     events = (
         event_list.get("items", [])
@@ -473,6 +819,7 @@ def runtime_summary(pod_list: Any, event_list: Any, profile_name: str) -> str:
     profile_pods = 0
     unschedulable = 0
     waiting_reasons: Counter[str] = Counter()
+    terminated_reasons: Counter[str] = Counter()
     for pod in pods:
         if not isinstance(pod, dict):
             continue
@@ -526,6 +873,9 @@ def runtime_summary(pod_list: Any, event_list: Any, profile_name: str) -> str:
                         _CONTAINER_WAIT_REASONS,
                     )
                 ] += 1
+            termination = _last_termination(container)
+            if termination is not None:
+                terminated_reasons[termination] += 1
 
     warning_reasons: Counter[str] = Counter()
     for event in events:
@@ -538,18 +888,14 @@ def runtime_summary(pod_list: Any, event_list: Any, profile_name: str) -> str:
             )
         ] += 1
 
-    def render(counts: Counter[str]) -> str:
-        return ",".join(
-            f"{name}:{counts[name]}"
-            for name in sorted(counts)
-        ) or "none"
-
     return (
         f"Runtime summary: profilePods={profile_pods}, "
-        f"podPhases={render(phase_counts)}, "
+        f"podPhases={_render_counts(phase_counts)}, "
         f"unschedulablePods={unschedulable}, "
-        f"waitingReasons={render(waiting_reasons)}, "
-        f"warningEvents={render(warning_reasons)}."
+        f"waitingReasons={_render_counts(waiting_reasons)}, "
+        f"terminatedReasons={_render_counts(terminated_reasons)}, "
+        f"warningEvents={_render_counts(warning_reasons)}, "
+        f"nodePressure={node_pressure(node_list)}."
     )
 
 
@@ -599,6 +945,8 @@ def wait_for_cr_health(
         AssertionError: The status did not reach `expected` within the budget.
             The message carries the last status with the reason and message AIO
             supplied, which is what names the underlying fault.
+        KubectlError: The resource could not be read. A read that times out is
+            repeated within the budget.
     """
     deadline = time.monotonic() + timeout
     observed: str | None = None
@@ -608,12 +956,17 @@ def wait_for_cr_health(
         # budget is a wall-clock bound. Without that, a read starting just
         # before the deadline runs to its own timeout past it.
         remaining = deadline - time.monotonic()
-        health = cr_health(
-            resource_type,
-            name,
-            namespace,
-            timeout=max(1, int(min(_HEALTH_READ_TIMEOUT, max(remaining, 1)))),
-        )
+        try:
+            health = cr_health(
+                resource_type,
+                name,
+                namespace,
+                timeout=max(1, int(min(_HEALTH_READ_TIMEOUT, max(remaining, 1)))),
+            )
+        except KubectlError as error:
+            if error_category(error) != "timeout" or time.monotonic() >= deadline:
+                raise
+            continue
         observed = health.get("status")
         if isinstance(observed, str) and observed.casefold() == expected.casefold():
             return health
@@ -709,10 +1062,7 @@ def list_pods(namespace: str, label_selector: str | None = None) -> list[dict[st
     args = ["get", "pods", "-n", namespace]
     if label_selector:
         args.extend(["-l", label_selector])
-    result = kubectl_json(args)
-    if isinstance(result, dict):
-        return result.get("items", [])
-    return []
+    return kubectl_list(args)["items"]
 
 
 def is_pod_ready(pod: dict[str, Any]) -> bool:
@@ -732,14 +1082,12 @@ def is_available() -> bool:
     if shutil.which("kubectl") is None:
         return False
     try:
-        proc = subprocess.run(
+        proc = _run(
             [*_kubectl_base(), "version", f"--request-timeout={KUBECTL_REQUEST_TIMEOUT}"],
-            capture_output=True,
-            text=True,
             timeout=15,
         )
         return proc.returncode == 0
-    except (subprocess.TimeoutExpired, FileNotFoundError):
+    except (KubectlError, FileNotFoundError):
         return False
 
 
@@ -753,16 +1101,15 @@ def apply_manifest(manifest_yaml: str, *, timeout: int = 30) -> None:
     Raises:
         KubectlError: if kubectl returns non-zero.
     """
-    proc = subprocess.run(
+    proc = _run(
         [*_kubectl_base(), "apply", "-f", "-", f"--request-timeout={KUBECTL_REQUEST_TIMEOUT}"],
         input=manifest_yaml,
-        capture_output=True,
-        text=True,
         timeout=timeout,
     )
     if proc.returncode != 0:
         raise KubectlError(
-            f"kubectl apply failed (exit {proc.returncode}): {proc.stderr.strip()}",
+            f"kubectl apply failed (exit {proc.returncode}): "
+            f"{text_for_output(proc.stderr.strip())}",
             proc.returncode,
             proc.stderr,
         )
@@ -791,11 +1138,11 @@ def delete_resource(
         args.append("--ignore-not-found=true")
     if not wait:
         args.append("--wait=false")
-    proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    proc = _run(args, timeout=timeout)
     if proc.returncode != 0 and not (ignore_not_found and _is_not_found_text(proc.stderr)):
         raise KubectlError(
             f"kubectl delete {kind}/{name} failed (exit {proc.returncode}): "
-            f"{proc.stderr.strip()}",
+            f"{text_for_output(proc.stderr.strip())}",
             proc.returncode,
             proc.stderr,
         )
@@ -804,11 +1151,42 @@ def delete_resource(
 def _is_not_found_text(text: str) -> bool:
     """True when the error is the standard kubectl NotFound diagnostic.
 
-    Anchored on the canonical kubectl message so admission-webhook errors
-    that happen to mention 'not found' in the reason string are not
-    swallowed by ignore-not-found delete flows.
+    Anchored on the error kubectl failed with, so an admission webhook
+    error that quotes a NotFound in its reason is not swallowed by
+    ignore-not-found delete flows.
     """
-    return "Error from server (NotFound)" in text or "NotFound" == text.strip()
+    return _primary_reason(text) == "NotFound" or "NotFound" == text.strip()
+
+
+def _rollout_pending(deployment: dict[str, Any]) -> str | None:
+    """What a Deployment's rollout still waits for, or None once it is complete.
+
+    The rule is that of `kubectl rollout status`. The counts leave out pods that are terminating,
+    so an old pod can still be shutting down when the rollout is complete.
+
+    Raises:
+        TimeoutError: if the rollout exceeded its progress deadline.
+    """
+    metadata, spec = deployment.get("metadata", {}), deployment.get("spec", {})
+    status = deployment.get("status", {})
+    if metadata.get("generation", 0) > status.get("observedGeneration", 0):
+        return "the controller to observe the new spec"
+    for condition in status.get("conditions") or []:
+        if condition.get("type") == "Progressing" and condition.get("reason") == "ProgressDeadlineExceeded":
+            raise TimeoutError(
+                f"The rollout exceeded its progress deadline. Last status: {json.dumps(status)}"
+            )
+    wanted = spec.get("replicas") or 0
+    total = status.get("replicas") or 0
+    updated = status.get("updatedReplicas") or 0
+    available = status.get("availableReplicas") or 0
+    if updated < wanted:
+        return f"new pods to be created ({updated} of {wanted})"
+    if total > updated:
+        return f"old pods to start terminating ({total - updated} left)"
+    if available < updated:
+        return f"new pods to become available ({available} of {updated})"
+    return None
 
 
 def wait_for_deployment_ready(
@@ -819,7 +1197,8 @@ def wait_for_deployment_ready(
     timeout: int = 300,
     interval: int = 5,
 ) -> dict[str, Any]:
-    """Poll a Deployment until `.status.readyReplicas` >= `min_ready_replicas`.
+    """Poll a Deployment until its rollout is complete and `.status.readyReplicas` >=
+    `min_ready_replicas`, so a pod of an earlier version does not count.
 
     Args:
         name: Deployment name.
@@ -832,21 +1211,24 @@ def wait_for_deployment_ready(
         Parsed Deployment resource at the moment the predicate became true.
 
     Raises:
-        TimeoutError: if the Deployment never reaches the ready replica count.
+        TimeoutError: if the rollout does not complete with the ready replica count in time, or at
+            once if it exceeded its progress deadline.
     """
     deadline = time.monotonic() + timeout
     last_status: dict[str, Any] = {}
+    pending: str | None = None
     last_error: str | None = None
     while time.monotonic() < deadline:
         try:
-            deploy = kubectl_json(["get", "deployment", name, "-n", namespace])
+            deploy = kubectl_object(["get", "deployment", name, "-n", namespace])
             last_status = deploy.get("status", {})
             last_error = None
+            pending = _rollout_pending(deploy)
             ready = last_status.get("readyReplicas", 0) or 0
-            if ready >= min_ready_replicas:
+            if pending is None and ready >= min_ready_replicas:
                 return deploy
         except KubectlError as e:
-            last_error = f"kubectl error during poll: {e}"
+            last_error = f"kubectl error during poll: {error_category(e)}"
         time.sleep(interval)
     if last_error and last_status:
         observation = (
@@ -857,8 +1239,10 @@ def wait_for_deployment_ready(
         observation = last_error
     else:
         observation = f"Last status: {json.dumps(last_status)}"
+    if pending:
+        observation = f"The rollout waits for {pending}. {observation}"
     raise TimeoutError(
-        f"Deployment `{name}` in `{namespace}` did not reach "
+        f"Deployment `{name}` in `{namespace}` did not finish its rollout with "
         f"readyReplicas>={min_ready_replicas} within {timeout}s. {observation}"
     )
 
@@ -869,31 +1253,41 @@ def wait_for_job_complete(
     *,
     timeout: int = 360,
 ) -> dict[str, Any]:
-    """Wait for one Kubernetes Job to report its Complete condition."""
-    args = [
-        *_kubectl_base(),
-        "wait",
-        "--for=condition=complete",
-        f"job/{name}",
-        "-n",
-        namespace,
-        f"--timeout={timeout}s",
-        f"--request-timeout={KUBECTL_REQUEST_TIMEOUT}",
-    ]
-    proc = subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        timeout=timeout + 30,
-    )
-    if proc.returncode != 0:
-        raise KubectlError(
-            f"kubectl wait for job/{name} failed (exit {proc.returncode}): "
-            f"{proc.stderr.strip()}",
-            proc.returncode,
-            proc.stderr,
-        )
-    return kubectl_json(["get", "job", name, "-n", namespace])
+    """Wait for one Kubernetes Job to report its Complete condition.
+
+    `kubectl wait` ends when its first request times out, so a call that timed out is repeated
+    until `timeout` seconds have passed.
+
+    Raises:
+        KubectlError: if the Job is not complete in time, or at once for any other failure.
+    """
+    deadline, remaining = time.monotonic() + timeout, timeout
+    while True:
+        args = [
+            *_kubectl_base(),
+            "wait",
+            "--for=condition=complete",
+            f"job/{name}",
+            "-n",
+            namespace,
+            f"--timeout={remaining}s",
+            f"--request-timeout={KUBECTL_REQUEST_TIMEOUT}",
+        ]
+        try:
+            proc = _run(args, timeout=remaining + 30)
+            if proc.returncode != 0:
+                raise KubectlError(
+                    f"kubectl wait for job/{name} failed (exit {proc.returncode}): "
+                    f"{text_for_output(proc.stderr.strip())}",
+                    proc.returncode,
+                    proc.stderr,
+                )
+            return kubectl_object(["get", "job", name, "-n", namespace])
+        except KubectlError as error:
+            remaining = int(deadline - time.monotonic())
+            if error_category(error) != "timeout" or remaining < 1:
+                raise
+        time.sleep(1)
 
 
 def get_endpoint_addresses(
@@ -910,7 +1304,7 @@ def get_endpoint_addresses(
     helper treats None as not-ready so callers asserting "Service has at
     least one Ready endpoint" do not pass on indeterminate state.
     """
-    result = kubectl_json(
+    result = kubectl_list(
         [
             "get",
             "endpointslices",
@@ -921,7 +1315,7 @@ def get_endpoint_addresses(
         ]
     )
     addresses: list[str] = []
-    for slice_ in result.get("items", []) if isinstance(result, dict) else []:
+    for slice_ in result["items"]:
         for endpoint in slice_.get("endpoints", []):
             if endpoint.get("conditions", {}).get("ready") is True:
                 addresses.extend(endpoint.get("addresses", []))
@@ -969,7 +1363,7 @@ def wait_for_service_endpoints(
             if len(last_observed) >= min_addresses:
                 return last_observed
         except KubectlError as e:
-            last_error = f"kubectl error during poll: {e}"
+            last_error = f"kubectl error during poll: {error_category(e)}"
         time.sleep(interval)
     if last_error and last_observed:
         observation = (
@@ -1017,7 +1411,7 @@ def wait_for_pod_phase(
     last_error: str | None = None
     while time.monotonic() < deadline:
         try:
-            pod = kubectl_json(["get", "pod", name, "-n", namespace])
+            pod = kubectl_object(["get", "pod", name, "-n", namespace])
             last_phase = pod.get("status", {}).get("phase", "<unknown>")
             last_error = None
             if last_phase in target_phases:
@@ -1028,7 +1422,7 @@ def wait_for_pod_phase(
                     f"`{last_phase}` before reaching {target_phases}."
                 )
         except KubectlError as e:
-            last_error = f"kubectl error during poll: {e}"
+            last_error = f"kubectl error during poll: {error_category(e)}"
         time.sleep(interval)
     if last_error and last_phase != "<unknown>":
         observation = (
@@ -1046,12 +1440,19 @@ def wait_for_pod_phase(
 
 
 def get_pod_logs(
-    name: str, namespace: str, *, container: str | None = None, timeout: int = 30
+    name: str,
+    namespace: str,
+    *,
+    container: str | None = None,
+    tail: int | None = None,
+    timeout: int = 30,
 ) -> str:
-    """Return raw `kubectl logs` output for a pod."""
+    """Return raw `kubectl logs` output for a pod, only its last `tail` lines when given."""
     args = ["logs", name, "-n", namespace]
     if container:
         args.extend(["-c", container])
+    if tail is not None:
+        args.append(f"--tail={tail}")
     return kubectl_text(args, timeout=timeout)
 
 

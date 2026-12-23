@@ -370,11 +370,14 @@ the report, and an encoded group name shares the placeholder of the plain
 name. Each report masker receives the same configured values as its test
 step.
 
-Masking guarantees these forms, which `scripts/mask-test-output.py`
-describes exactly. Configured values (resource groups, the Arc cluster name,
-Site names and string values in the overrides, and the Site selector) are
-masked in their plain form under full Unicode case folding, and GUIDs in any
-case. Both are also masked in the single layer URL encoding, form encoding,
+Masking guarantees these forms, which `scripts/mask-test-output.py` describes
+exactly. Configured values (resource groups, the Arc cluster name, Site names
+and string values in the overrides, and the Site selector with each `name=`
+value in it) are masked in their plain form under full Unicode case folding,
+and GUIDs in any case. In a public run, select each Site with `name=` and the
+value of its `name:` field. The masker does not know the name of a Site selected
+only by other keys, or by a file name that differs from that field. Configured
+values and GUIDs are also masked in the single layer URL encoding, form encoding,
 JSON escaping and Python escaping forms that the script lists, and in the
 Python `repr` of a JSON string, as pytest prints it. In an encoded form, ASCII
 letters match in any case, and a value written entirely in upper case, lower
@@ -729,6 +732,45 @@ bodies or property values. A failure starts with its outcome:
 
 A failed deployment errors in the test fixture instead. Releases that send no
 oven telemetry skip this check, as they skip the MQTT telemetry check.
+
+### Diagnose a simulator or telemetry failure
+
+When a sample's simulator never becomes Ready, or the OPC UA solution sample's
+oven telemetry never reaches the broker, the test's failure message lists what
+it could read, in this order:
+
+1. **Simulator pods.** Each pod's phase and failed conditions, and each
+   container's restart count, state and last termination.
+2. **Node pressure**, such as `MemoryPressure`.
+3. **The error** of the wait that failed.
+4. **Logs.** A telemetry failure also shows the MQTT subscriber's log and the
+   status of the device, asset and dataflow.
+
+Start with the last termination:
+
+| Last termination | Likely cause |
+|---|---|
+| `OOMKilled`, exit code 137 | The container ran out of memory |
+| Exit code 139 | Often signals that the host blocks. See [Pods restart with exit code 139](troubleshooting.md#pods-restart-with-exit-code-139-on-ubuntu-2604) |
+| None, with the pod `Pending` | The pod is not scheduled, or its image is not pulled. Read its conditions, its container state and the node pressure |
+
+A read that fails shows its category, such as `forbidden` or `timeout`, and the
+rest still report. In CI the message is masked like other test output, and one
+longer than 50,000 characters is cut at its end, after the pod state.
+
+#### Check that a passing run had no restarts
+
+A simulator can restart and still pass its tests. Each run records a
+`simulator_restarts` property for each simulator in its JUnit report, such as:
+
+```json
+{"deployment": "opc-plc-000000", "pods": 1, "restarts": 0, "terminatedReasons": "none", "unobserved": 0}
+```
+
+A run is clean when both properties show one pod, no restarts and no
+`unobserved` pod, which is a pod without a restart counter. Anything else is
+listed in the warnings summary after the tests, and does not fail the run. The
+property covers only the pods that exist when the simulator's tests end.
 
 ### Check the role assignment modes
 
