@@ -1770,7 +1770,9 @@ def test_string_map_values_are_never_coerced(tmp_path, value, problem):
     with pytest.raises(GuidedInputError) as rejected:
         contract.resolve(values_file=answers)
     assert str(rejected.value) == f"Input 'settings' has a value that {problem}"
-    assert rejected.value.private_message == f"Input 'settings' key 'named.key' has a value that {problem}"
+    assert rejected.value.private_message == (
+        f"Input 'settings' key 'named.key' has a value that {problem} See {answers}."
+    )
     quoted = _map_answers(tmp_path, '  settings:\n    "on": "on"\n    "v": "1.10"\n', name="quoted.yaml")
     assert contract.resolve(values_file=quoted).parameters["settings"] == {"on": "on", "v": "1.10"}
 
@@ -1793,10 +1795,11 @@ _UNPRINTABLE_KEY = "Input 'settings' keys must be printable text of 1 to 256 cha
 def test_string_map_keys_are_printable_text_and_never_named_when_invalid(tmp_path, entry, message):
     contract = _map_contract(tmp_path)
     text = f"  settings:\n{entry}" if entry else '  settings: "key=value"\n'
+    answers = _map_answers(tmp_path, text)
     with pytest.raises(GuidedInputError) as rejected:
-        contract.resolve(values_file=_map_answers(tmp_path, text))
+        contract.resolve(values_file=answers)
     assert str(rejected.value) == message
-    assert rejected.value.private_message is None
+    assert rejected.value.private_message == f"{message} See {answers}."
 
 
 def test_string_map_keys_accept_printable_text_beyond_ascii(tmp_path):

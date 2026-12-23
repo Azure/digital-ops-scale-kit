@@ -148,14 +148,14 @@ def _file_error(message: str, path: Path, code: str | None = None) -> GuidedInpu
 
 
 @contextmanager
-def naming_site_file(path: Path) -> Iterator[None]:
-    """Attach the absolute `path` to any refusal of a Site file, whichever reader raised it, in private detail only."""
+def naming_file(path: Path, *, subject: str) -> Iterator[None]:
+    """Attach the absolute `path` to any refusal of the file, whichever reader raised it, in private detail only."""
     try:
         yield
     except ContentError as error:
         detail = getattr(error, "private_message", None) or str(error)
         error.private_message = detail if str(path) in detail else f"{detail} See {path}."
-        error.diagnostic = diagnostic_from_error(error, subject="site", source=path)
+        error.diagnostic = diagnostic_from_error(error, subject=subject, source=path)
         raise
 
 
@@ -177,6 +177,16 @@ def _read_yaml(path: Path, *, label: str) -> Any:
         line = refused.diagnostic.line
         refused.private_message = f"{message} See {path}{f', line {line}' if line else ''}."
         raise refused from error
+
+
+def _read_operator_yaml(path: Path, *, label: str) -> Any:
+    try:
+        return _read_yaml(path, label=label)
+    except (ArtifactError, OSError) as error:
+        raise _file_error(
+            f"{label} could not be read. It must be a regular file, not a link or a directory, that you can open.", path,
+            "content.file-unreadable",
+        ) from error
 
 
 def _mapping(value: Any, label: str) -> dict[str, Any]:
@@ -895,6 +905,39 @@ class InputContract:
             replacements[name] = inputs[0].name if len(inputs) == 1 and self._supplied(inputs[0]) else None
         return replacements
 
+    def _read_answers(
+        self, path: Path, supplied: list[str], replacements: Mapping[str, str | None], manifest: str | None,
+    ) -> dict[str, Any]:
+        """Read an answer file and check each value against its input."""
+        fields = {field.name: field for field in self.fields}
+        document = _mapping(_read_operator_yaml(path, label="Input values file"), "Input values file")
+        _shape(
+            document,
+            allowed={"apiVersion", "kind", "values"},
+            required={"apiVersion", "kind", "values"},
+            label="Input values file",
+        )
+        if document["apiVersion"] != _VERSION:
+            raise GuidedInputError("Input values file has an unsupported apiVersion.")
+        if document["kind"] != "SiteInputValues":
+            raise GuidedInputError("Input values file kind must be SiteInputValues.")
+        values = _mapping(document["values"], "Input values")
+        for name, value in values.items():
+            if name not in fields:
+                raise _unknown_input(name, supplied, "Input values", replacements, manifest)
+            field = fields[name]
+            if field.resource is not None and field.resource.from_resource is not None:
+                raise GuidedInputError(
+                    f"Input '{name}' is derived from '{self._source_input(field).name}' "
+                    "and cannot be supplied."
+                )
+            if value is None and (
+                field.required or (field.resource is not None and field.when is None)
+            ):
+                continue
+            field.validate(value, f"Input '{name}'")
+        return values
+
     def bind(
         self, values_file: Path | None = None, inline: list[str] | None = None,
         renamed: Mapping[str, str] | None = None, manifest: str | None = None,
@@ -959,32 +1002,8 @@ class InputContract:
 
         file_values: dict[str, Any] = {}
         if values_file is not None:
-            document = _mapping(_read_yaml(values_file, label="Input values file"), "Input values file")
-            _shape(
-                document,
-                allowed={"apiVersion", "kind", "values"},
-                required={"apiVersion", "kind", "values"},
-                label="Input values file",
-            )
-            if document["apiVersion"] != _VERSION:
-                raise GuidedInputError("Input values file has an unsupported apiVersion.")
-            if document["kind"] != "SiteInputValues":
-                raise GuidedInputError("Input values file kind must be SiteInputValues.")
-            file_values = _mapping(document["values"], "Input values")
-            for name, value in file_values.items():
-                if name not in fields:
-                    raise _unknown_input(name, supplied, "Input values", replacements, manifest)
-                field = fields[name]
-                if field.resource is not None and field.resource.from_resource is not None:
-                    raise GuidedInputError(
-                        f"Input '{name}' is derived from '{self._source_input(field).name}' "
-                        "and cannot be supplied."
-                    )
-                if value is None and (
-                    field.required or (field.resource is not None and field.when is None)
-                ):
-                    continue
-                field.validate(value, f"Input '{name}'")
+            with naming_file(values_file, subject="inputs"):
+                file_values = self._read_answers(values_file, supplied, replacements, manifest)
 
         effective = {
             field.name: field.default for field in self.fields if field.has_default
@@ -1441,13 +1460,7 @@ def load_contract(
 
 def load_direct_site(path: Path) -> Site:
     """Read a bounded standalone Site, without access to configured inheritance."""
-    try:
-        data = _read_yaml(path, label="Site file")
-    except (ArtifactError, OSError) as error:
-        raise _file_error(
-            "Site file could not be read. It must be a regular file, not a link or a directory, that you can open.", path,
-            "content.file-unreadable",
-        ) from error
+    data = _read_operator_yaml(path, label="Site file")
     if not isinstance(data, dict):
         raise _file_error("Site file must be a mapping.", path, "content.invalid-type")
     _mapping(data, "Site file")

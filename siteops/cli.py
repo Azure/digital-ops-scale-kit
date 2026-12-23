@@ -81,7 +81,7 @@ from siteops.guided_inputs import (
     ResourceInputError,
     load_contract,
     load_direct_site,
-    naming_site_file,
+    naming_file,
     write_yaml_exclusive,
 )
 from siteops.manifest_selection import (
@@ -1148,14 +1148,14 @@ def _explicit_site(
             raise ExplicitSiteConflict(
                 "--site-file cannot be combined with --input-file or --input."
             )
-        site_file = site_file.absolute()
-        with naming_site_file(site_file):
+        with naming_file(site_file, subject="site"):
             _require_operator_file_path(site_file, args)
             site = load_direct_site(site_file)
         _require_site_match(requirement, site.name, site.labels)
         return site
     if input_file is not None:
-        _require_operator_file_path(input_file, args)
+        with naming_file(input_file, subject="inputs"):
+            _require_operator_file_path(input_file, args)
     contract = load_contract(
         manifest_path,
         binding=getattr(args, "package_binding", None),
@@ -1245,6 +1245,11 @@ def _site_for_file(site: Site) -> dict[str, Any]:
     if site.properties:
         document["properties"] = site.properties
     return document
+
+
+def _operator_file(value: str) -> Path:
+    """An operator's file by its full path, so each message and result names the same file from any folder."""
+    return Path(value).absolute()
 
 
 def _require_operator_file_path(path: Path, args: argparse.Namespace) -> None:
@@ -1365,7 +1370,8 @@ def cmd_inputs(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         resource_summary: dict[str, Any] | None = None
         if args.input_file or args.input_values or args.save_site or args.read_resources:
             if args.input_file is not None:
-                _require_operator_file_path(args.input_file, args)
+                with naming_file(args.input_file, subject="inputs"):
+                    _require_operator_file_path(args.input_file, args)
             if args.read_resources and not (args.input_file or args.input_values):
                 raise ResourceReadError(
                     "nothing-to-read", "Supply a declared resource ID before requesting a read."
@@ -2147,8 +2153,10 @@ def cmd_validate(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
     except (ValueError, OSError, yaml.YAMLError) as error:
         if json_output and not _diagnosed(error, reading_content=True):
             raise
+        # A Manifest that loaded is not the source of a later refusal, which names its own file or none.
         issue = diagnostic_from_error(
-            error, subject="site" if getattr(args, "site_file", None) else "manifest", source=manifest_path,
+            error, subject="site" if getattr(args, "site_file", None) else "manifest",
+            source=manifest_path if manifest is None else None,
         )
         if isinstance(error, ArtifactError):
             issue = ContentDiagnostic(error.code, _error_text(error), "workspace")
@@ -2957,7 +2965,7 @@ def _main() -> None:
         help="Write incomplete required answers and any resource ID that can derive them",
     )
     p_inputs.add_argument(
-        "--input-file", type=Path, action=_SingleValueOption, metavar="FILE",
+        "--input-file", type=_operator_file, action=_SingleValueOption, metavar="FILE",
         help="Typed answers to preview or save one Site (no file written without --save-site)",
     )
     p_inputs.add_argument(
@@ -3120,11 +3128,11 @@ def _main() -> None:
     _add_output_options(p_deploy, "Final result format. JSON requires --yes (default: plain).")
     for command in (p_plan, p_deploy, p_validate):
         command.add_argument(
-            "--site-file", type=Path, action=_SingleValueOption, metavar="FILE",
+            "--site-file", type=_operator_file, action=_SingleValueOption, metavar="FILE",
             help="Complete standalone Site file, used as the only Site instead of manifest targeting",
         )
         command.add_argument(
-            "--input-file", type=Path, action=_SingleValueOption, metavar="FILE",
+            "--input-file", type=_operator_file, action=_SingleValueOption, metavar="FILE",
             help="Typed answers for the selected manifest's input contract",
         )
         command.add_argument(
