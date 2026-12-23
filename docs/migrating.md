@@ -458,14 +458,74 @@ These need action only in uncommon cases.
   selected. Write repeated values with fewer YAML aliases, nest values in
   fewer levels, and remove any alias that refers back to the value that
   holds it.
-- `which no Site file can hold`: a Site that a Python caller builds now holds
-  only what a Site file can, mappings, lists, tuples, sets, strings,
-  numbers, booleans, null, dates and bytes, and validation, planning and
-  deployment refuse any other key or value with
-  [`content.invalid-type`](diagnostics.md#contentinvalid-type). A subclass of
-  one, such as `OrderedDict` or a string enum, is read as that type, so an
-  enum member gives its value. Convert a `frozenset`, a path, a time zone
-  other than a fixed offset, or another object before you pass the Site.
+- `is larger than 4 MiB`: so that one oversized file cannot use up memory, Site
+  Ops now reads at most 4 MiB of each YAML file that it parses, and refuses a
+  larger file before parsing it. This covers configured Sites, SiteTemplates
+  and overlays, YAML parameter files, Manifests and their includes, and
+  parameter composition contracts, with
+  [`content.yaml-too-large`](diagnostics.md#contentyaml-too-large) naming the
+  file. Split Site values into a SiteTemplate and overlays, parameter values
+  into several files, steps into included Manifests, and a composition contract
+  into several that `parameterCompositions` lists. `--site-file`, input
+  contracts and answer files keep their 128 KiB limit.
+- `nests more than 100 levels deep as written` or `nests deeper than 100 levels
+  as written`: so that a deeply nested file gets a clear message, Site Ops now
+  counts how deep each YAML file nests as written, before it builds any value,
+  and refuses more than 100 levels with
+  [`content.yaml-too-deep`](diagnostics.md#contentyaml-too-deep). Manifests,
+  includes and parameter composition contracts, which earlier releases read at
+  any depth until a Python traceback stopped them near 490 levels, now have
+  this limit. For configured Sites, SiteTemplates, overlays and YAML parameter
+  files, the count also includes a mapping written inline under a merge key
+  `<<`, which the merge then removes, so a file within the limit of 100 levels
+  once read can be refused. Move such a mapping to an anchor at a shallower
+  level and merge it through an alias, or write the value with fewer levels.
+- `repeats YAML aliases more than Site Ops reads`: so that a small file cannot
+  expand into millions of values, Site Ops now refuses a YAML file in which
+  aliases supply almost all of the values, by the rule of Go's yaml.v3: once
+  more than 100 values come from aliases and more than 1,000 are read in all,
+  aliases may supply at most 99 percent of them, a share that falls to 10
+  percent at 4,000,000 values, and refuses the rest with
+  [`content.yaml-too-many-aliases`](diagnostics.md#contentyaml-too-many-aliases).
+  A merge key `<<` counts when it merges an alias. `--site-file`, input
+  contracts and answer files keep their smaller limits instead of this rule.
+  Write repeated values out, or reuse fewer aliases.
+- `so the package would omit this Manifest`: so that you find a Manifest that
+  no command can read before your consumers do, building a package now refuses
+  a `.yaml` or `.yml` file that says `kind: Manifest` and that one of the limits
+  above stops. Bring it within the limits. Other files past a limit are packaged
+  as before.
+- `which no Site file can hold` or `A Site passed from Python is of type`:
+  this concerns only Python code that builds a Site and passes it to Site Ops.
+  Validation, planning and deployment now take a `siteops.models.Site` that
+  holds the plain types that reading a Site file gives, and refuse any other
+  type, a subclass such as `OrderedDict` or a string enum included, with
+  [`content.invalid-type`](diagnostics.md#contentinvalid-type). Pass plain
+  values, and check that each gives the text you deployed before. For example,
+  an enum member's `str()` and its `value` can differ. In place of a subclass
+  of `Site`, pass a `Site` that holds the same values.
+- `which a template writes into text` or `which a condition compares as text`:
+  so that text built from a Site, such as a resource name, stays the same from
+  one run to the next, Site Ops now refuses a YAML set (`!!set`), or a value
+  that holds one, inside other text or in a `when` comparison, with
+  [`content.site-set-in-text`](diagnostics.md#contentsite-set-in-text). Write
+  the setting as a list, or as the exact text, which also keeps a name that an
+  earlier deployment used.
+- `holds an integer with more than 4,300 digits`: so that Site Ops calls a
+  plan ready only when it can send the deployment, planning now refuses an
+  integer too long for Python to write in decimal where a deployment receives
+  it or text includes it, with
+  [`content.value-not-deployable`](diagnostics.md#contentvalue-not-deployable).
+  Write it as a string.
+- `holds a number that is not finite`: planning now refuses `.nan`, `.inf` and
+  `-.inf` where a deployment receives them, with the same code, since JSON has
+  no such number. Write a finite number or a string.
+- `Site file <file> must contain a mapping`: so that a mistyped overlay is not
+  silently ignored, a configured Site's file or overlay now holds settings or
+  nothing, which is an empty file, `null` or `[]`. Earlier releases also read
+  `false`, `0` and any other empty value as nothing. Empty the file, or write
+  the settings it should hold. A file passed with `--site-file` still holds a
+  complete Site.
 - `SITEOPS_ARC_PROXY_WAIT must be a whole number of seconds from 1 to 999999999.`:
   a value that `deploy` cannot use now stops the run before any change.
   This, `SITEOPS_ARC_PROXY_MAX_PORT_RETRIES` and
@@ -590,9 +650,9 @@ These need action only in uncommon cases.
   while that input has another value is refused with
   `Input '<name>' applies only when '<controller>' is <value>. Remove it, or set '<controller>' to <value>.`,
   where v1.0.0b7 printed
-  `Input '<name>' was supplied while its condition is inactive.` The code
-  stays [`inputs.invalid`](diagnostics.md#inputsinvalid). Match the code
-  rather than the text.
+  `Input '<name>' was supplied while its condition is inactive.` Redacted
+  output leaves out a value that is text. The diagnostic code does not change,
+  so match the code rather than the text.
 - `Did you mean one of:`, or a suggestion that is gone: Site Ops now
   suggests a name only when the typed one reads as a typing error in it, so
   that a suggestion is less likely to name another setting, input,
@@ -1277,7 +1337,7 @@ Find text from the message in the first column, then follow the link.
 | `Secret Sync needs` or `Duplicate step name 'check-secretsync-prerequisites'` | v1.0.0b8 | [Secret Sync prerequisites](#secret-sync-prerequisites) |
 | `AIO release 2512 is deprecated` or `AIO release 2602 is deprecated` | v1.0.0b8 | [AIO releases 2512 and 2602](#aio-releases-2512-and-2602) |
 | `Run the installer as your own user, without sudo.`, `with bash, not source.`, `not by dot-sourcing it or through Invoke-Expression.`, `A positional parameter cannot be found that accepts argument`, `Warning: new terminals run`, `CPython 3.14.7 could not be downloaded.` or `Cache paths need trusted ownership and access controls.` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
-| `The trusted-root snapshot must be JSON Lines`, `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `holds more than 100,000 values`, `nests more than 100 levels deep`, `contains itself`, `which no Site file can hold`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `The artifact proof names a runner class`, `Missing required input`, `applies only when`, `contains an unresolved or unsupported template`, `may have reached Azure`, `DeploymentQuotaExceeded`, `because it wrote more than 64 MiB to`, `Workspace pin not found`, `A field that a newer Site Ops engine added needs that engine.`, `Warning (<N> Sites):` or `Did you mean one of:` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
+| `The trusted-root snapshot must be JSON Lines`, `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `holds more than 100,000 values`, `nests more than 100 levels deep`, `contains itself`, `is larger than 4 MiB`, `as written`, `repeats YAML aliases more than Site Ops reads`, `so the package would omit this Manifest`, `which no Site file can hold`, `which a template writes into text`, `which a condition compares as text`, `holds an integer with more than`, `holds a number that is not finite`, `Site file <file> must contain a mapping`, `A Site passed from Python is of type`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `The artifact proof names a runner class`, `Missing required input`, `applies only when`, `contains an unresolved or unsupported template`, `may have reached Azure`, `DeploymentQuotaExceeded`, `because it wrote more than 64 MiB to`, `Workspace pin not found`, `A field that a newer Site Ops engine added needs that engine.`, `Warning (<N> Sites):` or `Did you mean one of:` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `This read did not start. It needs Azure CLI's TLS certificate verification` or `inputs.resource.tls-verification-disabled` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `This read did not start. It needs the active Azure CLI cloud's Resource Manager endpoint` or `inputs.resource.invalid-endpoint` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `inputs.resource.throttled` or `inputs.resource.server-error` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |

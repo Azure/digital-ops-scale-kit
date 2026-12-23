@@ -37,7 +37,7 @@ _JWT_PATTERN = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-
 # (`account.privatelink.blob.core.windows.net`) and replacing only the first
 # would redact the generic label and leave the account name. Extend this list
 # rather than widening the pattern, so an in-cluster host such as
-# `aio-broker.azure-iot-operations` stays readable.
+# `gateway.platform` stays readable.
 _AZURE_HOST_SUFFIXES = (
     "vault.azure.net",
     "vaultcore.azure.net",
@@ -107,8 +107,7 @@ def _replace_resource_id(match: re.Match[str]) -> str:
         return RESOURCE_GROUP_PLACEHOLDER if len(segments) > 2 else SUBSCRIPTION_PLACEHOLDER
 
     # The last `providers`, not the first. An extension resource id carries two,
-    # and the second names the type that actually failed. Every AIO install and
-    # upgrade failure has that shape.
+    # and the second names the type that actually failed.
     tail = segments[len(lowered) - 1 - lowered[::-1].index("providers") + 1 :]
     if not tail:
         return RESOURCE_ID_PLACEHOLDER

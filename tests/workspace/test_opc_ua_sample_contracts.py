@@ -12,41 +12,17 @@ regressed. Compiling resolves both, and it is what the deployment itself sends
 to ARM.
 """
 
-import json
-import subprocess
-import tempfile
-from pathlib import Path
+import shutil
 
 import pytest
 
-from tests.workspace.conftest import az_path
+from tests.workspace import arm_grants
+from tests.workspace.conftest import compiled_template
 
 SAMPLE_TEMPLATE = "samples/opc-ua-solution/template.bicep"
 
 DEVICE_TYPE = "Microsoft.DeviceRegistry/namespaces/devices"
 ASSET_TYPE = "Microsoft.DeviceRegistry/namespaces/assets"
-
-
-def _compile(template: Path) -> dict:
-    """Compile a Bicep template and return its ARM JSON.
-
-    Raises:
-        AssertionError: the compile failed, so nothing was validated.
-    """
-    with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / "template.json"
-        result = subprocess.run(
-            [az_path(), "bicep", "build", "--file", str(template), "--outfile", str(out)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        assert result.returncode == 0, (
-            f"`az bicep build` failed on {template.name}, so the contracts "
-            f"below validated nothing.\n{(result.stderr or '').strip()[:2000]}"
-        )
-        return json.loads(out.read_text(encoding="utf-8"))
 
 
 def _resources_of_type(arm: dict, resource_type: str) -> list[dict]:
@@ -62,9 +38,9 @@ def _resources_of_type(arm: dict, resource_type: str) -> list[dict]:
 
 
 @pytest.fixture(scope="module")
-def sample_arm(workspace: Path) -> dict:
-    """The compiled sample, built once for every contract in this module."""
-    return _compile(workspace / SAMPLE_TEMPLATE)
+def sample_arm() -> dict:
+    """The compiled sample, copied once for every contract in this module."""
+    return compiled_template(SAMPLE_TEMPLATE)
 
 
 @pytest.mark.parametrize(
@@ -144,7 +120,7 @@ def test_contract_reads_properties_rather_than_any_enabled_key(tmp_path):
         encoding="utf-8",
     )
 
-    arm = _compile(decoy)
+    arm = arm_grants.compile_tree(tmp_path, tmp_path / "compiled", shutil.which("az"))[decoy.name]
 
     devices = _resources_of_type(arm, DEVICE_TYPE)
     assert len(devices) == 1

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from siteops import artifacts, package_builder
+from siteops import artifacts, package_builder, yamlio
 from siteops import workspace_package as package
 from siteops.artifacts import (
     ArtifactError,
@@ -296,7 +296,7 @@ def test_producer_keeps_a_manifest_content_error(snapshot, tmp_path):
     public, private = str(error.value), error.value.private_message
     assert error.value.code == "content.unknown-field"
     assert public == (
-        "A workspace Manifest failed content validation with content.unknown-field. "
+        "Workspace content failed validation with content.unknown-field. "
         "Output without redaction names the file and the remedy."
     )
     assert private.startswith("Manifest 'manifests/storage/manifest.yaml' has unknown step")
@@ -937,6 +937,64 @@ def test_manifest_shaped_parameter_data_is_not_a_package_entry(snapshot, tmp_pat
     assert {entry.source_path for entry in inspection.metadata.templates} == {
         "templates/storage.template.json",
     }
+
+
+_EXTRA_STEP = "name: extra\nsteps:\n  - name: extra\n    template: templates/storage.template.json\n    scope: resourceGroup\n"
+
+
+@pytest.mark.parametrize("header", [
+    b"apiVersion: siteops/v1\nkind: Manifest\n", b"kind: Manifest  # note\r\n", b"\xef\xbb\xbfkind: Manifest\n",
+    b'"kind": "Manifest"\n', b"'kind' : 'Manifest'\n", b"---\n# note\nkind: Manifest\n",
+], ids=["plain", "comment", "utf-8-mark", "double-quoted", "single-quoted", "document-start"])
+@pytest.mark.parametrize("fill,reason,code", [
+    ("# " + "x" * 5000 + "\n", "is larger than 4,096 bytes", "content.yaml-too-large"),
+    ("description: " + "[" * 101 + "x" + "]" * 101 + "\n", "nests more than 100 levels deep as written",
+     "content.yaml-too-deep"),
+], ids=["large", "deep"])
+def test_a_file_past_a_limit_that_says_it_is_a_manifest_stops_the_package(
+    snapshot, tmp_path, monkeypatch, header, fill, reason, code,
+):
+    monkeypatch.setattr(yamlio, "MAX_BYTES", 4096)
+    manifest = snapshot / "workspace" / "custom" / "extra.yaml"
+    manifest.parent.mkdir()
+    manifest.write_bytes(header + (_EXTRA_STEP + fill).encode())
+    with pytest.raises(ArtifactError) as error:
+        _build(snapshot, tmp_path / "package.zip")
+    assert error.value.code == code
+    assert f"custom/extra.yaml {reason}, so the package would omit this Manifest." in str(error.value.private_message)
+    assert "custom" not in str(error.value)
+
+
+def test_an_oversized_document_that_shows_a_manifest_is_still_packaged(snapshot, tmp_path, monkeypatch):
+    monkeypatch.setattr(yamlio, "MAX_BYTES", 4096)
+    guide = snapshot / "workspace" / "guide.md"
+    guide.write_text("# Guide\n\n```yaml\nkind: Manifest\n```\n" + "x" * 5000 + "\n", encoding="utf-8")
+    built = _build(snapshot, tmp_path / "package.zip")
+    assert "workspace/guide.md" in {entry.path for entry in built.metadata.files}
+
+
+@pytest.mark.parametrize("content", [
+    "apiVersion: v1\nkind: ConfigMap\ndata:\n  kind: Manifest\n  blob: FILL\n",
+    b"\x89PNG\r\n\x1a\n\0\0\0\rIHDRFILL",
+    b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<< /Type /Catalog >>\nFILL",
+    '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><desc>FILL</desc></svg>',
+    "# Notes\n\n@name -- note\nFILL\n",
+    "values:\n  blob: FILL\n",
+    "- FILL\n",
+    b"\xff\xfeFILL",
+    "kind: ManifestList\nitems: FILL\n",
+    "kind: Manifest#example\nitems: FILL\n",
+    "# " + "x" * 4079 + "\nkind: ManifestList\nitems: FILL\n",
+    "apiVersion: v1\nkind: List\nitems: " + "[" * 120 + "x" + "]" * 120 + "\n",
+], ids=["kubernetes", "png", "pdf", "svg", "notes", "data", "list", "utf-16", "other-kind", "no-comment", "cut-by-the-limit", "deep"])
+def test_any_other_file_past_a_limit_is_still_packaged(snapshot, tmp_path, monkeypatch, content):
+    monkeypatch.setattr(yamlio, "MAX_BYTES", 4096)
+    collateral = snapshot / "workspace" / "data" / "collateral.yaml"
+    collateral.parent.mkdir(parents=True, exist_ok=True)
+    content = content if isinstance(content, bytes) else content.encode("utf-8")
+    collateral.write_bytes(content.replace(b"FILL", b"y" * 5000))
+    built = _build(snapshot, tmp_path / "package.zip")
+    assert "workspace/data/collateral.yaml" in {entry.path for entry in built.metadata.files}
 
 
 def test_mis_cased_workspace_configuration_is_rejected():

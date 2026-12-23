@@ -143,12 +143,21 @@ def parse_content_interface(document: Any, source: Path | None = None) -> Conten
         raise _invalid(f"it has unknown fields {_shown_fields(unknown)}", source)
     if document.get("apiVersion") != _API_VERSION or document.get("kind") != _KIND:
         raise _invalid(f"it must declare apiVersion {_API_VERSION} and kind {_KIND}", source)
-    features = _bounded_list(document, "features", MAX_FEATURES, source)
-    renamed = _bounded_list(document, "deprecatedSitePaths", MAX_RENAMED_PATHS, source)
+    entries = _bounded_list(document, "features", MAX_FEATURES, source)
+    renames = _bounded_list(document, "deprecatedSitePaths", MAX_RENAMED_PATHS, source)
+    features, listed = _parse_features(entries, source)
+    renamed, old_paths = _parse_renamed(renames, listed, source)
+    _refuse_nested_paths({**listed, **old_paths}, source)
+    return ContentInterface(features, renamed)
 
-    parsed_features: list[InterfaceFeature] = []
+
+def _parse_features(
+    entries: list[Any], source: Path | None,
+) -> tuple[tuple[InterfaceFeature, ...], dict[str, tuple[str, ...]]]:
+    """Return the features, and the segments of each Site path they list."""
+    parsed: list[InterfaceFeature] = []
     listed: dict[str, tuple[str, ...]] = {}
-    for entry in features:
+    for entry in entries:
         if not isinstance(entry, dict) or set(entry) != {"name", "sitePaths"}:
             raise _invalid("each feature must have exactly the fields name and sitePaths", source)
         name = entry["name"]
@@ -160,7 +169,7 @@ def parse_content_interface(document: Any, source: Path | None = None) -> Conten
                 "a feature name must be a content feature name with a dotted namespace, such as "
                 "example.widget-control/v1", source,
             )
-        if any(feature.name == name for feature in parsed_features):
+        if any(feature.name == name for feature in parsed):
             raise _invalid(f"feature {name} is declared more than once", source)
         paths = entry["sitePaths"]
         if not isinstance(paths, dict) or len(paths) > MAX_FEATURE_PATHS:
@@ -176,13 +185,19 @@ def parse_content_interface(document: Any, source: Path | None = None) -> Conten
                 raise _invalid(f"the neutral value of {path} must be a string, since labels are text", source)
             listed[path] = segments
             site_paths.append((path, neutral))
-        parsed_features.append(InterfaceFeature(name, tuple(site_paths)))
+        parsed.append(InterfaceFeature(name, tuple(site_paths)))
     if len(listed) > MAX_LISTED_PATHS:
         raise _invalid("it lists more than 256 Site paths", source)
+    return tuple(parsed), listed
 
-    parsed_renamed: list[RenamedSitePath] = []
+
+def _parse_renamed(
+    entries: list[Any], listed: dict[str, tuple[str, ...]], source: Path | None,
+) -> tuple[tuple[RenamedSitePath, ...], dict[str, tuple[str, ...]]]:
+    """Return the renames, and the segments of each old path. Each replacement is a path that `listed` holds."""
+    parsed: list[RenamedSitePath] = []
     old_paths: dict[str, tuple[str, ...]] = {}
-    for entry in renamed:
+    for entry in entries:
         if not isinstance(entry, dict) or set(entry) != {"path", "replacement"}:
             raise _invalid("each deprecated Site path must have exactly the fields path and replacement", source)
         path, replacement = entry["path"], entry["replacement"]
@@ -194,7 +209,7 @@ def parse_content_interface(document: Any, source: Path | None = None) -> Conten
             raise _invalid(f"the replacement of {path} must be a Site path that a feature lists", source)
         if path in old_paths:
             raise _invalid(f"{path} is deprecated more than once", source)
-        if any(item.replacement == replacement for item in parsed_renamed):
+        if any(item.replacement == replacement for item in parsed):
             raise _invalid(f"{replacement} replaces more than one deprecated Site path", source)
         if segments[0] != listed[replacement][0]:
             raise _invalid(f"{path} and its replacement must be in the same Site container", source)
@@ -208,13 +223,16 @@ def parse_content_interface(document: Any, source: Path | None = None) -> Conten
                 source=source,
             )
         old_paths[path] = segments
-        parsed_renamed.append(RenamedSitePath(path, replacement))
+        parsed.append(RenamedSitePath(path, replacement))
+    return tuple(parsed), old_paths
 
-    every_path = sorted({**listed, **old_paths}.values())
+
+def _refuse_nested_paths(paths: dict[str, tuple[str, ...]], source: Path | None) -> None:
+    """Refuse a path that contains another. Sorted by segments, a path comes right before the ones it contains."""
+    every_path = sorted(paths.values())
     for first, second in zip(every_path, every_path[1:]):
         if second[:len(first)] == first:
             raise _invalid(f"{'.'.join(first)} contains {'.'.join(second)}. Site paths must not nest", source)
-    return ContentInterface(tuple(parsed_features), tuple(parsed_renamed))
 
 
 def _bounded_list(document: dict[str, Any], key: str, limit: int, source: Path | None) -> list[Any]:

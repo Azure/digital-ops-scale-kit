@@ -46,6 +46,8 @@ _MAX_LENGTH = 256
 # letter (the HTTP in HTTPServer), a word, or one other character.
 _TOKEN = re.compile(r"[vV]\d+(?![A-Za-z])|\d+|[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[^A-Za-z\d]")
 _RIGID, _SWAP, _PUNCTUATION = "rigid", "swap", "punctuation"
+# The typed and declared characters read so far, and the edits charged to the words still open.
+_State = tuple[int, int, tuple[tuple[int, str, str], ...]]
 
 
 def _words(name: str) -> list[tuple[str, int]]:
@@ -108,8 +110,8 @@ def distance(typed: str, declared: str) -> int | None:
         return None
     owners = _words(declared)
     start = (0, 0, ())
-    seen = {start: 0}
-    queue = deque([(0, start)])
+    seen: dict[_State, int] = {start: 0}
+    queue: deque[tuple[int, _State]] = deque([(0, start)])
     while queue:
         cost, state = queue.popleft()
         if seen.get(state, cost) < cost:

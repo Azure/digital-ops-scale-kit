@@ -26,12 +26,14 @@ from siteops.compilation import (
 from siteops.diagnostics import (
     CAPABILITY_SUMMARIES,
     ContentDiagnostic,
+    ContentError,
     public_document,
     public_entry,
     render_diagnostics,
     resolve_member,
     with_warnings,
 )
+from siteops.models import exceeded_digit_limit
 
 STEP_OUTPUT_PATTERN = re.compile(
     r"\{\{\s*steps\.([a-zA-Z0-9_-]+)\.outputs\."
@@ -385,9 +387,23 @@ def classify_plan_value(
 
     Site expressions must already be resolved. The caller supplies only steps
     that execute before the operation being classified, so an unknown, current,
-    or later step is rejected through the same boundary.
+    or later step is rejected through the same boundary. So are an integer past
+    Python's digit limit and a number that is not finite, since the deployment
+    could not write either as JSON.
     """
     unavailable = unavailable_sources or {}
+    if type(value) is int:
+        limit = exceeded_digit_limit(value)
+        if limit is not None:
+            raise ContentError(
+                f"{_value_location(path)} holds an integer with more than {limit:,} digits, which deployment cannot "
+                "encode. Write it as a string.", code="content.value-not-deployable", subject="parameters",
+            )
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ContentError(
+            f"{_value_location(path)} holds a number that is not finite, which deployment cannot encode. Write a "
+            "finite number or a string.", code="content.value-not-deployable", subject="parameters",
+        )
     if value is None or isinstance(value, (bool, int, float)):
         return LiteralValue(value)
     if isinstance(value, str):
@@ -415,6 +431,14 @@ def classify_plan_value(
         entries: list[MappingEntry] = []
         for key, item in value.items():
             key_path = f"{path}.<key>" if path else "<key>"
+            # Classified first, since a refused key has no text for the path of its value.
+            classified_key = classify_plan_value(
+                key,
+                available_sources,
+                key_path,
+                unavailable_sources=unavailable,
+                current_source=current_source,
+            )
             value_path = (
                 f"{path}.{key}"
                 if path
@@ -422,13 +446,7 @@ def classify_plan_value(
             )
             entries.append(
                 MappingEntry(
-                    key=classify_plan_value(
-                        key,
-                        available_sources,
-                        key_path,
-                        unavailable_sources=unavailable,
-                        current_source=current_source,
-                    ),
+                    key=classified_key,
                     value=classify_plan_value(
                         item,
                         available_sources,
@@ -1608,7 +1626,8 @@ def _json_value(value: Any) -> Any:
 
     A renamed setting keeps any value YAML can hold, so a mapping key that is
     not text, such as a date, becomes its text, and a number that JSON cannot
-    hold, `.nan`, `.inf` or `-.inf`, becomes its YAML text. A mapping whose
+    hold, `.nan`, `.inf`, `-.inf` or an integer past Python's digit limit,
+    becomes its YAML text, hexadecimal for the integer. A mapping whose
     keys then read the same, such as `2` and `"2"`, becomes a list of key and
     value pairs, where JSON tells a number from text, so no entry is lost.
     """
@@ -1619,8 +1638,13 @@ def _json_value(value: Any) -> Any:
         return [[_json_scalar(key), _json_value(item)] for _, key, item in entries]
     if isinstance(value, (list, tuple)):
         return [_json_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        # JSON has no set, and a set's own order changes from run to run.
+        return sorted(map(_json_value, value), key=lambda item: json.dumps(item, ensure_ascii=False, default=str))
     if isinstance(value, float) and not math.isfinite(value):
         return ".nan" if math.isnan(value) else ".inf" if value > 0 else "-.inf"
+    if type(value) is int and exceeded_digit_limit(value) is not None:
+        return hex(value)
     return value
 
 

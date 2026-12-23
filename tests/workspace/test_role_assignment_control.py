@@ -50,7 +50,6 @@ from siteops.models import DeploymentStep, Manifest
 from siteops.orchestrator import Orchestrator
 from siteops.planning import (
     DeploymentOperation,
-    LiteralValue,
     PlanDisposition,
     PlanIntent,
     PlanStatus,
@@ -61,7 +60,7 @@ from tests.integration.helpers import roles
 from tests.workspace import arm_grants
 from tests.workspace.bicep_snapshot_helpers import _bicep, _snapshot, _snapshot_document
 from tests.workspace.conftest import WORKSPACE_PATH, az_path
-from tests.workspace.plan_helpers import _session
+from tests.workspace.plan_helpers import _parameters, _session
 from tests.workspace.role_assignment_helpers import (
     ALL,
     FEATURE,
@@ -208,7 +207,7 @@ EXPLICIT_NULL = "explicit null"
     (EXPLICIT_NULL, True, True), (False, EXPLICIT_NULL, False), (True, EXPLICIT_NULL, True),
 ])
 def test_an_explicit_null_reads_as_unset_on_the_vault(templates, new, old, skipped):
-    parameters = dict(VAULT)
+    parameters: dict[str, Any] = dict(VAULT)
     for name, value in (("skipSecretSyncKeyVaultRoleAssignments", new), ("skipRoleAssignments", old)):
         if value is not None:
             parameters[name] = None if value == EXPLICIT_NULL else value
@@ -286,14 +285,8 @@ def _run_templates(workspace: Path) -> set[str]:
     return {
         (workspace / step.template).resolve().relative_to(root).as_posix()
         for manifest in _manifests(workspace).values()
-        for step in manifest.steps if getattr(step, "template", None)
+        for step in manifest.steps if isinstance(step, DeploymentStep)
     }
-
-
-@pytest.fixture(scope="module")
-def compiled_workspace(tmp_path_factory) -> dict[str, dict]:
-    """Every workspace .bicep file compiled to ARM in one Bicep run, and every ARM template .json file."""
-    return arm_grants.compile_tree(WORKSPACE_PATH, tmp_path_factory.mktemp("compiled-workspace"), shutil.which("az"))
 
 
 @pytest.fixture(scope="module")
@@ -1034,6 +1027,11 @@ def test_the_migration_guide_says_when_the_renamed_vault_skip_needs_the_feature(
             assert "which overrides parameters.skipRoleAssignments" in diagnostic.private_detail
 
 
+def _plan_skips(plan, step: str) -> dict:
+    return {name: resolve_plan_value(value, {}) for name, value in _parameters(plan, step).items()
+            if name.startswith("skip")}
+
+
 def _planned_skips(workspace, tmp_path, monkeypatch, manifest: str, parameters: dict, *, secret_sync=False,
                    features=(FEATURE,)) -> dict:
     """Plan a manifest for a workspace Site with the given parameters, and return each step's skip values."""
@@ -1052,19 +1050,13 @@ def _planned_skips(workspace, tmp_path, monkeypatch, manifest: str, parameters: 
     selected.steps[:] = [step for step in selected.steps if isinstance(step, DeploymentStep)]
     result = orchestrator.build_plan(path, sites=[site], intent=PlanIntent.EXECUTABLE, manifest=selected)
     assert result.status is PlanStatus.PLANNED, result.diagnostics
-    found = {}
-    for operation in result.plan.targets[0].operations:
-        if operation.disposition is not PlanDisposition.EXECUTE or not isinstance(
-            operation.details, DeploymentOperation,
-        ):
-            continue
-        values = {
-            entry.key.value: resolve_plan_value(entry.value, {}) for entry in operation.details.parameters.entries
-            if isinstance(entry.key, LiteralValue) and entry.key.value.startswith("skip")
-        }
-        if values:
-            found[operation.identity.step] = values
-    return found
+    assert result.plan is not None
+    executed = [
+        operation.identity.step for operation in result.plan.targets[0].operations
+        if operation.disposition is PlanDisposition.EXECUTE and isinstance(operation.details, DeploymentOperation)
+    ]
+    found = {step: _plan_skips(result.plan, step) for step in executed}
+    return {step: values for step, values in found.items() if values}
 
 
 @pytest.mark.parametrize("manifest,parameters,secret_sync,features,expected", [
@@ -1170,11 +1162,7 @@ def test_a_vault_skip_from_any_tier_reaches_the_template_by_the_tier_order(vault
         assert skipped in " ".join(diagnostic.detail or "" for diagnostic in result.diagnostics)
         return
     assert result.status is PlanStatus.PLANNED, result.diagnostics
-    operation = next(item for item in result.plan.targets[0].operations if item.identity.step == "secretsync")
-    skips = {
-        entry.key.value: resolve_plan_value(entry.value, {}) for entry in operation.details.parameters.entries
-        if isinstance(entry.key, LiteralValue) and entry.key.value.startswith("skip")
-    }
+    skips = _plan_skips(result.plan, "secretsync")
     assert skips == {VAULT_SKIP: skipped}
     roles = _roles(templates, f"tiers-{case}", "templates/secretsync/enable-secretsync.bicep", {**VAULT, **skips})
     assert roles == ([] if skipped else sorted([SECRETS_USER, READER]))

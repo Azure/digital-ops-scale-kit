@@ -67,7 +67,7 @@ def _plan(workspace: Path, tmp_path: Path, manifest: str, monkeypatch, **selecti
 def _parameters(plan, step: str) -> dict:
     operation = next(op for op in plan.targets[0].operations if op.identity.step == step)
     assert operation.disposition is PlanDisposition.EXECUTE
-    assert isinstance(operation.details, DeploymentOperation)
+    assert isinstance(operation.details, DeploymentOperation) and operation.details.parameters is not None
     return {
         entry.key.value: entry.value for entry in operation.details.parameters.entries
         if isinstance(entry.key, LiteralValue)

@@ -3,15 +3,13 @@
 The guard decision runs offline through `az bicep snapshot`.
 """
 
-import json
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
 
-from tests.workspace.conftest import WORKSPACE_PATH, az_path
+from tests.workspace.conftest import WORKSPACE_PATH, compiled_template
 from tests.workspace.test_aio_upgrade_paths import _snapshot_document
 
 GUARD = Path("templates") / "secretsync" / "check-prerequisites.bicep"
@@ -88,27 +86,17 @@ def test_the_guard_runs_before_enablement_on_every_route(workspace):
     assert "fail(" not in resolve and "workloadIdentity" not in resolve
 
 
-def test_the_guard_only_reads_the_cluster(workspace):
-    result = subprocess.run(
-        [az_path(), "bicep", "build", "--file", str(workspace / GUARD), "--stdout"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    resources = json.loads(result.stdout)["resources"]
+def test_the_guard_only_reads_the_cluster():
+    resources = compiled_template(GUARD)["resources"]
     resources = list(resources.values()) if isinstance(resources, dict) else resources
     assert [(resource["type"], resource.get("existing")) for resource in resources] == [
         ("Microsoft.Kubernetes/connectedClusters", True),
     ]
 
 
-def test_enablement_rejects_an_empty_issuer(workspace):
-    result = subprocess.run(
-        [az_path(), "bicep", "build", "--file", str(workspace / "templates" / "secretsync" / "enable-secretsync.bicep"),
-         "--stdout"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["parameters"]["oidcIssuerUrl"]["minLength"] == 1
+def test_enablement_rejects_an_empty_issuer():
+    enablement = compiled_template("templates/secretsync/enable-secretsync.bicep")
+    assert enablement["parameters"]["oidcIssuerUrl"]["minLength"] == 1
 
 
 @pytest.fixture(scope="module")

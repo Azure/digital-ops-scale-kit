@@ -1770,7 +1770,9 @@ def test_string_map_values_are_never_coerced(tmp_path, value, problem):
     with pytest.raises(GuidedInputError) as rejected:
         contract.resolve(values_file=answers)
     assert str(rejected.value) == f"Input 'settings' has a value that {problem}"
-    assert rejected.value.private_message == f"Input 'settings' key 'named.key' has a value that {problem}"
+    assert rejected.value.private_message == (
+        f"Input 'settings' key 'named.key' has a value that {problem} See {answers}."
+    )
     quoted = _map_answers(tmp_path, '  settings:\n    "on": "on"\n    "v": "1.10"\n', name="quoted.yaml")
     assert contract.resolve(values_file=quoted).parameters["settings"] == {"on": "on", "v": "1.10"}
 
@@ -1793,10 +1795,11 @@ _UNPRINTABLE_KEY = "Input 'settings' keys must be printable text of 1 to 256 cha
 def test_string_map_keys_are_printable_text_and_never_named_when_invalid(tmp_path, entry, message):
     contract = _map_contract(tmp_path)
     text = f"  settings:\n{entry}" if entry else '  settings: "key=value"\n'
+    answers = _map_answers(tmp_path, text)
     with pytest.raises(GuidedInputError) as rejected:
-        contract.resolve(values_file=_map_answers(tmp_path, text))
+        contract.resolve(values_file=answers)
     assert str(rejected.value) == message
-    assert rejected.value.private_message is None
+    assert rejected.value.private_message == f"{message} See {answers}."
 
 
 def test_string_map_keys_accept_printable_text_beyond_ascii(tmp_path):
@@ -1942,13 +1945,39 @@ def test_inactive_string_map_rejects_explicit_answers_including_an_empty_map(tmp
         when={"input": "enabled", "equals": True},
     )
     assert "settings" not in contract.resolve().parameters
+    detail = "Input 'settings' applies only when 'enabled' is true. Remove it, or set 'enabled' to true."
     for number, text in enumerate(("  settings: {}\n", '  settings:\n    "k": "v"\n')):
-        with pytest.raises(GuidedInputError, match="Input 'settings' applies only when 'enabled' is true. Remove it, or set 'enabled' to true."):
-            contract.resolve(values_file=_map_answers(tmp_path, text, name=f"inactive-{number}.yaml"))
-    with pytest.raises(GuidedInputError, match="Input 'settings' applies only when 'enabled' is true. Remove it, or set 'enabled' to true."):
+        answers = _map_answers(tmp_path, text, name=f"inactive-{number}.yaml")
+        with pytest.raises(GuidedInputError) as refused:
+            contract.resolve(values_file=answers)
+        assert refused.value.private_message == f"{detail} See {answers}."
+        # An inline key replaces the same key of the file. The file stays named while it still gives another.
+        with pytest.raises(GuidedInputError) as refused:
+            contract.resolve(values_file=answers, inline=["settings=k=v"])
+        assert refused.value.private_message == detail
+        with pytest.raises(GuidedInputError) as refused:
+            contract.resolve(values_file=answers, inline=["settings=other=v"])
+        assert refused.value.private_message == (f"{detail} See {answers}." if number else detail)
+    with pytest.raises(GuidedInputError) as refused:
         contract.resolve(inline=["settings=k=v"])
+    assert refused.value.private_message == detail
     assert contract.resolve(inline=["enabled=true"]).parameters == {}
     assert contract.resolve(inline=["enabled=true", "settings=k=v"]).parameters == {"settings": {"k": "v"}}
+
+
+def test_an_inactive_answer_keeps_the_condition_value_out_of_public_text(tmp_path):
+    contract = _map_contract(
+        tmp_path,
+        _field("mode", "properties.mode", default="other"),
+        when={"input": "mode", "equals": "PRIVATE_CONDITION"},
+    )
+    with pytest.raises(GuidedInputError) as refused:
+        contract.resolve(inline=["settings=k=v"])
+    assert str(refused.value) == (
+        "Input 'settings' applies only for another value of 'mode'. Remove it, or change 'mode'."
+    )
+    assert "PRIVATE_CONDITION" in refused.value.private_message
+    assert refused.value.diagnostic.subject == "inputs"
 
 
 @pytest.mark.parametrize(("answers", "expected"), [

@@ -3101,6 +3101,7 @@ class TestParameterTemplateFallbacks:
         result = orchestrator._resolve_parameters_templates(
             "prefix-{{ site.parameters.missing }}-suffix",
             {},
+            "site",
         )
 
         assert result == "prefix-{{ site.parameters.missing }}-suffix"
@@ -3112,6 +3113,7 @@ class TestParameterTemplateFallbacks:
         result = orchestrator._resolve_properties_templates(
             "prefix-{{ site.properties.missing }}-suffix",
             {},
+            "site",
         )
 
         assert result == "prefix-{{ site.properties.missing }}-suffix"
@@ -3123,6 +3125,7 @@ class TestParameterTemplateFallbacks:
         result = orchestrator._resolve_properties_templates(
             "data={{ site.properties.config }}",
             {"config": {"key": "value"}},
+            "site",
         )
 
         assert 'data={"key": "value"}' == result

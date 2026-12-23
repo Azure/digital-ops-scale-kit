@@ -45,9 +45,13 @@ from siteops.compilation import (
     resolve_tool_from_path,
 )
 from siteops.content_interface import read_content_interface
-from siteops.diagnostics import ContentError
+from siteops.diagnostics import ContentError, yaml_limit_error
 from siteops.guided_inputs import GuidedInputError, contract_path, declares_string_map
-from siteops.models import DeploymentStep, Manifest, _parse_manifest_spec
+from siteops.models import (
+    DeploymentStep,
+    Manifest,
+    _parse_manifest_spec,
+)
 from siteops.runtime import RuntimePaths
 from siteops.workspace_compatibility import (
     CONTENT_INTERFACE_FEATURE,
@@ -170,12 +174,18 @@ def _content_failure(error: ContentError, workspace_path: Path) -> ArtifactError
         )
     code = error.diagnostic.code
     failure = ArtifactError(
-        f"A workspace Manifest failed content validation with {code}. "
+        f"Workspace content failed validation with {code}. "
         "Output without redaction names the file and the remedy.",
         code=code,
     )
     failure.private_message = detail
     return failure
+
+
+# A file that says it is a Manifest, written as people write it. Matching text needs no parse of a file past a limit.
+_SAYS_MANIFEST = re.compile(
+    rb"""^(?:\xef\xbb\xbf)?(["']?)kind\1[ \t]*:[ \t]+(["']?)Manifest\2(?:[ \t]+#[^\n]*)?[ \t]*\r?$""", re.MULTILINE,
+)
 
 
 def _discover_template_sources(root: Path, workspace: str) -> tuple[str, ...]:
@@ -216,17 +226,27 @@ def _discover_workspace(root: Path, workspace: str) -> tuple[tuple[str, ...], tu
             manifest_path = path.relative_to(workspace_path).as_posix()
             if manifest_path in manifests:
                 continue
+            with open_regular_file(path) as stream:
+                raw = stream.read(yamlio.MAX_BYTES + 1)
             try:
-                with open_regular_file(path) as stream:
-                    raw = stream.read(package.MAX_FILE_BYTES + 1)
-                if len(raw) > package.MAX_FILE_BYTES:
-                    raise ArtifactError("A package source file exceeds its byte limit.")
+                if len(raw) > yamlio.MAX_BYTES:
+                    raise yamlio.YamlStructureLimitError("YAML input is too large.", "bytes")
                 document = yamlio.load(raw.decode("utf-8"))
                 if not isinstance(document, dict):
                     continue
                 _parse_manifest_spec(document, path)
             except ArtifactError:
                 raise
+            except yamlio.YamlStructureLimitError as error:
+                # No command reads a file past a limit. A YAML file that says it is a Manifest stops the build, so
+                # that its author learns before a consumer does.
+                if path.suffix.lower() not in {".yaml", ".yml"} or _SAYS_MANIFEST.search(raw) is None:
+                    continue
+                raise yaml_limit_error(
+                    f"{manifest_path} {yamlio.limit_predicate(error)}, so the package would omit this Manifest. "
+                    "Bring it within the limit, or give it another `kind` if it is not a Site Ops Manifest.",
+                    error, subject="manifest", source=path,
+                ) from None
             except (ValueError, yaml.YAMLError):
                 continue
             try:

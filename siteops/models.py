@@ -17,6 +17,7 @@ Resources support K8s-style apiVersion/kind validation:
 import copy
 import hashlib
 import re
+import sys
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass
@@ -24,8 +25,10 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, TypeVar
 
+import yaml
+
 from siteops import name_matching, yamlio
-from siteops.diagnostics import ContentError, diagnostic_from_error, warn
+from siteops.diagnostics import ContentError, diagnostic_from_error, warn, yaml_limit_error
 from siteops.sanitize import is_redaction_enabled
 from siteops.workspace_compatibility import (
     FEATURE_NAME_GUIDANCE,
@@ -330,6 +333,73 @@ def validate_site_keys(data: dict, source: Path | str) -> None:
                     )
 
 
+SITE_TOO_LARGE = "content.site-too-large"
+
+
+
+def read_site_document(path: Path, label: str) -> Any:
+    """Read one Site or SiteTemplate file within the parser limits and return what it holds.
+
+    Returns:
+        The parsed document, or `None` when the file holds nothing.
+
+    Raises:
+        ContentError: `content.yaml-too-large`, `content.yaml-too-deep` or
+            `content.yaml-too-many-aliases`, naming the file by `label`, when
+            it is larger than 4 MiB, nests more than 100 levels as written, or
+            repeats YAML aliases past the parser's rule.
+            `content.duplicate-key` or `content.syntax-invalid` when it is not
+            well-formed UTF-8 YAML, with the line when the parser gives one.
+            `content.file-unreadable` when it cannot be opened, such as a folder.
+        FileNotFoundError: The file does not exist.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return yamlio.load(f)
+    except yamlio.YamlStructureLimitError as error:
+        message = yamlio.limit_sentence(label, error, "Split its values into a SiteTemplate and overlays.")
+        raise yaml_limit_error(message, error, subject="site", source=path) from None
+    except (yaml.YAMLError, UnicodeError) as error:
+        # The parser's own text names the file and line, except for a byte or character that YAML does not read.
+        placed = getattr(error, "problem_mark", None) is not None
+        raise ContentError(
+            str(error) if placed else f"{label} cannot be read: {error}",
+            diagnostic=diagnostic_from_error(error, subject="site", source=path),
+        ) from error
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise ContentError(
+            f"{label} cannot be read. It must be a file that you can open.",
+            code="content.file-unreadable", subject="site", source=path,
+        ) from error
+
+
+def require_site_mapping(data: Any, label: str, source: Path) -> dict[str, Any]:
+    """Return a Site file's document, refusing one that holds a list or a value rather than a mapping.
+
+    An empty file, `null` and `[]` set nothing, as in v1.0.0b7, and read as an empty mapping.
+    """
+    if data is None or data == []:
+        return {}
+    if not isinstance(data, dict):
+        raise ContentError(
+            f"Site file {label} must contain a mapping. Write its settings, or leave an overlay empty.",
+            code="content.invalid-type", subject="site", source=source,
+        )
+    return data
+
+
+def is_nested_site_file(data: dict[str, Any]) -> bool:
+    """Whether a Site document, one file or a merge of several, uses the nested shape.
+
+    A document carries `spec` or `metadata` only in that shape, since loading
+    refuses a Site that mixes the shapes, so an overlay that sets only one of
+    them is still read in it.
+    """
+    return "spec" in data or "metadata" in data
+
+
 def site_feature_label(source: Path | str) -> str:
     """Name a single Site document in a local message: its path, or the Site it describes."""
     return str(source) if isinstance(source, Path) else f"Site '{source}'"
@@ -359,19 +429,17 @@ def read_site_features(
     """
     if not isinstance(data, dict):
         return ()
-    # A file carries `spec` or `metadata` only in the nested shape, as `site_admission._containers` reads it.
-    nested = "spec" in data or "metadata" in data
-    container = data.get("spec") if nested else data
+    container = data.get("spec") if is_nested_site_file(data) else data
     if not isinstance(container, dict) or "requiredFeatures" not in container:
         return ()
     features = container["requiredFeatures"]
     problem = site_feature_problem(features)
     if problem is not None:
         if not isinstance(features, list):
-            detail = f"{label} sets requiredFeatures to {_value_kind(features)}. It takes a list of feature names."
+            detail = f"{label} sets requiredFeatures to {value_kind(features)}. It takes a list of feature names."
         elif problem == "lists an invalid feature name":
             invalid = next(item for item in features if not is_feature_name(item))
-            shown = repr(invalid) if isinstance(invalid, str) and len(invalid) <= 160 else _value_kind(invalid)
+            shown = repr(invalid) if isinstance(invalid, str) and len(invalid) <= 160 else value_kind(invalid)
             detail = f"{label} lists an invalid feature name, {shown}. {FEATURE_NAME_GUIDANCE}"
         elif problem == "lists a feature more than once":
             detail = f"{label} lists a feature more than once. Remove the repeated name."
@@ -390,7 +458,7 @@ def read_site_features(
     return tuple(features)
 
 
-def _value_kind(value: Any) -> str:
+def value_kind(value: Any) -> str:
     """Describe a YAML value's type in a message, without repeating the value."""
     if value is None:
         return "null"
@@ -1003,7 +1071,7 @@ def _validate_resource(data: dict[str, Any], expected_kind: str | list[str], pat
     # Normalize expected_kind to a list for consistent handling
     expected_kinds = [expected_kind] if isinstance(expected_kind, str) else list(expected_kind)
 
-    if api_version not in SUPPORTED_API_VERSIONS:
+    if not isinstance(api_version, str) or api_version not in SUPPORTED_API_VERSIONS:
         supported = ", ".join(sorted(SUPPORTED_API_VERSIONS))
         raise ContentError(
             f"Unsupported apiVersion '{api_version}' in {path}. Supported: {supported}",
@@ -1144,6 +1212,74 @@ def read_site_value(containers: dict[str, Any], segments: tuple[str, ...]) -> An
     return node
 
 
+def exceeded_digit_limit(value: int) -> int | None:
+    """Return Python's limit on the decimal digits of an integer when `value` passes it, or None.
+
+    Python then raises rather than write the integer in decimal, in text or
+    in JSON. A limit of 0, or a Python 3.10 patch release from before the
+    limit, has none. The conversion itself decides, and stops at the limit.
+    """
+    # No limit that Python accepts, 640 digits at the least, is shorter than 2,000 bits.
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if not limit or value.bit_length() < 2_000:
+        return None
+    try:
+        str(value)
+    except ValueError:
+        return limit
+    return None
+
+
+def _textless(value: Any) -> tuple[str, Any] | None:
+    """Find the first set or huge integer in a Site value, with its place below the value, such as `.box[0]`."""
+    if isinstance(value, set) or (type(value) is int and exceeded_digit_limit(value) is not None):
+        return "", value
+    if isinstance(value, dict):
+        # A key that is not text has no path form, so the place stops at the mapping, as it does for a key itself.
+        members = [pair for key, item in value.items()
+                   for pair in ((None, key), (f".{key}" if isinstance(key, str) else None, item))]
+    elif isinstance(value, (list, tuple)):
+        members = [(f"[{index}]", item) for index, item in enumerate(value)]
+    else:
+        return None
+    for step, item in members:
+        found = _textless(item)
+        if found is not None:
+            return ("" if step is None else step + found[0]), found[1]
+    return None
+
+
+def refuse_without_text(
+    site_name: str, setting: str, value: Any, *, use: str = "a template writes into text",
+    error_type: type[ContentError] = ContentError,
+) -> None:
+    """Refuse a Site value where its text form is read, when it is or holds, at any depth, a value with none.
+
+    A set iterates in no fixed order, and Python orders text members anew in
+    each run, so the text could differ between a plan and a deployment. An
+    integer past Python's digit limit cannot be written in decimal.
+
+    Raises:
+        ContentError: `content.site-set-in-text` or `content.value-not-deployable`, or
+            `error_type` with it, naming where the value sits in `setting`.
+    """
+    found = _textless(value)
+    if found is None:
+        return
+    place, item = found
+    if isinstance(item, set):
+        raise error_type(
+            f"Site '{site_name}' holds a set at {setting}{place}, which {use}. A set has no fixed order, so the text "
+            f"could change from one run to the next. Write it as a list, or write {setting} as the exact text.",
+            code="content.site-set-in-text", subject="site",
+        )
+    raise error_type(
+        f"Site '{site_name}' {setting}{place} holds an integer with more than {exceeded_digit_limit(item):,} digits, "
+        "which Site Ops cannot write as text. Write it as a string.",
+        code="content.value-not-deployable", subject="site",
+    )
+
+
 class _Collected:
     """A collection whose members' digests wait on the stack to be combined."""
 
@@ -1153,15 +1289,14 @@ class _Collected:
         self.kind, self.count, self.unordered, self.identity = kind, count, unordered, identity
 
 
-def value_digest(value: Any, *, ordered_sets: bool = False) -> bytes:
+def value_digest(value: Any) -> bytes:
     """Return a digest that two values share only when they are the same, built without recursion.
 
     Types count at every level. A mapping's keys count in their order, since
     labels resolve in order and a mapping embedded in text keeps it, and a
-    set's members count in no order unless `ordered_sets` is true, as when
-    keying a cache whose output formats sets in iteration order. A dataclass
-    reads as its fields in order, a path as its text, and any other value as
-    its type and `repr`.
+    set's members count in no order. A dataclass reads as its fields in
+    order, a path as its text, an integer in hexadecimal, which has no digit
+    limit, and any other value as its type and `repr`.
 
     Raises:
         ValueError: The value contains itself.
@@ -1174,7 +1309,7 @@ def value_digest(value: Any, *, ordered_sets: bool = False) -> bytes:
         if isinstance(node, _Collected):
             members = finished[len(finished) - node.count:]
             del finished[len(finished) - node.count:]
-            if node.unordered and not ordered_sets:
+            if node.unordered:
                 members.sort()
             opened.discard(node.identity)
             finished.append(_digest(b"C", node.kind, node.count.to_bytes(8, "big") + b"".join(members)))
@@ -1187,7 +1322,7 @@ def value_digest(value: Any, *, ordered_sets: bool = False) -> bytes:
         elif isinstance(node, (list, tuple, set, frozenset)):
             parts = list(node)
         else:
-            text = str(node) if isinstance(node, Path) else repr(node)
+            text = str(node) if isinstance(node, Path) else f"{node:#x}" if type(node) is int else repr(node)
             finished.append(_digest(b"L", kind, text.encode("utf-8", "surrogatepass")))
             continue
         if id(node) in opened:
@@ -1325,8 +1460,7 @@ class Site:
         # Imported here, since admission reads this module's Site model.
         from siteops.site_admission import bounded_site_value
 
-        with open(path, "r", encoding="utf-8") as f:
-            data = yamlio.load(f)
+        data = require_site_mapping(read_site_document(path, str(path)), str(path), path)
 
         if not data:
             raise ValueError(f"Empty or invalid YAML file: {path}")
@@ -1342,27 +1476,18 @@ class Site:
         *,
         source: Path | str,
         default_name: str,
-        layers: tuple["SiteLayer", ...] | None = None,
     ) -> "Site":
         """Build a site from already-parsed data in either shape.
 
-        The single parse for both entry points. `from_file` reads one file and
-        calls this. The orchestrator merges a file with its inherit chain and
-        any overlay, then calls this. One implementation is what stops the two
-        paths drifting, since a rule added to one of two copies holds for only
-        one of them.
-
-        Does not validate `apiVersion` and `kind`. Both callers do that before
-        calling, against the source they want named in that error.
+        The data is copied under the Site value limits first, so the Site
+        shares nothing with the caller, and is the Site's one layer. Does not
+        validate `apiVersion` and `kind`. `from_file` does that before it
+        calls this, against the source it wants named in that error.
 
         Args:
-            data: Site data, either the flat shape or the K8s envelope, after
-                any inherit and overlay merge.
+            data: Site data, either the flat shape or the K8s envelope.
             source: Path or label naming the file to report in an error.
             default_name: Name to use when neither shape supplies one.
-            layers: Each file the data merged, in merge order. Without them,
-                the data is the Site's one layer, and is copied under the Site
-                value limits first, since no loader has read it.
 
         Returns:
             Site instance.
@@ -1372,16 +1497,37 @@ class Site:
                 an open container is not a mapping, or `requiredFeatures` is
                 malformed or needs a later engine.
             ContentError: `content.site-too-large` or `content.invalid-type`,
-                when `data` without `layers` is past the Site value limits or
-                holds a type that no Site file can hold.
+                when `data` is past the Site value limits or holds a type that
+                no Site file can hold.
         """
-        if layers is None:
-            # Imported here, since admission reads this module's Site model.
-            from siteops.site_admission import bounded_site_value
+        # Imported here, since admission reads this module's Site model.
+        from siteops.site_admission import bounded_site_value
 
-            data = bounded_site_value(
-                data, site_feature_label(source), source if isinstance(source, Path) else None,
-            )
+        path = source if isinstance(source, Path) else None
+        data = bounded_site_value(data, site_feature_label(source), path)
+        site = cls._from_layers(data, source=source, default_name=default_name, layers=())
+        origin = str(source) if path is not None else f"Site '{site.name}'"
+        site._layers = (SiteLayer(origin, copy.deepcopy(data), site.required_features, path),)
+        return site
+
+    @classmethod
+    def _from_layers(
+        cls,
+        data: dict[str, Any],
+        *,
+        source: Path | str,
+        default_name: str,
+        layers: tuple["SiteLayer", ...],
+    ) -> "Site":
+        """Build a site from data that loading has read under the Site value limits and owns.
+
+        The single parse for both entry points, `from_data` and the
+        orchestrator, which merges a file with its inherit chain and any
+        overlay. One implementation is what stops the two paths drifting,
+        since a rule added to one of two copies holds for only one of them.
+        The Site keeps `data` and `layers`, each file the data merged in merge
+        order, without a copy.
+        """
         features = read_site_features(
             data, site_feature_label(source), source=source if isinstance(source, Path) else None,
         )
@@ -1402,11 +1548,6 @@ class Site:
 
         validate_site_required(spec, source)
 
-        if layers is None:
-            origin = str(source) if isinstance(source, Path) else f"Site '{name}'"
-            layers = (SiteLayer(
-                origin, copy.deepcopy(data), features, source if isinstance(source, Path) else None,
-            ),)
         # `None` reaching any of these is normalized by `__post_init__`, which
         # holds them to the types this class declares.
         return cls(
@@ -1418,7 +1559,7 @@ class Site:
             properties=spec.get("properties"),
             parameters=spec.get("parameters"),
             required_features=features,
-            _layers=tuple(layers),
+            _layers=layers,
         )
 
     @property
@@ -1466,7 +1607,7 @@ def without_site_features(data: Any) -> Any:
     """Return a Site document without the `requiredFeatures` its shape reads, leaving the input unchanged."""
     if not isinstance(data, dict):
         return data
-    if "spec" in data or "metadata" in data:
+    if is_nested_site_file(data):
         spec = data.get("spec")
         if isinstance(spec, dict) and "requiredFeatures" in spec:
             return {**data, "spec": {key: value for key, value in spec.items() if key != "requiredFeatures"}}
@@ -1640,7 +1781,7 @@ class WaitStep:
           type: wait
           condition:
             type: arm-tag
-            resourceId: "/subscriptions/{{ site.subscription }}/resourceGroups/{{ site.resourceGroup }}/providers/Microsoft.HybridCompute/machines/{{ site.parameters.aksee.machineName }}"
+            resourceId: "/subscriptions/{{ site.subscription }}/resourceGroups/{{ site.resourceGroup }}/providers/Microsoft.HybridCompute/machines/{{ site.parameters.host.machineName }}"
             tagKey: "siteops.bootstrap.state"
             expectedValue: "succeeded"
             failurePattern: "failed-*"
@@ -1772,15 +1913,15 @@ class Manifest:
             ```yaml
             apiVersion: siteops/v1
             kind: Manifest
-            name: iot-operations
-            description: Deploy Azure IoT Operations
+            name: platform
+            description: Deploy the platform services
             parallel: 2  # Max 2 sites concurrently
 
             sites:
               - dev-eastus
 
             steps:
-              - name: aio-enablement
+              - name: enablement
                 template: templates/enablement.bicep
                 scope: subscription
                 parameters:
@@ -1918,7 +2059,10 @@ class Manifest:
         result = result.replace("{{ site.subscription }}", site.subscription)
 
         for key, value in site.labels.items():
-            result = result.replace(f"{{{{ site.labels.{key} }}}}", value)
+            reference = f"{{{{ site.labels.{key} }}}}"
+            if reference in result:
+                refuse_without_text(site.name, f"labels.{key}", value, error_type=ParameterSelectionError)
+                result = result.replace(reference, value)
 
         for match in SITE_PROPERTIES_PATTERN.finditer(result):
             prop_path = match.group(1)
@@ -1944,6 +2088,7 @@ class Manifest:
                         f"path: {item_path!r} and forEach: "
                         f"'{{{{ site.properties.{prop_path} }}}}'."
                     )
+                refuse_without_text(site.name, f"properties.{prop_path}", value, error_type=ParameterSelectionError)
                 result = result.replace(match.group(0), str(value))
 
         return result
@@ -2032,8 +2177,12 @@ def _read_manifest_spec(
     """
     if input_path_guard is not None:
         path = input_path_guard(path)
-    with open(path, "r", encoding="utf-8") as f:
-        data = yamlio.load(f)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = yamlio.load(f)
+    except yamlio.YamlStructureLimitError as error:
+        message = yamlio.limit_sentence(str(path), error, "Split its steps into included files.")
+        raise yaml_limit_error(message, error, subject="manifest", source=path) from None
 
     if isinstance(data, dict):
         _refuse_unsupported_declared_features(data, path)

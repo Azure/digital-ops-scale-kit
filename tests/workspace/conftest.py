@@ -5,12 +5,16 @@ parameters, sites, templates) is internally consistent. They use the real
 workspaces/iot-operations/ directory, not synthetic fixtures.
 """
 
+import copy
+import functools
 import shutil
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from siteops.orchestrator import Orchestrator
+from tests.workspace import arm_grants
 
 WORKSPACE_PATH = Path(__file__).parent.parent.parent / "workspaces" / "iot-operations"
 
@@ -33,6 +37,27 @@ def az_path() -> str:
         "cannot run without it."
     )
     return path
+
+
+@functools.cache
+def _compiled_once() -> dict[str, dict]:
+    with tempfile.TemporaryDirectory() as folder:
+        return arm_grants.compile_tree(WORKSPACE_PATH, Path(folder) / "compiled", shutil.which("az"))
+
+
+def compiled_template(relative: str | Path) -> dict:
+    """The ARM that a workspace template compiles to, as a copy that the caller may change.
+
+    Each test process compiles the whole workspace once, in one Bicep run,
+    since a run for one template costs about as much as a run for all.
+    """
+    return copy.deepcopy(_compiled_once()[Path(relative).as_posix()])
+
+
+@pytest.fixture(scope="module")
+def compiled_workspace() -> dict[str, dict]:
+    """Every workspace .bicep file compiled to ARM, and every ARM template .json file, by path."""
+    return copy.deepcopy(_compiled_once())
 
 
 @pytest.fixture(scope="module")

@@ -24,7 +24,7 @@ from siteops.runtime import RuntimePathError, RuntimePaths, prepare_root
 from siteops.user_agent import azure_cli_environment
 
 DEFAULT_COMPILATION_TIMEOUT_SECONDS = 300
-# The connectedk8s and azure-iot-ops extensions require this Azure CLI core version too.
+# The connectedk8s extension requires this Azure CLI core version too.
 MINIMUM_AZURE_CLI_VERSION = "2.70.0"
 _NO_CONFIGURATION_DIGEST = "none"
 _ARM_JSON_COMPILER_FINGERPRINT = "arm-json"

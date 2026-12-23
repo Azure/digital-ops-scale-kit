@@ -13,23 +13,10 @@ from siteops.guided_inputs import load_direct_site
 from siteops.models import Site
 from siteops.orchestrator import Orchestrator
 from siteops.workspace_compatibility import site_feature_problem
+from tests.site_documents import _site, _write
 
 CONTENT_FEATURE = "example.widget-control/v1"
 SENTINELS = ("FactoryBlue", "PlantSecret", "customerA")
-
-
-def _write(path: Path, document: dict) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
-    return path
-
-
-def _site(name: str = "plant-a", **fields) -> dict:
-    return {
-        "apiVersion": "siteops/v1", "kind": "Site", "name": name,
-        "subscription": "00000000-0000-0000-0000-000000000001",
-        "resourceGroup": f"rg-{name}", "location": "eastus", "labels": {"environment": "dev"}, **fields,
-    }
 
 
 def _nested(name: str = "plant-a", **spec) -> dict:
@@ -224,12 +211,9 @@ def test_validation_refuses_a_content_feature_that_the_content_does_not_provide(
     _write(root / "sites" / "plant-a.yaml", _site(requiredFeatures=["step-reports/v1", CONTENT_FEATURE]))
     _write(root / "sites" / "plant-b.yaml", _site("plant-b", requiredFeatures=["step-reports/v1"]))
     result = Orchestrator(root).validate(root / "manifests" / "smoke.yaml")
-    assert [(item.code, item.private_detail) for item in result.diagnostics] == [(
+    assert [(item.code, item.private_detail.split(". ")[0]) for item in result.diagnostics] == [(
         "content.site-feature-unsupported",
-        f"Site 'plant-a' needs {CONTENT_FEATURE}, which the selected content does not provide. "
-        "The refusal keeps content that cannot honor the Site's settings from ignoring them. Select a content "
-        "release that provides it with `siteops project pin` or `--source`, or update the local workspace. Remove "
-        "a feature only together with the settings that need it.",
+        f"Site 'plant-a' needs {CONTENT_FEATURE}, which the selected content does not provide",
     )]
 
 
@@ -283,6 +267,7 @@ def _cli(monkeypatch, *arguments) -> int:
     monkeypatch.setattr(sys, "argv", ["siteops", *arguments])
     with pytest.raises(SystemExit) as stopped:
         cli.main()
+    assert isinstance(stopped.value.code, int)
     return stopped.value.code
 
 

@@ -33,7 +33,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import FrameType
-from typing import Any, Callable
+from typing import Any, Callable, Literal, cast, overload
 
 import yaml
 
@@ -81,6 +81,7 @@ from siteops.guided_inputs import (
     ResourceInputError,
     load_contract,
     load_direct_site,
+    naming_file,
     write_yaml_exclusive,
 )
 from siteops.manifest_selection import (
@@ -101,6 +102,7 @@ from siteops.models import (
 )
 from siteops.orchestrator import Orchestrator
 from siteops.planning import (
+    DeploymentPlan,
     DiagnosticSeverity,
     PlanBuildResult,
     PlanDiagnostic,
@@ -211,8 +213,11 @@ class _PlanWarnings(logging.Handler):
 
     def lines(self) -> tuple[tuple[str, int], ...]:
         """Return each distinct warning once, in the order first logged, with the number of Sites it names."""
-        with self.lock:
+        self.acquire()
+        try:
             records = list(self.records)
+        finally:
+            self.release()
         self.shown = len(records)
         sites: dict[str, set[str]] = {}
         for record in records:
@@ -331,6 +336,10 @@ def _missing_manifest_path(manifest: str | Path, workspace: Path | None) -> Mani
     return error
 
 
+@overload
+def _command_manifest(args: argparse.Namespace, *, report_errors: Literal[False]) -> Path: ...
+@overload
+def _command_manifest(args: argparse.Namespace, *, report_errors: bool = True) -> Path | None: ...
 def _command_manifest(args: argparse.Namespace, *, report_errors: bool = True) -> Path | None:
     try:
         binding = getattr(args, "package_binding", None)
@@ -1139,12 +1148,14 @@ def _explicit_site(
             raise ExplicitSiteConflict(
                 "--site-file cannot be combined with --input-file or --input."
             )
-        _require_operator_file_path(site_file, args)
-        site = load_direct_site(site_file)
+        with naming_file(site_file, subject="site"):
+            _require_operator_file_path(site_file, args)
+            site = load_direct_site(site_file)
         _require_site_match(requirement, site.name, site.labels)
         return site
     if input_file is not None:
-        _require_operator_file_path(input_file, args)
+        with naming_file(input_file, subject="inputs"):
+            _require_operator_file_path(input_file, args)
     contract = load_contract(
         manifest_path,
         binding=getattr(args, "package_binding", None),
@@ -1234,6 +1245,11 @@ def _site_for_file(site: Site) -> dict[str, Any]:
     if site.properties:
         document["properties"] = site.properties
     return document
+
+
+def _operator_file(value: str) -> Path:
+    """An operator's file by its full path, so each message and result names the same file from any folder."""
+    return Path(value).absolute()
 
 
 def _require_operator_file_path(path: Path, args: argparse.Namespace) -> None:
@@ -1354,7 +1370,8 @@ def cmd_inputs(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         resource_summary: dict[str, Any] | None = None
         if args.input_file or args.input_values or args.save_site or args.read_resources:
             if args.input_file is not None:
-                _require_operator_file_path(args.input_file, args)
+                with naming_file(args.input_file, subject="inputs"):
+                    _require_operator_file_path(args.input_file, args)
             if args.read_resources and not (args.input_file or args.input_values):
                 raise ResourceReadError(
                     "nothing-to-read", "Supply a declared resource ID before requesting a read."
@@ -1957,7 +1974,7 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         _progress(args)(ProgressEvent(
             kind=ProgressEventKind.PHASE_STARTED, phase=ProgressPhase.PREPARATION,
         ))
-        site_options = {"sites": [explicit_site]} if explicit_site is not None else {}
+        site_options: dict[str, Any] = {"sites": [explicit_site]} if explicit_site is not None else {}
         with _plan_warnings(confirming and not is_redaction_enabled()) as warnings:
             with _preparation_heartbeat(args):
                 prepared = orchestrator.build_plan(
@@ -1970,7 +1987,9 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
             if not prepared.executable:
                 raise PlanNotExecutableError(prepared)
             orchestrator.check_execution(prepared)
-            confirming = confirming and bool(prepared.plan.targets)
+            # An executable result always holds a plan.
+            targets = cast(DeploymentPlan, prepared.plan).targets
+            confirming = confirming and bool(targets)
             if confirming:
                 _require_interactive_deployment(args)
                 rendered = render_plain_plan(
@@ -1985,7 +2004,7 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
                 return 130
         else:
             print(
-                _prepared_sites_line(args, len(prepared.plan.targets), explicit=explicit_site is not None),
+                _prepared_sites_line(args, len(targets), explicit=explicit_site is not None),
                 file=sys.stderr,
             )
         revalidate = getattr(args, "revalidate_content", None)
@@ -2134,8 +2153,10 @@ def cmd_validate(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
     except (ValueError, OSError, yaml.YAMLError) as error:
         if json_output and not _diagnosed(error, reading_content=True):
             raise
+        # A Manifest that loaded is not the source of a later refusal, which names its own file or none.
         issue = diagnostic_from_error(
-            error, subject="site" if getattr(args, "site_file", None) else "manifest", source=manifest_path,
+            error, subject="site" if getattr(args, "site_file", None) else "manifest",
+            source=manifest_path if manifest is None else None,
         )
         if isinstance(error, ArtifactError):
             issue = ContentDiagnostic(error.code, _error_text(error), "workspace")
@@ -2209,7 +2230,7 @@ def _redact_sensitive(value: Any, key: Any = None) -> Any:
     Display-only redaction for all `siteops sites` output formats.
     A value is redacted when its own key matches `_is_sensitive_key`, except
     booleans: a sensitive-looking key with a bool value is a toggle, not a
-    secret (e.g. `enableSecretSync: false`), so it is left as-is. The whole
+    secret (e.g. `rotateSecrets: false`), so it is left as-is. The whole
     subtree under a sensitive key is replaced so a nested credential object is
     fully masked. The real value is never mutated.
 
@@ -2703,16 +2724,17 @@ _ROOT_EPILOG = """
 Global options such as -w, --project and --approved-source go before the command.
 
 Examples:
-  # Enroll the official content source once, then deploy AIO to one Arc cluster.
+  # Enroll the official content source once, then browse the manifests in a release.
   siteops source enroll official
-  siteops deploy aio-install --source "official@<release>" --input "cluster=<Arc-cluster-resource-ID>"
-  # Inspect the typed inputs a manifest accepts.
-  siteops inputs aio-install --source "official@<release>"
+  siteops browse --source "official@<release>"
+  # Inspect the typed inputs a manifest accepts, then deploy it to one Site.
+  siteops inputs <manifest> --source "official@<release>"
+  siteops deploy <manifest> --source "official@<release>" --input "<name>=<value>"
   # Pin a release in an operator project, then plan for selected Sites.
   siteops --approved-source official project pin ./factory --release <release>
-  siteops --approved-source official --project ./factory plan aio-install -l name=plant-two,name=plant-three
+  siteops --approved-source official --project ./factory plan <manifest> -l name=plant-two,name=plant-three
   # Author content in a local checkout.
-  siteops -w workspaces/iot-operations plan aio-install --input "cluster=<Arc-cluster-resource-ID>"
+  siteops -w ./workspace plan <manifest> --input "<name>=<value>"
 
 Environment:
   SITEOPS_REDACT_OUTPUT     1 withholds private details from output, 0 shows them.
@@ -2943,7 +2965,7 @@ def _main() -> None:
         help="Write incomplete required answers and any resource ID that can derive them",
     )
     p_inputs.add_argument(
-        "--input-file", type=Path, action=_SingleValueOption, metavar="FILE",
+        "--input-file", type=_operator_file, action=_SingleValueOption, metavar="FILE",
         help="Typed answers to preview or save one Site (no file written without --save-site)",
     )
     p_inputs.add_argument(
@@ -3106,11 +3128,11 @@ def _main() -> None:
     _add_output_options(p_deploy, "Final result format. JSON requires --yes (default: plain).")
     for command in (p_plan, p_deploy, p_validate):
         command.add_argument(
-            "--site-file", type=Path, action=_SingleValueOption, metavar="FILE",
+            "--site-file", type=_operator_file, action=_SingleValueOption, metavar="FILE",
             help="Complete standalone Site file, used as the only Site instead of manifest targeting",
         )
         command.add_argument(
-            "--input-file", type=Path, action=_SingleValueOption, metavar="FILE",
+            "--input-file", type=_operator_file, action=_SingleValueOption, metavar="FILE",
             help="Typed answers for the selected manifest's input contract",
         )
         command.add_argument(

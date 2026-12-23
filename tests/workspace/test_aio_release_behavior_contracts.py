@@ -22,7 +22,7 @@ from siteops.planning import (
 )
 from tests.actions_expressions import parse
 from tests.test_orchestrator_planning import _arm_template, _RecordingToolRunner
-from tests.workspace.conftest import az_path
+from tests.workspace.conftest import compiled_template
 
 
 def _read(workspace: Path, relative_path: str) -> str:
@@ -88,13 +88,8 @@ def _resources(template):
     "templates/aio/instance.bicep",
     "templates/aio/upgrade/deploy-release-resources.bicep",
 ], ids=["install", "upgrade"])
-def connector_arm(request, workspace):
-    result = subprocess.run(
-        [az_path(), "bicep", "build", "--file", str(workspace / request.param), "--stdout"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)
+def connector_arm(request):
+    return compiled_template(request.param)
 
 
 @pytest.mark.parametrize(("features", "configured", "expected"), [

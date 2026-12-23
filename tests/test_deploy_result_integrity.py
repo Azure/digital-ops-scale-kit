@@ -1133,15 +1133,15 @@ class TestOnePropertyPathGrammar:
     @pytest.mark.parametrize(("content", "refusal"), [
         ("tier: base\nloop: &loop\n  - *loop\n", "it refers to itself through a YAML alias."),
         ("tier: base\nshared: &shared {zone: z1}\ncopy: *shared\nagain: *shared\n", None),
-        ("tier: base\ndeep: " + "[" * 101 + "]" * 101 + "\n", "it nests deeper than 100 levels."),
-        ("tier: base\ndeep: " + "[" * 2000 + "]" * 2000 + "\n", "it nests deeper than 100 levels."),
+        ("tier: base\ndeep: " + "[" * 101 + "]" * 101 + "\n", "it nests deeper than 100 levels as written."),
+        ("tier: base\ndeep: " + "[" * 2000 + "]" * 2000 + "\n", "it nests deeper than 100 levels as written."),
         ("tier: base\n" + "".join(
             f"l{level}: &l{level} [{', '.join([f'*l{level - 1}'] * 10) if level else ', '.join(['x'] * 10)}]\n"
             for level in range(7)
-        ), "it holds more than 1,000,000 values once YAML aliases are expanded."),
+        ), "it repeats YAML aliases more than Site Ops reads."),
         (_alias_chain(100), None),
         (_alias_chain(101), "it nests deeper than 100 levels."),
-        (_alias_chain(1001), "it nests deeper than 100 levels."),
+        (_alias_chain(1001), "it repeats YAML aliases more than Site Ops reads."),
     ], ids=["cycle", "shared", "deep", "deeper-than-the-reader", "expanded", "alias-chain-at-limit",
             "alias-chain-over-limit", "alias-chain-far-over-limit"])
     def test_validation_without_targets_bounds_parameter_file_data(self, tmp_workspace, capsys, level, content, refusal):
@@ -1164,7 +1164,7 @@ class TestOnePropertyPathGrammar:
     @pytest.mark.parametrize(("content", "refusal"), [
         ("tier: base\nloop: &loop\n  - *loop\n", "it refers to itself through a YAML alias."),
         (_alias_chain(101), "it nests deeper than 100 levels."),
-        (_alias_chain(1001), "it nests deeper than 100 levels."),
+        (_alias_chain(1001), "it repeats YAML aliases more than Site Ops reads."),
         (_alias_chain(100), None),
     ], ids=["cycle", "alias-chain-over-limit", "alias-chain-far-over-limit", "alias-chain-at-limit"])
     def test_a_plan_refuses_parameter_data_it_cannot_resolve(self, workspace, monkeypatch, capsys, level, content, refusal):
@@ -1215,7 +1215,7 @@ class TestOnePropertyPathGrammar:
         ]
         if levels > 100:
             assert [code for code, _ in results] == [1, 1, 1]
-            assert all("cannot be read: it nests deeper than 100 levels." in text for _, text in results)
+            assert all("cannot be read: it nests deeper than 100 levels as written." in text for _, text in results)
         else:
             assert [code for code, _ in results] == [0, 0, 0]
         assert provider.calls == []

@@ -1440,10 +1440,10 @@ class TestMainArgumentParsing:
         help_text = capsys.readouterr().out
         journey = [
             "siteops source enroll official",
-            'siteops deploy aio-install --source "official@<release>" '
-            '--input "cluster=<Arc-cluster-resource-ID>"',
-            'siteops inputs aio-install --source "official@<release>"',
-            "siteops -w workspaces/iot-operations plan aio-install",
+            'siteops browse --source "official@<release>"',
+            'siteops inputs <manifest> --source "official@<release>"',
+            'siteops deploy <manifest> --source "official@<release>" --input "<name>=<value>"',
+            'siteops -w ./workspace plan <manifest> --input "<name>=<value>"',
         ]
         positions = [help_text.index(line) for line in journey]
         assert positions == sorted(positions)

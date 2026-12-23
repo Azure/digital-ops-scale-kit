@@ -166,11 +166,12 @@ def install_grants(schema_registry: dict, storage_account: dict, aio_extension: 
 
 def vault_grants(vault_id: str, principal_id: str) -> tuple[Grant, Grant]:
     """The two Key Vault grants, from the `secretsync` outputs."""
-    return tuple(
+    secrets_user, reader = (
         Grant("vault", f"{label} on the Key Vault", vault_id, principal_id, role,
               arm_guid(vault_id, principal_id, role))
         for label, role in (("Key Vault Secrets User", KEY_VAULT_SECRETS_USER), ("Key Vault Reader", KEY_VAULT_READER))
     )
+    return secrets_user, reader
 
 
 def event_hubs_grant(namespace_id: str, extension_id: str, principal_id: str) -> Grant:

@@ -157,12 +157,28 @@ _CONTENT = (
     ("site-path-templated", "A Site uses a template in a parameter name where the content declares settings that "
      "validation checks.",
      "Write that parameter name without a template, so validation sees which setting the Site sets."),
+    ("site-set-in-text", "A template or condition reads a set from a Site as text.",
+     "A set has no fixed order, so the text, such as a resource name, could change from one run to the next. "
+     "Write the setting as a list, or as the exact text. Local output names the Site and the setting."),
+    ("value-not-deployable", "A deployment or a text would receive a number that Site Ops cannot write.",
+     "JSON has no number that is not finite, such as `.nan`, and Python writes no integer past its digit limit, "
+     "4,300 digits by default. Write a finite number or a string. Local output names the setting or the parameter."),
     ("site-too-large", "A Site, or a file it merges, holds more values or levels than Site Ops reads, counting "
      "each use of a YAML alias, or a value that contains itself.",
      "Site Ops checks each Site file as it loads, and the Site that its files merge into, so the Site fails to "
      "load, and a command that loads every Site, such as one that selects Sites by label with `-l`, reports it "
      "even when it does not select that Site. Write repeated values with fewer YAML aliases, nest values in "
      "fewer levels, and remove any alias that refers back to the value that holds it."),
+    ("yaml-too-large", "A YAML file is larger than the 4 MiB that Site Ops reads.",
+     "Site Ops refuses a larger Site, parameter, Manifest or composition file before it parses it."),
+    ("yaml-too-deep", "A YAML file nests more than 100 levels deep as written.",
+     "Site Ops counts nesting as the file writes it, including a mapping written inline under a merge key `<<`, "
+     "and refuses the file before it builds any value. Write the value with fewer levels, or move an inline "
+     "`<<` mapping to an anchor at a shallower level and merge it through an alias."),
+    ("yaml-too-many-aliases", "A YAML file takes almost all of its values from aliases.",
+     "Once more than 100 values come from aliases and more than 1,000 are read, aliases may supply at most 99 "
+     "percent of a file's values, a share that falls to 10 percent at 4,000,000 values, as Go's yaml.v3 "
+     "allows. A merge key `<<` counts as an alias. Write repeated values out, or reuse fewer aliases."),
     ("step-type-unsupported", "A step names a type that this engine does not support.",
      "Use a supported step type, or omit type for a deployment step. Content written for a newer "
      "Site Ops engine needs that engine."),
@@ -185,10 +201,20 @@ _ADDENDA = {
         ("composition", "Composition metadata and governed resource definitions belong in Manifest parameter sources."),
     ),
     "schema-unsupported": (("site", "Use SiteTemplate only as an inheritance parent."),),
+    "yaml-too-large": (
+        ("site", "Split its values into a SiteTemplate and overlays."),
+        ("parameters", "Split its values into several files."),
+        ("manifest", "Split its steps into included files."),
+        ("composition", "Shorten the contract, or split it into several that the Manifest lists in "
+                        "`parameterCompositions`, keeping each reference rule with the collections it names."),
+    ),
 }
+# Validation resolves no deployment parameter, so a value refused there needs `plan` to repeat it.
+_PREPARED_CONTENT = frozenset({"site-set-in-text", "value-not-deployable"})
 _definitions = [
     _definition(
-        f"content.{code}", summary, guidance, reproduction=LOCAL_REPRODUCTION, addenda=_ADDENDA.get(code, ()),
+        f"content.{code}", summary, guidance, addenda=_ADDENDA.get(code, ()),
+        reproduction=PREPARATION_REPRODUCTION if code in _PREPARED_CONTENT else LOCAL_REPRODUCTION,
     )
     for code, summary, guidance in _CONTENT
 ]
@@ -442,6 +468,7 @@ STEP_REPORT_INVALID = "warning.step-report-invalid"
 SITE_PATH_RENAMED = "deprecation.site-path-renamed"
 PARAMETER_PATH_RENAMED = "deprecation.parameter-path-renamed"
 SITE_PATH_NEAR_MISS = "warning.site-path-near-miss"
+SITE_LABELS_CLEARED = "warning.site-labels-cleared"
 _WARNINGS = (
     ("deprecation.manifest-site-selector", "manifest", "A Manifest uses the deprecated siteSelector field.",
      "Rename siteSelector to selector on the Manifest. Both spellings select the same Sites.\n"
@@ -467,6 +494,11 @@ _WARNINGS = (
      "Correct the name. A misspelled setting is ignored.\n"
      "Run `siteops plan <manifest>` locally to see the Site and the setting in the plan. " + _SAME_SELECTION
      + " Leave out `--yes`, which only `deploy` accepts."),
+    (SITE_LABELS_CLEARED, "site", "A Site file clears the labels that earlier files of the Site set.",
+     "The file writes `labels:` with no value under `metadata` and has no `spec` mapping, so a selector on those "
+     "labels no longer matches the Site. Add `spec: {}` to the file to keep the labels, or remove `labels:` from it.\n"
+     "Run `siteops validate <manifest>` locally to see the Site files on stderr. " + _SAME_SELECTION
+     + " Leave out `--yes`, `-p` and `--describe`, which `validate` does not accept."),
     (CLEANUP_INCOMPLETE, None, "Site Ops could not remove some of its temporary or staging files.",
      "When no Site Ops command is running, remove the leftovers. They are usually in the Site Ops temporary "
      "directory, which is `SITEOPS_TEMP_DIR` or the system default, or in the cache's `staging` folder. A local "
@@ -733,6 +765,7 @@ class ContentError(ValueError):
 
     diagnostic_code = "content.other"
     diagnostic_subject: str | None = None
+    private_message: str | None = None
 
     def __init__(
         self, message: str, *, code: str | None = None,
@@ -743,6 +776,26 @@ class ContentError(ValueError):
         self.diagnostic = replace(diagnostic, private_detail=message) if diagnostic else ContentDiagnostic(
             code or self.diagnostic_code, message, subject or self.diagnostic_subject, schema_field, source,
         )
+
+
+# The code for each parser limit of `yamlio.load`, by the limit that `YamlStructureLimitError.limit` names.
+YAML_LIMIT_CODES: dict[str | None, str] = {
+    "bytes": "content.yaml-too-large", "depth": "content.yaml-too-deep", "aliases": "content.yaml-too-many-aliases",
+}
+
+
+def yaml_limit_error(
+    message: str, error: Exception, *, subject: str, source: Path, error_type: type[ContentError] | None = None,
+) -> ContentError:
+    """A reader's refusal of a file that a parser limit stopped, with the limit's code, the file and the line."""
+    mark = getattr(error, "problem_mark", None)
+    if mark is not None:
+        message += f" Reading stopped at line {mark.line + 1}."
+    diagnostic = ContentDiagnostic(
+        YAML_LIMIT_CODES.get(getattr(error, "limit", None), "content.other"), message, subject, source_path=source,
+        line=mark.line + 1 if mark is not None else None, column=mark.column + 1 if mark is not None else None,
+    )
+    return (error_type or ContentError)(message, diagnostic=diagnostic)
 
 
 def diagnostic_from_error(
@@ -766,7 +819,7 @@ def diagnostic_from_error(
     if isinstance(error, DuplicateKeyError):
         code = "content.duplicate-key"
     elif isinstance(error, YamlStructureLimitError):
-        code = "content.other"
+        code = YAML_LIMIT_CODES.get(error.limit, "content.other")
     elif isinstance(error, (yaml.YAMLError, UnicodeError, json.JSONDecodeError)):
         code = "content.syntax-invalid"
     elif isinstance(error, FileNotFoundError):

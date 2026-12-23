@@ -3146,3 +3146,13 @@ class TestAListEntryIsHeldToItsType:
         )
 
         assert Manifest.from_file(path, workspace_root=tmp_path).sites == ["2607"]
+
+
+@pytest.mark.parametrize("version", ["[siteops/v1]", "{a: 1}"])
+@pytest.mark.parametrize("kind", ["Site", "Manifest"])
+def test_an_api_version_that_is_not_text_is_refused_with_its_file(tmp_path, kind, version):
+    path = tmp_path / "document.yaml"
+    path.write_text(f"apiVersion: {version}\nkind: {kind}\nname: a\n", encoding="utf-8")
+    with pytest.raises(ContentError, match="Unsupported apiVersion .* in .*document.yaml") as refused:
+        Site.from_file(path) if kind == "Site" else Manifest.from_file(path, workspace_root=tmp_path)
+    assert refused.value.diagnostic.code == "content.schema-unsupported"

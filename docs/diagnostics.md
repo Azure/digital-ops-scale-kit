@@ -2,7 +2,7 @@
 
 Use a diagnostic code to identify the next action without publishing Site values,
 paths or provider messages. Validate the same Manifest locally for file and line
-details of a content diagnostic:
+details of most content diagnostics:
 
 ```bash
 siteops -w <workspace> validate <manifest> -l <key>=<value>
@@ -83,13 +83,13 @@ the file. Remove a `null` to inherit the value, or set the type the setting
 takes, such as `true` or `false` without quotes for a boolean, or a mapping
 above it.
 
-A Site built in Python holds only the keys and values that a Site file can:
-mappings, lists, tuples, sets, strings, numbers, booleans, null, dates, and
-bytes, with a date and time in a fixed offset or none. A subclass of one,
-such as `OrderedDict` or a string enum, is read as that type. Any other key
-or value, such as a `frozenset`, a path or another object, is refused with
-this code, and so are two keys or set members that are equal once read that
-way.
+A Site that a Python caller passes is a `siteops.models.Site`, not a subclass
+of it, and holds only the plain types that reading a Site file gives: `dict`,
+`list`, `tuple`, `set`, `str`, `int`, `float`, `bool`, `None`, `bytes`, `date`
+and `datetime`, in a fixed offset without a name or in none. This code refuses
+any other type, a subclass such as `OrderedDict`, `defaultdict` or a string
+enum included. Local output names the setting and the type. Pass the plain
+value that your class stands for.
 
 ## content.required-value-empty
 
@@ -132,6 +132,10 @@ See [preparation checks](migrating.md#preparation-checks).
 
 Correct the document syntax and encoding. Local validation reports the parser
 detail. Public output never includes a source excerpt.
+
+The same code reports a value that its YAML type cannot hold, such as the date
+`2026-02-30` or `!!int abc`, with its line and without the value. Correct the
+value, or remove any type tag, such as `!!int`, and quote it to keep it as text.
 
 ## content.file-unreadable
 
@@ -207,6 +211,28 @@ outside those mappings still works, such as one under `siteRoles` with the
 shipped AIO content. See
 [templates in a parameter name](site-configuration.md#templates-in-a-parameter-name).
 
+## content.site-set-in-text
+
+A template writes a YAML set (`!!set`) from a Site, or a value that holds one,
+into other text, or a `when` condition compares one with text. A set has no
+fixed order, so the text, such as a resource name, could change from one run to
+the next. Local output names the Site and the setting. Write the setting as a
+list, or as the exact text. A value that is one whole reference, such as
+`{{ site.properties.tags }}`, writes no text and is not refused with this code.
+
+`siteops validate` reports one that a Manifest parameter file, a file path or a
+condition reads. `siteops plan` also reports one in the Site's `parameters` and
+in a step's own parameter files and fields, which it resolves for the
+deployment.
+
+## content.value-not-deployable
+
+A deployment, or a text such as a resource name, would receive a number that
+Site Ops cannot write: `.nan`, `.inf` or `-.inf`, which JSON does not have, or
+an integer past Python's digit limit, 4,300 digits by default. Write a finite
+number or a string. Run `siteops plan` to see the setting or the parameter,
+since `siteops validate` does not resolve every deployment parameter.
+
 ## content.site-too-large
 
 A Site, or a file it merges, holds more than 100,000 values, counting each
@@ -224,6 +250,41 @@ Local output names the file, the files that the Site merges, or the Site
 when it has no file. Write repeated values with fewer YAML aliases, nest
 values in fewer levels, and remove any alias that refers back to the value
 that holds it.
+
+## content.yaml-too-large
+
+A YAML file is larger than the 4 MiB that Site Ops reads. Site Ops reads at
+most that much of each Site, SiteTemplate, overlay, YAML parameter file,
+Manifest, include and parameter composition contract, and refuses a larger
+file before it parses it. Local output names the file. Split Site values
+into a SiteTemplate and overlays, parameter values into several files, and
+Manifest steps into included files. Shorten a composition contract, or split
+it into several that the Manifest lists in `parameterCompositions`, keeping
+each reference rule with the collections it names. `--site-file`, input
+contracts and answer files keep their 128 KiB limit.
+
+## content.yaml-too-deep
+
+A YAML file nests more than 100 levels deep as written. Site Ops counts
+nesting as the file writes it, before it builds any value, so a mapping
+written inline under a merge key `<<` counts although the merge removes it.
+Local output names the file and the line where reading stopped. Write the
+value with fewer levels, or move an inline `<<` mapping to an anchor at a
+shallower level and merge it through an alias.
+
+## content.yaml-too-many-aliases
+
+A YAML file takes almost all of its values from aliases. Once more than 100
+values come from aliases and more than 1,000 are read, aliases may supply at
+most 99 percent of a file's values, a share that falls to 10 percent at
+4,000,000 values, as Go's yaml.v3 allows. A merge key `<<` counts when it
+merges an alias. Local output names the file and the line where reading
+stopped. Write repeated values out, or reuse fewer aliases.
+
+This rule covers the files that the 4 MiB limit covers. `--site-file`, input
+contracts, answer files, content interfaces and the files that `browse` reads
+have smaller limits on size and nesting instead, which count each use of an
+alias.
 
 ## content.step-type-unsupported
 
@@ -297,6 +358,16 @@ also warn.
 Remove the repeated name from the Manifest's `sites` list. Site Ops deploys each
 Site once. Run `validate` locally to see the Manifest and Site names in the
 command log on stderr.
+
+## warning.site-labels-cleared
+
+A Site overlay or template writes `labels:` with no value under `metadata` and
+has no `spec` mapping, so it clears the labels that earlier files of the Site
+set, and a selector on those labels no longer matches the Site. Local output
+names the files. Add `spec: {}` to the file to keep the labels, or remove
+`labels:` from it. Site Ops warns once for each Site and file, for every Site
+that it loads, selected or not. In any other Site file, `labels:` with no value
+keeps the labels.
 
 ## warning.site-path-near-miss
 

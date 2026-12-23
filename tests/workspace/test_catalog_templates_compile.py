@@ -18,23 +18,23 @@ by.
 
 ARM also refuses, at deployment validation, a template with more than 64
 user-defined functions, a limit that neither `az bicep build` nor
-`az bicep snapshot` enforces. A later test compiles each template that a
-shipped manifest step deploys and counts them.
+`az bicep snapshot` enforces. A later test counts them in each template that
+a shipped manifest step deploys.
 """
 
 import json
 import re
 import subprocess
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
 
 from siteops.models import DeploymentStep, Manifest
 from tests.workspace import catalog_harness as harness
-from tests.workspace.conftest import az_path
+from tests.workspace.conftest import WORKSPACE_PATH, az_path, compiled_template
 
 # `<file>(LINE,COL) : Error BCP104: ...` or the same at Warning severity. The
 # code is matched loosely because linter rules report a named code such as
@@ -149,12 +149,15 @@ def _step_templates(workspace: Path) -> list[Path]:
 def _compiled(template: Path) -> dict:
     if template.suffix == ".json":
         return json.loads(template.read_text(encoding="utf-8"))
-    result = subprocess.run(
-        [az_path(), "bicep", "build", "--file", str(template), "--stdout"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-    )
-    assert result.returncode == 0, f"{template.name} does not compile: {result.stderr[:2000]}"
-    return json.loads(result.stdout)
+    return compiled_template(template.relative_to(WORKSPACE_PATH))
+
+
+def test_every_template_reader_shares_one_bicep_run(workspace, monkeypatch):
+    sources = {path.relative_to(workspace) for path in workspace.rglob("*.bicep")}
+    changed = compiled_template(min(sources))
+    changed.clear()
+    monkeypatch.setattr(subprocess, "Popen", MagicMock(side_effect=AssertionError("A template compiled again.")))
+    assert sources and all(compiled_template(source).get("$schema") for source in sources)
 
 
 def _function_counts(template: dict, label: str):
@@ -172,8 +175,7 @@ def _function_counts(template: dict, label: str):
 def test_no_deployed_template_exceeds_the_arm_function_limit(workspace):
     templates = _step_templates(workspace)
     assert templates and all(template.is_file() for template in templates), templates
-    with ThreadPoolExecutor(max_workers=min(8, len(templates))) as pool:
-        compiled = dict(zip(templates, pool.map(_compiled, templates)))
+    compiled = {template: _compiled(template) for template in templates}
     over = [
         f"{label}: {count} user-defined functions. ARM refuses a template with more than "
         f"{_ARM_FUNCTION_LIMIT} at deployment validation, observed live as InvalidTemplate, "
@@ -214,10 +216,8 @@ def _read_only_violations(workspace: Path, manifests: list[Path]) -> tuple[list[
         for step in Manifest.from_file(manifest, workspace_root=workspace).steps
         if isinstance(step, DeploymentStep) and step.name.startswith(("check-", "resolve-"))
     })
-    with ThreadPoolExecutor(max_workers=max(1, min(8, len(templates)))) as pool:
-        compiled = dict(zip(templates, pool.map(_compiled, templates)))
     found = [f"{template.relative_to(workspace).as_posix()}: {', '.join(writes)}"
-             for template, document in compiled.items() if (writes := _writes(document))]
+             for template in templates if (writes := _writes(_compiled(template)))]
     return templates, found
 
 

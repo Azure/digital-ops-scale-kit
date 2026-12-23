@@ -1,6 +1,8 @@
 """Exercise guided target selection through the public command path."""
 
+import errno
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -8,11 +10,12 @@ from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import yaml
 
+from siteops import guided_inputs
 from siteops.arm_resources import ArmResourceError, ArmResourceObservation
 from siteops.cli import main
 from siteops.command_context import CommandContext
@@ -197,20 +200,20 @@ def test_top_level_help_leads_with_single_site_answers(capsys):
     assert stopped.value.code == 0
     help_text = capsys.readouterr().out
     assert help_text.index("siteops source enroll official") < help_text.index(
-        'deploy aio-install --source "official@<release>"'
+        'deploy <manifest> --source "official@<release>"'
     )
-    assert help_text.index('deploy aio-install --source "official@<release>"') < help_text.index(
-        "plan aio-install -l name=plant-two,name=plant-three"
+    assert help_text.index('deploy <manifest> --source "official@<release>"') < help_text.index(
+        "plan <manifest> -l name=plant-two,name=plant-three"
     )
     for verb in ("plan", "deploy"):
         example = next(
             line for line in help_text.splitlines()
-            if f" {verb} aio-install " in line and "--input" in line
+            if f" {verb} <manifest> " in line and "--input" in line
         )
         assert "--read-resources" not in example
-        assert '--input "cluster=<Arc-cluster-resource-ID>"' in example
+        assert '--input "<name>=<value>"' in example
         assert "--input-file" not in example
-    assert "--project ./factory plan aio-install -l name=plant-two,name=plant-three" in help_text
+    assert "--project ./factory plan <manifest> -l name=plant-two,name=plant-three" in help_text
 
 
 def test_inputs_help_explains_read_only_preview(capsys):
@@ -1015,6 +1018,185 @@ def test_label_requirement_rejects_a_mismatch_before_preparation(
     assert message in " ".join((output.out + output.err).split())
     if command == "deploy":
         assert output.err == f"Error: {message}\n"
+
+
+def _hard_link(path):
+    target = path.with_name("target.yaml")
+    target.write_text("name: one\n", encoding="utf-8")
+    os.link(target, path)
+
+
+# One refusal from each place that can refuse a Site file: the path, the open, the parser, the header and the model.
+_REFUSED_SITE_FILES = {
+    "missing": None,
+    "directory": os.mkdir,
+    "hard link": _hard_link,
+    "read error": "name: one\n",
+    "syntax": "name: [PRIVATE_VALUE\n",
+    "unknown alias": "name: *PRIVATE_VALUE\n",
+    "not a mapping": "[PRIVATE_VALUE]\n",
+    "key that is not text": "1: PRIVATE_VALUE\n",
+    "inherits": "inherits: PRIVATE_VALUE\n",
+    "apiVersion that is not text": "apiVersion: [PRIVATE_VALUE]\n",
+    "unsupported apiVersion": "apiVersion: PRIVATE_VALUE\n",
+    "kind that is not text": "kind: [PRIVATE_VALUE]\n",
+    "labels that are not a mapping": "name: one\nlabels: [PRIVATE_VALUE]\n",
+}
+
+
+@pytest.mark.parametrize("command", ["plan", "validate"])
+@pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+@pytest.mark.parametrize("case", [*_REFUSED_SITE_FILES, "content cache"])
+def test_a_refused_site_file_is_named_in_private_output_only(
+    guided_workspace, tmp_path, capsys, monkeypatch, case, relative, command,
+):
+    folder = tmp_path / "operator"
+    folder.mkdir()
+    path = folder / "PRIVATE_SITE.yaml"
+    written = _REFUSED_SITE_FILES.get(case)
+    if callable(written):
+        written(path)
+    elif written is not None:
+        path.write_text(written, encoding="utf-8")
+    if case == "content cache":
+        monkeypatch.setenv("SITEOPS_CACHE_DIR", str(folder))
+    if case == "read error":
+        failing = SimpleNamespace(read=Mock(side_effect=OSError(errno.EIO, "PRIVATE_DETAIL")))
+        monkeypatch.setattr(guided_inputs, "open_regular_file", lambda _: nullcontext(failing))
+    monkeypatch.chdir(folder)
+
+    def run(redacted, *output):
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "1" if redacted else "0")
+        assert _invoke([
+            "-w", str(guided_workspace), command, _manifest(guided_workspace), *_command_args(command),
+            "--site-file", path.name if relative else str(path), *output,
+        ]) == 1
+        captured = capsys.readouterr()
+        return captured.out, captured.err
+
+    private_text = "".join("".join(run(False)).split())
+    assert private_text.count("".join(str(path).split())) == 1
+    diagnostics = json.loads(run(False, "--output", "json")[0])["diagnostics"]
+    assert str(path) in [item.get("context", {}).get("sourcePath") for item in diagnostics]
+    assert "PRIVATE" not in "".join(run(True)) + "".join(run(True, "--output", "json"))
+
+
+_ANSWERS_HEADER = "apiVersion: siteops.inputs/v1\nkind: SiteInputValues\n"
+# One refusal from each check of an answer file, from finding it to typing its values.
+_REFUSED_ANSWER_FILES = {
+    "missing": None,
+    "directory": os.mkdir,
+    "hard link": _hard_link,
+    "read error": _ANSWERS_HEADER,
+    "syntax": "values: [PRIVATE_VALUE\n",
+    "value its type cannot hold": f"{_ANSWERS_HEADER}values:\n  siteName: PRIVATE_VALUE\n  location: 2026-02-30\n",
+    "duplicate key": f"{_ANSWERS_HEADER}values:\n  siteName: PRIVATE_VALUE\n  siteName: two\n",
+    "not a mapping": "[PRIVATE_VALUE]\n",
+    "unknown header": f"{_ANSWERS_HEADER}values: {{}}\nPRIVATE_VALUE: 1\n",
+    "missing header": "values: {}\n",
+    "unsupported apiVersion": "apiVersion: PRIVATE_VALUE\nkind: SiteInputValues\nvalues: {}\n",
+    "wrong kind": "apiVersion: siteops.inputs/v1\nkind: PRIVATE_VALUE\nvalues: {}\n",
+    "values that are not a mapping": f"{_ANSWERS_HEADER}values: [PRIVATE_VALUE]\n",
+    "unknown input": f"{_ANSWERS_HEADER}values:\n  PRIVATE_VALUE: 1\n",
+    "value of the wrong type": f"{_ANSWERS_HEADER}values:\n  siteName: [PRIVATE_VALUE]\n",
+}
+
+
+@pytest.mark.parametrize("command", ["plan", "validate", "inputs"])
+@pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+@pytest.mark.parametrize("case", [*_REFUSED_ANSWER_FILES, "content cache"])
+def test_a_refused_answer_file_is_named_in_private_output_only(
+    guided_workspace, tmp_path, capsys, monkeypatch, case, relative, command,
+):
+    folder = tmp_path / "operator"
+    folder.mkdir()
+    path = folder / "PRIVATE_ANSWERS.yaml"
+    written = _REFUSED_ANSWER_FILES.get(case)
+    if callable(written):
+        written(path)
+    elif written is not None:
+        path.write_text(written, encoding="utf-8")
+    if case == "content cache":
+        monkeypatch.setenv("SITEOPS_CACHE_DIR", str(folder))
+    if case == "read error":
+        read = guided_inputs.open_regular_file
+        failing = SimpleNamespace(read=Mock(side_effect=OSError(errno.EIO, "PRIVATE_DETAIL")))
+        monkeypatch.setattr(
+            guided_inputs, "open_regular_file", lambda file: nullcontext(failing) if file.name == path.name else read(file),
+        )
+    monkeypatch.chdir(folder)
+
+    def run(redacted, *output):
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "1" if redacted else "0")
+        assert _invoke([
+            "-w", str(guided_workspace), command, _manifest(guided_workspace),
+            *({"plan": ["--describe"]}.get(command, [])),
+            "--input-file", path.name if relative else str(path), *output,
+        ]) == 1
+        captured = capsys.readouterr()
+        return captured.out, captured.err
+
+    private_text = "".join("".join(run(False)).split())
+    assert private_text.count("".join(str(path).split())) == 1
+    if command != "inputs":
+        diagnostics = json.loads(run(False, "--output", "json")[0])["diagnostics"]
+        assert str(path) in [item.get("context", {}).get("sourcePath") for item in diagnostics]
+    assert "PRIVATE" not in "".join(run(True)) + "".join(run(True, "--output", "json"))
+
+
+@pytest.mark.parametrize("option", ["--site-file", "--input-file"])
+@pytest.mark.parametrize("value,reason", [
+    ("*PRIVATE", "found an alias that no anchor defines. Quote a value that begins with *."),
+    ("!PRIVATE x", "found a tag that Site Ops does not read. Quote a value that begins with !."),
+    ("!PRIVATE!x", "found a tag that Site Ops does not read. Quote a value that begins with !."),
+    ("!!int PRIVATE", "found a value that its type cannot hold. Correct it, or remove any type tag"),
+    ("[PRIVATE", "expected ',' or ']'"),
+    ("[" * 60 + "]" * 60, "limits. YAML structure exceeds the inspection limit. See"),
+], ids=["alias", "tag", "tag handle", "tagged value", "syntax", "depth"])
+def test_an_operator_file_that_yaml_cannot_read_gives_the_reason_in_private_output(
+    guided_workspace, tmp_path, capsys, monkeypatch, option, value, reason,
+):
+    path = tmp_path / "operator.yaml"
+    path.write_text(f"name: {value}\n", encoding="utf-8")
+    for redacted in ("0", "1"):
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", redacted)
+        assert _invoke(["-w", str(guided_workspace), "validate", _manifest(guided_workspace), option, str(path)]) == 1
+        captured = capsys.readouterr()
+        text = " ".join((captured.out + captured.err).split())
+        assert (reason in text) is (redacted == "0")
+        assert "PRIVATE" not in text
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--input", "siteName=one"], ["--input", "PRIVATE=one"], ["--input-file", "answers.yaml"],
+    ["--site-file", "site.yaml", "-l", "name=two"],
+], ids=["missing input", "unknown input", "answers that lack an input", "Site that -l excludes"])
+def test_validate_does_not_blame_a_valid_manifest(guided_workspace, tmp_path, capsys, monkeypatch, arguments):
+    monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "0")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "answers.yaml").write_text(f"{_ANSWERS_HEADER}values:\n  siteName: one\n", encoding="utf-8")
+    _explicit_route("site-file", guided_workspace, tmp_path)
+    (tmp_path / "one.yaml").rename(tmp_path / "site.yaml")
+    assert _invoke([
+        "-w", str(guided_workspace), "validate", _manifest(guided_workspace), *arguments, "--output", "json",
+    ]) == 1
+    (diagnostic,) = json.loads(capsys.readouterr().out)["diagnostics"]
+    assert "sourcePath" not in diagnostic.get("context", {})
+
+
+@pytest.mark.parametrize("command", ["plan", "validate"])
+def test_an_invalid_cache_setting_is_not_blamed_on_the_site_file(
+    guided_workspace, tmp_path, capsys, monkeypatch, command,
+):
+    monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "0")
+    monkeypatch.setenv("SITEOPS_CACHE_DIR", "relative")
+    explicit = _explicit_route("site-file", guided_workspace, tmp_path)
+    assert _invoke([
+        "-w", str(guided_workspace), command, _manifest(guided_workspace), *_command_args(command), *explicit,
+    ]) == 1
+    output = capsys.readouterr()
+    assert "cache" in (output.out + output.err).casefold()
+    assert "Site file" not in output.out + output.err
 
 
 @pytest.mark.parametrize("redacted", [False, True])
