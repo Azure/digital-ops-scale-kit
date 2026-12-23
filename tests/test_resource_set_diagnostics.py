@@ -16,7 +16,7 @@ import pytest
 import yaml
 
 from tests.integration import test_resource_set_samples_manifest as sample
-from tests.integration.helpers import asset_probe, kube
+from tests.integration.helpers import asset_probe, kube, opcua
 from tests.integration.helpers.mqtt import mqtt_asset_probe_pod_manifest, probe_payload
 from tests.shell_helpers import run_script, write_executable
 
@@ -47,8 +47,11 @@ class Cluster:
     """Answers kubectl calls on a fake clock and records when each one starts. An error given
     as a list is raised once per call until the list is empty."""
 
-    def __init__(self, monkeypatch, log="", *, ends_at=20.0, slow=(), pods=None, errors=None):
-        self.now, self.log, self.ends_at, self.slow, self.pods = 0.0, log, ends_at, slow, pods
+    def __init__(self, monkeypatch, log="", *, ends_at=20.0, slow=(), pods=None, errors=None,
+                 nodes=None):
+        self.now, self.log, self.ends_at, self.slow = 0.0, log, ends_at, slow
+        self.pods = {"items": []} if pods is None else pods
+        self.nodes = {"items": []} if nodes is None else nodes
         self.errors, self.calls, self.applied = errors or {}, [], []
         uuid = SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="abcdef0123"))
         for module, name, value in (
@@ -86,6 +89,8 @@ class Cluster:
             return {"status": {"phase": "Succeeded" if started >= self.ends_at else "Running"}}
         if kind == "events":
             return {"items": [{"type": "Warning", "reason": "FailedCreate", "message": PRIVATE}]}
+        if kind == "nodes":
+            return self.nodes
         return self.log if kind == "logs" else self.pods
 
     def kinds(self, *wanted):
@@ -249,9 +254,101 @@ def test_the_report_holds_only_closed_fields(monkeypatch):
 
     assert (
         "\nRuntime summary: profilePods=1, podPhases=Pending:1,Running:2, unschedulablePods=1, "
-        "waitingReasons=CrashLoopBackOff:1,Other:1, warningEvents=FailedCreate:1.\n"
+        "waitingReasons=CrashLoopBackOff:1,Other:1, terminatedReasons=none, warningEvents=FailedCreate:1, "
+        "nodePressure=none.\n"
     ) in report
     assert PRIVATE not in report
+
+
+def test_a_node_read_failure_leaves_the_runtime_summary(monkeypatch):
+    report = Cluster(monkeypatch, _log("telemetry"), errors={"nodes": FORBIDDEN}).run("telemetry")
+
+    assert (
+        "\nRuntime summary: profilePods=0, podPhases=none, unschedulablePods=0, waitingReasons=none, "
+        "terminatedReasons=none, warningEvents=FailedCreate:1, nodePressure=unavailable.\n"
+    ) in report
+    assert PRIVATE not in report
+
+
+def test_a_probe_read_of_another_shape_is_an_unreadable_read(monkeypatch):
+    """A list in place of the probe pod, or one pod in place of the pods, is a failed read."""
+    cluster = Cluster(monkeypatch, _log("telemetry", missing=()))
+    shapes = {"pod": {"kind": "List", "items": []}, "pods": {"kind": "Pod", "metadata": {"name": "x"}}}
+
+    def read(args, timeout):
+        answer = cluster._call(args[1], timeout)
+        return shapes.get(args[1], answer)
+
+    monkeypatch.setattr(kube, "kubectl_json", read)
+    report = cluster.run("telemetry")
+
+    assert re.search(r"read errors unreadable output \d+\.", report)
+    assert "\nRuntime summary unavailable.\n" in report
+
+
+def test_a_simulator_that_never_becomes_ready_is_diagnosed_masked_and_bounded(monkeypatch):
+    site = "e2e-12345678-1-2609-sync-on"
+    monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "1")
+    cluster = Cluster(monkeypatch, _log("telemetry", missing=()))
+    status = f"{site} status\n" + ("y" * 100 + "\n") * 600
+
+    def never_ready(*_args, **_kwargs):
+        raise TimeoutError(f"Deployment never ready. Last status: {status}")
+
+    monkeypatch.setattr(sample, "wait_for_deployment_ready", never_ready)
+    monkeypatch.setattr(sample, "_single_site_name", lambda _result: site)
+
+    report = cluster.run("telemetry")
+
+    assert report.startswith(
+        f"Site '<site>': simulator deployment `{sample._SIMULATOR_DEPLOYMENT}` in `ns` never became Ready."
+    )
+    assert report.index("nodePressure=none") < report.index("[Readiness wait]\nDeployment never ready.")
+    kept, marker = report.rsplit("\n", 1)
+    assert marker == f"(diagnosis cut at {opcua.DIAGNOSTIC_CHARS} characters)"
+    assert len(kept) <= opcua.DIAGNOSTIC_CHARS and "<secret> status" in kept and site not in report
+
+
+def test_a_failed_client_delete_neither_replaces_the_failure_nor_skips_the_rest(monkeypatch):
+    deleted, applied = [], []
+
+    def delete(kind, _name, _namespace, *, wait):
+        deleted.append(kind)
+        if applied:
+            raise FORBIDDEN
+
+    def never_finishes(*_args, **_kwargs):
+        raise TimeoutError("The roundtrip pod did not finish.")
+
+    monkeypatch.setattr(sample, "delete_resource", delete)
+    monkeypatch.setattr(sample, "apply_manifest", lambda _manifest: applied.append(1))
+    monkeypatch.setattr(sample, "wait_for_pod_phase", never_finishes)
+    monkeypatch.setattr(sample, "_single_site_name", lambda _result: "site")
+
+    with pytest.raises(TimeoutError, match="did not finish"):
+        sample.TestResourceSetBasicSample().test_unique_message_reaches_the_destination(None, "ns", None)
+
+    assert deleted == ["pod", "serviceaccount", "pod", "serviceaccount"]
+
+
+def test_a_refused_cleanup_after_a_successful_roundtrip_fails_once_every_delete_was_tried(monkeypatch):
+    deleted, applied = [], []
+
+    def delete(kind, _name, _namespace, *, wait):
+        deleted.append(kind)
+        if applied:
+            raise FORBIDDEN
+
+    monkeypatch.setattr(sample, "delete_resource", delete)
+    monkeypatch.setattr(sample, "apply_manifest", applied.append)
+    monkeypatch.setattr(sample, "wait_for_pod_phase", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(sample, "get_pod_logs", lambda *_args: applied[0])
+    monkeypatch.setattr(sample, "_single_site_name", lambda _result: "site")
+
+    with pytest.raises(type(FORBIDDEN)) as failure:
+        sample.TestResourceSetBasicSample().test_unique_message_reaches_the_destination(None, "ns", None)
+
+    assert failure.value is FORBIDDEN and deleted == ["pod", "serviceaccount", "pod", "serviceaccount"]
 
 
 def _shell(tmp_path, check, head, rest, *, until=1000, wait="true", apk_exit=0, refused="none"):

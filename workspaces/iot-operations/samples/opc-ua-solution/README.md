@@ -8,7 +8,7 @@ This sample expresses its dataflow as ARM resources in `template.bicep`, alongsi
 
 1. **resolve-aio**: reads custom location and ADR namespace names from the existing AIO instance.
 2. **opc-ua-solution** (`template.bicep`): an OPC UA `device` and `asset` in the resolved ADR namespace, an Event Hub namespace + hub, an Event Hubs Data Sender role assignment for the AIO extension principal, and a dataflow that maps the oven's data points (Temperature, EnergyUse, Weight) from the broker to the Event Hub. Its Event Hub endpoint copies the connector's MQTT properties to event headers, so each event carries the asset reference.
-3. **opc-plc-simulator** (`kubectl`): applies `opc-plc-simulator.k8s`, a copy of Microsoft's OPC PLC simulator deployment that pins the OPC PLC image by digest, so the asset has something to read.
+3. **opc-plc-simulator** (`kubectl`): applies `opc-plc-simulator.k8s`, an adapted copy of Microsoft's OPC PLC simulator deployment, so the asset has something to read. The copy pins the OPC PLC image by digest, gives the simulator resource requests, and marks it Ready only once its OPC UA port accepts connections.
 
 Once running, the OPC UA connector polls the simulator over `opc.tcp://opcplc-000000:50000`, publishes oven telemetry to the broker on `azure-iot-operations/data/oven`, and the dataflow forwards each message to the Event Hub.
 

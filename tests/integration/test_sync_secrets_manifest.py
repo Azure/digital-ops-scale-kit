@@ -34,7 +34,7 @@ from tests.integration.helpers.kube import (
     assert_secret_value_equals,
     delete_resource,
     get_secret,
-    kubectl_json,
+    kubectl_object,
     wait_for_secret,
 )
 from tests.integration.helpers.secretsync import dump_secretsync_status
@@ -201,7 +201,7 @@ class TestSyncSecretsCustomResources:
             for entry in materialized:
                 cr_name = entry["secretSyncName"]
                 try:
-                    kubectl_json(["get", "secretsync", cr_name, "-n", aio_namespace])
+                    kubectl_object(["get", "secretsync", cr_name, "-n", aio_namespace])
                 except KubectlError as e:
                     pytest.fail(
                         f"SecretSync CR '{cr_name}' not retrievable in namespace "
@@ -222,7 +222,7 @@ class TestSyncSecretsCustomResources:
             step = assert_step_succeeded(sync_secret_result, name, "secretsync")
             spc_name = assert_output_exists(step, "spcResourceName")
             try:
-                kubectl_json(
+                kubectl_object(
                     [
                         "get",
                         "secretproviderclass",

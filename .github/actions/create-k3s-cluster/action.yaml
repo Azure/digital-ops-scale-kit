@@ -8,7 +8,9 @@
 #   - `set -euo pipefail` makes partial pipeline failures fail the step.
 #   - `kubectl wait --for=condition=Ready` instead of hand-rolled polling.
 #
-# Constraint: assumes a runner with systemd (GHA-hosted ubuntu-latest does).
+# Constraint: assumes a runner with systemd, such as GHA-hosted ubuntu-24.04.
+# On Ubuntu 26.04, use K3s v1.36.8, v1.37.4 or later. See "Pods restart with exit
+# code 139 on Ubuntu 26.04" in docs/troubleshooting.md.
 #
 # The default version tracks the minimum Kubernetes version Azure IoT Operations
 # validates against, rather than the newest k3s release. Qualifying at the floor

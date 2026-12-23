@@ -1,8 +1,8 @@
-# Copied from https://github.com/Azure-Samples/explore-iot-operations/blob/0072eb6cdd3602bbd48858f21cf097e36a6b0b7e/samples/quickstarts/opc-plc-deployment.yaml
+# Adapted from https://github.com/Azure-Samples/explore-iot-operations/blob/0072eb6cdd3602bbd48858f21cf097e36a6b0b7e/samples/quickstarts/opc-plc-deployment.yaml
 # Copyright (c) Microsoft Corporation.
 # SPDX-License-Identifier: MIT
 # Source, license and local changes are recorded in upstream-files.yaml.
-# To change this file, edit that record and run scripts/refresh-upstream-file.py.
+# To change this file, edit it and run scripts/refresh-upstream-file.py to record it.
 
 apiVersion: apps/v1
 kind: Deployment
@@ -23,7 +23,7 @@ spec:
     spec:
       containers:
       - name: opc-plc
-        image: mcr.microsoft.com/iotedge/opc-plc:2.12.48@sha256:e4b50a0496b56d2c036bbaca72ebd2f55e3eb9eb3ad27db080b78990b27032d4
+        image: mcr.microsoft.com/iotedge/opc-plc:2.15.14@sha256:533265435777c90bd7dca296f4045be6af748db9b17d2552062a8dca71032dcc
         args:
           - "--ph=opcplc-000000"
           - "--cdn=opcplc-000000"
@@ -41,6 +41,16 @@ spec:
           - "--drurs"
         ports:
         - containerPort: 50000
+        # The requests reserve node capacity. The simulator has no limits.
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+        readinessProbe:
+          tcpSocket:
+            port: 50000
+          initialDelaySeconds: 5
+          periodSeconds: 5
         volumeMounts:
           - name: opc-plc-default-application-cert
             mountPath: /app/pki/own
@@ -131,7 +141,7 @@ metadata:
   labels:
     app.kubernetes.io/component: opcplc-000000
 spec:
-  backoffLimit: 1
+  backoffLimit: 6
   template:
     spec:
       containers:
@@ -161,19 +171,51 @@ metadata:
 data:
   execute-commands.sh: |
     #!/bin/sh
+    set -eu
 
-    # wait 20 seconds for the resources to be created
-    sleep 20
+    # Each call to the API server is bounded. A read that fails is tried again, and a patch that fails ends
+    # the script, so the Job retries it whole. A repeated patch writes the same certificate. The bound is
+    # `timeout`, since kubectl's `--request-timeout` makes it ignore the pod's own cluster configuration.
+    wait_for_certificate() {
+      secret_name="$1"
+      attempts=0
+      while [ "$attempts" -lt 60 ]; do
+        encoded=$(timeout 10 kubectl -n azure-iot-operations get secret "$secret_name" -o jsonpath='{.data.tls\.crt}' 2>/dev/null || true)
+        if [ -n "$encoded" ]; then
+          printf '%s' "$encoded" | base64 -d
+          return 0
+        fi
+        attempts=$((attempts + 1))
+        sleep 5
+      done
+      echo "Timed out waiting for certificate Secret $secret_name" >&2
+      return 1
+    }
+
+    wait_for_secret() {
+      secret_name="$1"
+      attempts=0
+      while [ "$attempts" -lt 60 ]; do
+        if timeout 10 kubectl -n azure-iot-operations get secret "$secret_name" >/dev/null 2>&1; then
+          return 0
+        fi
+        attempts=$((attempts + 1))
+        sleep 5
+      done
+      echo "Timed out waiting for Secret $secret_name" >&2
+      return 1
+    }
 
     # Extract the OPC UA connector application instance certificate and add it to the OPC PLC trust list
-    cert=$(kubectl -n azure-iot-operations get secret aio-opc-opcuabroker-default-application-cert -o jsonpath='{.data.tls\.crt}' | base64 -d)
+    cert=$(wait_for_certificate aio-opc-opcuabroker-default-application-cert)
     data=$(kubectl create secret generic temp --from-literal=opcuabroker.crt="$cert" --dry-run=client -o jsonpath='{.data}')
-    kubectl patch secret opc-plc-trust-list -n azure-iot-operations -p "{\"data\": $data}"
+    timeout 10 kubectl patch secret opc-plc-trust-list -n azure-iot-operations -p "{\"data\": $data}"
 
     # Extract the OPC PLC application instance certificate and add it to the OPC UA connector trust list
-    cert=$(kubectl -n azure-iot-operations get secret opc-plc-default-application-cert -o jsonpath='{.data.tls\.crt}' | base64 -d)
+    cert=$(wait_for_certificate opc-plc-default-application-cert)
     data=$(kubectl create secret generic temp --from-literal=opcplc-000000.crt="$cert" --dry-run=client -o jsonpath='{.data}')
-    kubectl patch secret aio-opc-ua-broker-trust-list -n azure-iot-operations -p "{\"data\": $data}"
+    wait_for_secret aio-opc-ua-broker-trust-list
+    timeout 10 kubectl patch secret aio-opc-ua-broker-trust-list -n azure-iot-operations -p "{\"data\": $data}"
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -188,9 +230,15 @@ kind: Role
 metadata:
   name: opc-plc-000000-secret-access-role
   namespace: azure-iot-operations
+# The trust Job reads the two certificates and reads and patches the two trust lists, no other Secret.
 rules:
 - apiGroups: [""]
   resources: ["secrets"]
+  resourceNames: ["aio-opc-opcuabroker-default-application-cert", "opc-plc-default-application-cert"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["opc-plc-trust-list", "aio-opc-ua-broker-trust-list"]
   verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

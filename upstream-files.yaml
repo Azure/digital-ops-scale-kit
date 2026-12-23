@@ -8,7 +8,7 @@
 
 files:
   - path: workspaces/iot-operations/samples/opc-ua-solution/opc-plc-simulator.k8s
-    sha256: 5185220d7ed3e98bf8bb2820574ab65b1bf7c8fa2ba55224e3f4fe040abcb749
+    sha256: a6c2b19ded446f5d7ea757209c9e37c2eac4c4c6a7f3b911e5b46bb2a13b25ad
     upstream:
       repository: https://github.com/Azure-Samples/explore-iot-operations
       commit: 0072eb6cdd3602bbd48858f21cf097e36a6b0b7e
@@ -19,10 +19,11 @@ files:
     modifications:
       images:
         - from: mcr.microsoft.com/iotedge/opc-plc:latest
-          to: mcr.microsoft.com/iotedge/opc-plc:2.12.48@sha256:e4b50a0496b56d2c036bbaca72ebd2f55e3eb9eb3ad27db080b78990b27032d4
-          reason: Pins OPC PLC 2.12.48 by tag and digest.
+          to: mcr.microsoft.com/iotedge/opc-plc:2.15.14@sha256:533265435777c90bd7dca296f4045be6af748db9b17d2552062a8dca71032dcc
+          reason: Pins OPC PLC 2.15.14 by tag and digest.
+      edits: Gives the simulator resource requests and a TCP readiness probe on its OPC UA port. The trust Job bounds each call to the API server, waits for both certificates and the connector's trust list, retries up to six times, and keeps the upstream kubectl image, as earlier deployments applied it, because a Job's pod template cannot change in place. Its Role grants get on the two certificate Secrets and get and patch on the two trust lists only.
   - path: workspaces/iot-operations/samples/resource-set-composition/opc-plc.k8s
-    sha256: 9af25ce5272943bf5fb152f349d859b3a44f77919833b798a0493e42aae938f7
+    sha256: d12d7f04f49e2318a914d1410def05d84eca11290848a8b7ecc0de225021d626
     upstream:
       repository: https://github.com/Azure-Samples/explore-iot-operations
       commit: 0072eb6cdd3602bbd48858f21cf097e36a6b0b7e
@@ -33,6 +34,6 @@ files:
     modifications:
       images:
         - from: mcr.microsoft.com/iotedge/opc-plc:latest
-          to: mcr.microsoft.com/iotedge/opc-plc:2.12.48@sha256:e4b50a0496b56d2c036bbaca72ebd2f55e3eb9eb3ad27db080b78990b27032d4
-          reason: Pins OPC PLC 2.12.48 by tag and digest.
-      edits: Renames the objects to resource-set-opc-plc so they run beside the OPC UA solution sample's simulator, and the trust Job waits for both certificates. The Job pins kubectl v1.27.1 by digest alone, as earlier deployments applied it, because a Job's pod template cannot change in place.
+          to: mcr.microsoft.com/iotedge/opc-plc:2.15.14@sha256:533265435777c90bd7dca296f4045be6af748db9b17d2552062a8dca71032dcc
+          reason: Pins OPC PLC 2.15.14 by tag and digest.
+      edits: Renames the objects to resource-set-opc-plc so they run beside the OPC UA solution sample's simulator, and gives the simulator resource requests and a TCP readiness probe on its OPC UA port. The trust Job bounds each call to the API server, waits for both certificates and the connector's trust list, retries up to six times and pins kubectl v1.27.1 by digest alone, as earlier deployments applied it, because a Job's pod template cannot change in place. Its Role grants get on the two certificate Secrets and get and patch on the two trust lists only.

@@ -533,6 +533,21 @@ These need action only in uncommon cases.
   999999999, and `deploy` checks the ones it needs before it submits
   anything. For the old meaning of zero or less in
   `SITEOPS_WAIT_MAX_CONSECUTIVE_ERRORS`, use `1`.
+- `BadIdentityTokenRejected`: the simulators in the OPC UA solution and
+  resource set composition samples now run OPC PLC 2.15.14, which has no built
+  in user accounts, so no client can sign in with a published default
+  password. The samples connect anonymously and need no action. If your own
+  client signs in as `user1` or `sysadmin`, set an account in your copy of the
+  simulator manifest, with the arguments `--du` and `--dc` for a user or
+  `--au` and `--ac` for an administrator, and take the password from a
+  Kubernetes Secret. If the OPC UA solution sample's
+  telemetry never arrived in an earlier installation, its trust Job may have
+  finished with empty certificates. The Job now waits for them, but a finished
+  Job does not run again. Deploy the v1.0.0b8 sample first, which updates the
+  script that the Job runs. Then run
+  `kubectl delete job opcplc-000000-execute-mutual-trust -n azure-iot-operations`
+  on the same Site's cluster and deploy the sample again. In the other order, the new Job can start with
+  the old script.
 - `update-extensions would apply AIO`: every AIO version change that
   `aio-upgrade` makes now passes its upgrade path check, so custom content
   that sets `aioVersion` or

@@ -790,7 +790,9 @@ jobs:
     name: ${{ needs.prep.outputs.candidate-mode == 'true' && format('Site case ({0})', fromJSON('{"disabled":"site-aio","enabled":"site-combined","existing":"site-existing-secretsync"}')[matrix.secret-sync-mode]) || format('e2e ({0}, {1}{2}{3})', matrix.aio-release, matrix.secret-sync-mode, matrix.opcua-mode == 'Disabled' && ', OPC UA Disabled' || '', (needs.prep.outputs.role-assignment-mode == 'skip-all' || needs.prep.outputs.role-assignment-mode == 'storage-existing') && format(', roles {0}', needs.prep.outputs.role-assignment-mode) || '') }}
     needs: [prep, site-groups]
     if: ${{ !cancelled() && needs.prep.result == 'success' && needs.site-groups.result == 'success' }}
-    runs-on: ubuntu-latest
+    # The lowest Ubuntu that AIO is validated on, as the K3s version is. On Ubuntu 26.04 that K3s can block signals
+    # inside a container, which can stop the .NET simulators with exit code 139.
+    runs-on: ubuntu-24.04
     environment: ${{ inputs.environment }}
     permissions:
       contents: read
