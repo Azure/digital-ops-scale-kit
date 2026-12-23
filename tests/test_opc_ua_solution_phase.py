@@ -169,7 +169,8 @@ def test_a_simulator_without_exactly_one_pod_is_a_warning(finish_phase, count):
         finish_phase([_pod(name=f"opc-plc-{index}", restarts=0) for index in range(count)])
 
 
-def test_a_simulator_that_never_becomes_ready_reports_its_state(monkeypatch):
+@pytest.mark.parametrize("check", ["test_simulator_deployment_ready", "test_simulator_runs_the_recorded_image"])
+def test_a_simulator_that_never_becomes_ready_reports_its_state(monkeypatch, check):
     selectors = []
     _cluster(monkeypatch, selectors=selectors)
     monkeypatch.setattr(phase, "site_names", lambda _result: [SITE])
@@ -180,9 +181,7 @@ def test_a_simulator_that_never_becomes_ready_reports_its_state(monkeypatch):
     monkeypatch.setattr(phase, "wait_for_deployment_ready", never_ready)
 
     with pytest.raises(pytest.fail.Exception) as failure:
-        phase.TestOpcUaSolutionSimulatorRuntime().test_simulator_deployment_ready(
-            None, "namespace", None
-        )
+        getattr(phase.TestOpcUaSolutionSimulatorRuntime(), check)(None, "namespace", None)
 
     message = str(failure.value)
     assert failure.value.__suppress_context__ and not failure.value.pytrace, "More than the message is printed."
@@ -398,15 +397,37 @@ def test_one_resource_in_place_of_the_templates_is_unreadable_rather_than_none(m
         )
 
 
-def test_a_list_in_place_of_the_simulator_deployment_is_unreadable(monkeypatch):
-    _answer(monkeypatch, {"kind": "List", "metadata": {}, "items": []})
+@pytest.mark.parametrize("terminating", [True, False], ids=["terminating", "serving"])
+def test_only_an_old_pod_that_is_not_shutting_down_fails_the_image_check(monkeypatch, terminating):
+    """A completed rollout leaves the old pod in phase `Running` until its containers stop."""
+    labels = {"app.kubernetes.io/component": "opcplc-000000"}
+    images = {"new": phase._recorded_simulator_image(), "old": "mcr.microsoft.com/iotedge/opc-plc:2.12.48"}
+    pods = [
+        {"metadata": {"name": name}, "spec": {"containers": [{"image": image}]}, "status": {"phase": "Running"}}
+        for name, image in images.items()
+    ]
+    if terminating:
+        pods[1]["metadata"]["deletionTimestamp"] = "2026-12-22T18:00:00Z"
+    counts = dict.fromkeys(("replicas", "updatedReplicas", "readyReplicas", "availableReplicas"), 1)
+    deployment = {
+        "metadata": {"name": "opc-plc-000000", "generation": 2},
+        "spec": {"replicas": 1, "selector": {"matchLabels": labels},
+                 "template": {"spec": {"containers": [{"image": images["new"]}]}}},
+        "status": {"observedGeneration": 2, **counts},
+    }
+    monkeypatch.setattr(phase, "site_names", lambda _result: [SITE])
+    monkeypatch.setattr(kube, "kubectl_json", lambda args, **_kwargs: (
+        {"items": pods} if args[1] == "pods" else deployment
+    ))
 
-    with pytest.raises(kube.KubectlError) as failure:
-        phase.TestOpcUaSolutionSimulatorRuntime().test_simulator_runs_the_recorded_image(
-            None, "ns", None
-        )
+    def check():
+        phase.TestOpcUaSolutionSimulatorRuntime().test_simulator_runs_the_recorded_image(None, "ns", None)
 
-    assert kube.error_category(failure.value) == "unreadable output"
+    if terminating:
+        check()
+    else:
+        with pytest.raises(AssertionError, match="the running simulator pods use"):
+            check()
 
 
 def test_a_cleanup_that_fails_after_a_failure_keeps_the_failure(monkeypatch):

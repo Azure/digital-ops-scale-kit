@@ -1151,6 +1151,37 @@ def _is_not_found_text(text: str) -> bool:
     return _primary_reason(text) == "NotFound" or "NotFound" == text.strip()
 
 
+def _rollout_pending(deployment: dict[str, Any]) -> str | None:
+    """What a Deployment's rollout still waits for, or None once it is complete.
+
+    The rule is that of `kubectl rollout status`. The counts leave out pods that are terminating,
+    so an old pod can still be shutting down when the rollout is complete.
+
+    Raises:
+        TimeoutError: if the rollout exceeded its progress deadline.
+    """
+    metadata, spec = deployment.get("metadata", {}), deployment.get("spec", {})
+    status = deployment.get("status", {})
+    if metadata.get("generation", 0) > status.get("observedGeneration", 0):
+        return "the controller to observe the new spec"
+    for condition in status.get("conditions") or []:
+        if condition.get("type") == "Progressing" and condition.get("reason") == "ProgressDeadlineExceeded":
+            raise TimeoutError(
+                f"The rollout exceeded its progress deadline. Last status: {json.dumps(status)}"
+            )
+    wanted = spec.get("replicas") or 0
+    total = status.get("replicas") or 0
+    updated = status.get("updatedReplicas") or 0
+    available = status.get("availableReplicas") or 0
+    if updated < wanted:
+        return f"new pods to be created ({updated} of {wanted})"
+    if total > updated:
+        return f"old pods to start terminating ({total - updated} left)"
+    if available < updated:
+        return f"new pods to become available ({available} of {updated})"
+    return None
+
+
 def wait_for_deployment_ready(
     name: str,
     namespace: str,
@@ -1159,7 +1190,8 @@ def wait_for_deployment_ready(
     timeout: int = 300,
     interval: int = 5,
 ) -> dict[str, Any]:
-    """Poll a Deployment until `.status.readyReplicas` >= `min_ready_replicas`.
+    """Poll a Deployment until its rollout is complete and `.status.readyReplicas` >=
+    `min_ready_replicas`, so a pod of an earlier version does not count.
 
     Args:
         name: Deployment name.
@@ -1172,18 +1204,21 @@ def wait_for_deployment_ready(
         Parsed Deployment resource at the moment the predicate became true.
 
     Raises:
-        TimeoutError: if the Deployment never reaches the ready replica count.
+        TimeoutError: if the rollout does not complete with the ready replica count in time, or at
+            once if it exceeded its progress deadline.
     """
     deadline = time.monotonic() + timeout
     last_status: dict[str, Any] = {}
+    pending: str | None = None
     last_error: str | None = None
     while time.monotonic() < deadline:
         try:
             deploy = kubectl_object(["get", "deployment", name, "-n", namespace])
             last_status = deploy.get("status", {})
             last_error = None
+            pending = _rollout_pending(deploy)
             ready = last_status.get("readyReplicas", 0) or 0
-            if ready >= min_ready_replicas:
+            if pending is None and ready >= min_ready_replicas:
                 return deploy
         except KubectlError as e:
             last_error = f"kubectl error during poll: {error_category(e)}"
@@ -1197,8 +1232,10 @@ def wait_for_deployment_ready(
         observation = last_error
     else:
         observation = f"Last status: {json.dumps(last_status)}"
+    if pending:
+        observation = f"The rollout waits for {pending}. {observation}"
     raise TimeoutError(
-        f"Deployment `{name}` in `{namespace}` did not reach "
+        f"Deployment `{name}` in `{namespace}` did not finish its rollout with "
         f"readyReplicas>={min_ready_replicas} within {timeout}s. {observation}"
     )
 

@@ -476,6 +476,27 @@ class TestOpcUaSolutionCrossManifestJoin:
                 ))
 
 
+def _wait_for_simulator(namespace: str, site_name: str) -> dict:
+    """The simulator's Deployment once its rollout is complete, or a failure that shows its state."""
+    try:
+        return wait_for_deployment_ready(
+            SIMULATOR_DEPLOYMENT_NAME,
+            namespace,
+            min_ready_replicas=1,
+            timeout=300,
+            interval=10,
+        )
+    except _READ_ERRORS as e:
+        closed, logs = simulator_sections(namespace, SIMULATOR_SELECTOR, site_name)
+        fail_unchained(
+            f"Site '{site_name_for_output(site_name)}': simulator deployment "
+            f"`{SIMULATOR_DEPLOYMENT_NAME}` in `{namespace}` never became Ready.",
+            closed,
+            f"[Readiness wait]\n{text_for_output(str(e), site_name)}",
+            logs,
+        )
+
+
 class TestOpcUaSolutionSimulatorRuntime:
     """Validate the OPC PLC simulator is actually running on the cluster.
 
@@ -489,25 +510,9 @@ class TestOpcUaSolutionSimulatorRuntime:
     def test_simulator_deployment_ready(
         self, opc_ua_solution_result, aio_namespace, kubectl_available
     ):
-        """The opc-plc-000000 Deployment must reach `readyReplicas` >= 1."""
+        """The opc-plc-000000 Deployment must finish its rollout with `readyReplicas` >= 1."""
         for name in site_names(opc_ua_solution_result):
-            try:
-                wait_for_deployment_ready(
-                    SIMULATOR_DEPLOYMENT_NAME,
-                    aio_namespace,
-                    min_ready_replicas=1,
-                    timeout=300,
-                    interval=10,
-                )
-            except _READ_ERRORS as e:
-                closed, logs = simulator_sections(aio_namespace, SIMULATOR_SELECTOR, name)
-                fail_unchained(
-                    f"Site '{site_name_for_output(name)}': simulator deployment "
-                    f"`{SIMULATOR_DEPLOYMENT_NAME}` in `{aio_namespace}` never became Ready.",
-                    closed,
-                    f"[Readiness wait]\n{text_for_output(str(e), name)}",
-                    logs,
-                )
+            _wait_for_simulator(aio_namespace, name)
 
     def test_simulator_service_has_endpoints(
         self, opc_ua_solution_result, aio_namespace, kubectl_available
@@ -543,13 +548,12 @@ class TestOpcUaSolutionSimulatorRuntime:
 
         The upstream manifest uses `opc-plc:latest`. A Deployment and running
         pods with the recorded tag and digest show that the step applied the
-        copy that the workspace carries.
+        copy that the workspace carries. A pod of an earlier version that is still
+        shutting down after the rollout is left out.
         """
         expected = _recorded_simulator_image()
         for name in site_names(opc_ua_solution_result):
-            deployment = kubectl_object(
-                ["get", "deployment", SIMULATOR_DEPLOYMENT_NAME, "-n", aio_namespace]
-            )
+            deployment = _wait_for_simulator(aio_namespace, name)
             spec = deployment.get("spec", {})
             template = [
                 container.get("image")
@@ -564,6 +568,7 @@ class TestOpcUaSolutionSimulatorRuntime:
                     label_selector=",".join(f"{key}={value}" for key, value in sorted(labels.items())),
                 )
                 if pod.get("status", {}).get("phase") == "Running"
+                and not pod.get("metadata", {}).get("deletionTimestamp")
             ]
             assert template == [expected], (
                 f"Site '{site_name_for_output(name)}': the simulator Deployment uses {template}, not the "

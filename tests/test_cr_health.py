@@ -585,6 +585,36 @@ def test_a_wait_outlasts_one_call_that_never_ends(monkeypatch, wait, answer):
     assert len(calls) > 1
 
 
+@pytest.mark.parametrize("earlier", [
+    _deployment(generation=3),
+    _deployment(updatedReplicas=0),
+    _deployment(replicas=2),
+    _deployment(replicas=2, updatedReplicas=1, readyReplicas=2, availableReplicas=2),
+    _deployment(availableReplicas=0),
+], ids=["spec-not-observed", "no-new-pod", "old-pod-serves", "both-ready", "new-pod-unavailable"])
+def test_a_ready_pod_of_an_earlier_version_does_not_end_the_deployment_wait(monkeypatch, earlier):
+    calls = _replies(monkeypatch, earlier, _deployment())
+
+    assert kube.wait_for_deployment_ready("simulator", "ns", timeout=10) == _deployment()
+    assert len(calls) == 2
+
+
+def test_a_rollout_that_does_not_finish_says_what_it_waits_for(monkeypatch):
+    _replies(monkeypatch, _deployment(replicas=2))
+
+    with pytest.raises(TimeoutError, match=r"waits for old pods to start terminating \(1 left\)"):
+        kube.wait_for_deployment_ready("simulator", "ns", timeout=5)
+
+
+def test_a_rollout_past_its_progress_deadline_fails_at_once(monkeypatch):
+    conditions = [{"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"}]
+    calls = _replies(monkeypatch, _deployment(conditions=conditions))
+
+    with pytest.raises(TimeoutError, match="exceeded its progress deadline"):
+        kube.wait_for_deployment_ready("simulator", "ns", timeout=10)
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize(("error", "category", "repeated"), [
     (_LIMITS["no-answer"], "timeout", True),
     ("Error from server (Forbidden): jobs is forbidden", "forbidden", False),
