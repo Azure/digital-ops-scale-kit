@@ -2609,6 +2609,7 @@ def _strict_json(text: str):
     # Python writes no integer of more than 4,300 digits in decimal.
     (f"[{HUGE:#x}, {{? {-HUGE:#x} : a}}]", [f"{HUGE:#x}", {f"{-HUGE:#x}": "a"}]),
     ("[.nan, {2026-01-01: .inf}]", [".nan", {"2026-01-01": ".inf"}]),
+    (f"[!!set {{b, a, {HUGE:#x}, .inf, 2026-01-01, 2, true}}]", [[".inf", f"{HUGE:#x}", "2026-01-01", "a", "b", 2, True]]),
     # Keys that read the same as text keep each entry, as a key and value pair.
     ('{2: a, "2": b}', [[2, "a"], ["2", "b"]]),
     ('{true: a, "true": b}', [[True, "a"], ["true", "b"]]),

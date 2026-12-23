@@ -261,16 +261,24 @@ class _NamedText(io.StringIO):
         self.name = name
 
 
+def _at_start(stream: io.TextIOBase) -> bool:
+    try:
+        return stream.tell() == 0
+    except OSError:
+        return False
+
+
 def _within_bytes(stream: Any) -> str | bytes | _NamedText:
     """Return `stream` as text or bytes within the size limit, reading at most one byte past it from a file.
 
-    A text file is measured in the bytes it holds, read from its binary
-    buffer before decoding, so newline translation and multibyte characters
-    change neither the limit nor how much is read. The text keeps the file's
-    name for the marks of an error.
+    A text file at its start is measured in the bytes it holds, read from its
+    binary buffer before decoding, so newline translation and multibyte
+    characters change neither the limit nor how much is read. One that was read
+    in part holds decoded text that its buffer has passed, so the rest is read
+    as text. The text keeps the file's name for the marks of an error.
     """
     name = getattr(stream, "name", None)
-    buffer = getattr(stream, "buffer", None) if isinstance(stream, io.TextIOBase) else None
+    buffer = getattr(stream, "buffer", None) if isinstance(stream, io.TextIOBase) and _at_start(stream) else None
     content: Any
     if buffer is not None:
         content = buffer.read(MAX_BYTES + 1)

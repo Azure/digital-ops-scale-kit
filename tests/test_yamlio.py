@@ -266,6 +266,16 @@ class TestParserLimits:
         assert refused.value.problem == "found a value that its type cannot hold. Correct it, or quote it to keep it as text."
         assert refused.value.context is None
 
+    def test_a_file_that_was_read_in_part_is_parsed_from_where_the_reading_stopped(self, tmp_path):
+        path = tmp_path / "site.yaml"
+        path.write_text("# caf\u00e9\nname: caf\u00e9\nkept: 1\n", encoding="utf-8")
+        with open(path, encoding="utf-8") as stream:
+            stream.readline()
+            assert yamlio.load(stream) == {"name": "caf\u00e9", "kept": 1}
+        with open(path, encoding="utf-8") as stream:
+            next(stream)
+            assert yamlio.load(stream) == {"name": "caf\u00e9", "kept": 1}
+
     def test_a_limit_is_reported_before_a_duplicate_key(self):
         with pytest.raises(yamlio.YamlStructureLimitError):
             yamlio.load("k: 1\nk: " + "[" * 200 + "1" + "]" * 200 + "\n")
