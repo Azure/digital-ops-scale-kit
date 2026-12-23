@@ -17,6 +17,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -48,6 +49,7 @@ SKIP_ALL_PHASES = ("aio-install", "enable-secretsync", "sync-secrets", "opc-ua-s
 
 def _load(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -102,7 +104,7 @@ def test_install_grants_use_the_template_scopes_principals_and_names():
                                                    roles.DEVICE_REGISTRY_ADMINISTRATOR)
 
 
-def _run(**operations):
+def _run(**operations) -> Any:
     """A run for one Site named plant, with each step's outputs."""
     steps = tuple(
         type("Operation", (), {"identity": type("Identity", (), {"step": step})(),
@@ -275,7 +277,7 @@ def test_the_grant_stage_reads_every_scope_before_its_first_grant(monkeypatch):
     assert isinstance(granted[grants[3]], RuntimeError)
     names = [granted[grant] for grant in grants[:3]]
     assert len(set(names)) == 3 and not {grant.content_name for grant in grants} & set(names)
-    assert all(str(uuid.UUID(name)) == name for name in names)
+    assert all(str(uuid.UUID(str(name))) == name for name in names)
 
 
 def test_a_grant_never_runs_past_its_budget(monkeypatch):
@@ -482,7 +484,7 @@ def test_the_guide_lists_the_roles_each_mode_grants_as_the_setup_guide_does():
 def test_the_input_is_documented_and_defaults_to_managed():
     workflow = _workflow()
     assert dispatch_inputs(workflow)["role-assignment-modes"] == "managed"
-    assert len(workflow.get("on", workflow.get(True))["workflow_dispatch"]["inputs"]) <= 25
+    assert len(workflow.get("on", workflow.get(True, {}))["workflow_dispatch"]["inputs"]) <= 25
     guide = (ROOT / "docs" / "e2e-testing.md").read_text(encoding="utf-8")
     assert "| `role-assignment-modes` | `managed` |" in guide
     dispatches = []
@@ -557,6 +559,7 @@ def _invoke(argv: list[str]) -> int:
     with patch.object(sys, "argv", ["siteops", *argv]):
         with pytest.raises(SystemExit) as stopped:
             main()
+    assert isinstance(stopped.value.code, int)
     return stopped.value.code
 
 
@@ -907,7 +910,7 @@ def test_a_failed_route_check_shows_allowlisted_outcomes_only(tmp_path, change, 
     """After a successful pin, whose log names the runner's project path, a route that v1.0.0b7 did not
     refuse is reported by fixed fields, never by its JSON, its stderr or the pin log."""
     private = _private(tmp_path)
-    results = {route: _refused(route, VERSION) for route in ROUTES}
+    results: dict[str, Any] = {route: _refused(route, VERSION) for route in ROUTES}
     if change == "accepted":
         results["deploy"].update(status="succeeded", diagnostics=[])
     elif change == "private":
@@ -1048,7 +1051,7 @@ def test_the_skip_all_grant_check_needs_only_the_stage_assignment(monkeypatch):
 def test_the_saved_site_check_reads_the_file_in_the_extra_site_directory(tmp_path, monkeypatch):
     monkeypatch.setenv(roles.MODE_ENV, "skip-all")
     result = type("Result", (), {"sites": (type("Site", (), {"target": "plant"})(),)})()
-    request = _Request({"aio_install_result": result})
+    request: Any = _Request({"aio_install_result": result})
     document = {"requiredFeatures": [FEATURE], "parameters": {"skipAllRoleAssignments": True},
                 "properties": {"deployOptions": {"enableSecretSync": True}}}
     (tmp_path / "plant.yaml").write_text(yaml.safe_dump(document), encoding="utf-8")
@@ -1095,7 +1098,7 @@ def test_the_storage_existing_stage_waits_for_the_grant_after_the_redeploy(monke
     monkeypatch.setattr(roles, "grant_stage", lambda grants: ({grant.scope: []}, {grant: "foreign"}))
     monkeypatch.setattr(roles, "wait_for_assignment", lambda grant: waited.append(grant) or [{"name": "foreign"}])
     observed, result, after = roles.storage_existing_stage(
-        _Request({"aio_install_result": install}), Orchestrator(), "name=plant", INSTALL, WORKSPACE,
+        cast(Any, _Request({"aio_install_result": install})), Orchestrator(), "name=plant", INSTALL, WORKSPACE,
     )
     assert observed == {"plant": (grant, [], "foreign")} and result is redeploy and deployed == [["plant"]]
     assert waited == [grant] and after == {"plant": [{"name": "foreign"}]}
@@ -1203,7 +1206,7 @@ def _fail_role_check(case: str, monkeypatch, tmp_path) -> None:
             "parameters": {"skipAllRoleAssignments": True}, "properties": {"deployOptions": {"enableSecretSync": True}},
         }), encoding="utf-8")
         result = _Private(sites=(_Private(target="plant-a"),))
-        roles.check_saved_sites(_Request({"aio_install_result": result}), [tmp_path])
+        roles.check_saved_sites(cast(Any, _Request({"aio_install_result": result})), [tmp_path])
     elif case == "assigned before the grant stage":
         roles.check_no_role_assigned({"plant-a": ([grant], {grant.scope: [row]}, {})})
     elif case == "another assignment after the grant stage":

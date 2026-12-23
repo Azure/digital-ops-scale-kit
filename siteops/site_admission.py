@@ -19,20 +19,23 @@ import copy
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timezone
-from pathlib import Path
-from typing import Any
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path, PosixPath, WindowsPath
+from typing import Any, cast
 
 from siteops import name_matching
 from siteops.content_interface import ContentInterface, RenamedSitePath, site_path_segments
 from siteops.diagnostics import ContentDiagnostic, ContentError
 from siteops.models import (
+    SITE_TOO_LARGE,
     SITE_VALUE_ABSENT,
     Site,
     SiteLayer,
+    is_nested_site_file,
     read_site_value,
     site_containers,
     value_digest,
+    value_kind,
 )
 from siteops.workspace_compatibility import (
     FEATURE_NAME_GUIDANCE,
@@ -53,18 +56,22 @@ _KINDS = {bool: ("a boolean", "true or false", "Write true or false without quot
 class Admission:
     """The outcome of admitting one Site.
 
-    `site` is the admitted Site, or None when a diagnostic refuses it.
+    `copy` is the private copy that admission read, refused or not, or None
+    when admission refused the Site before it took the copy. A caller that
+    still checks a refused Site reads this copy, never the Site it passed.
     `renamed` holds one local warning for each renamed setting the Site uses.
     `needed` lists the features the Site must add for the settings it uses.
-    `name` is the name of the copy that admission read, refused or not, or
-    None when admission refused the Site before it took the copy.
     """
 
-    site: Site | None
+    copy: Site | None
     diagnostics: tuple[ContentDiagnostic, ...] = ()
     renamed: tuple[str, ...] = ()
     needed: tuple[str, ...] = ()
-    name: str | None = None
+
+    @property
+    def site(self) -> Site | None:
+        """The admitted Site, or None when a diagnostic refuses it."""
+        return None if self.diagnostics else self.copy
 
 
 def feature_diagnostics(site: Site, provided: frozenset[str]) -> tuple[ContentDiagnostic, ...]:
@@ -128,9 +135,7 @@ def _containers(data: Any) -> dict[str, Any]:
     """
     if not isinstance(data, dict):
         return {}
-    # A file carries `spec` or `metadata` only in the nested shape, since loading refuses a Site that
-    # mixes the shapes, so an overlay that sets only one of them is still read in the nested shape.
-    if "spec" in data or "metadata" in data:
+    if is_nested_site_file(data):
         found: dict[str, Any] = {}
         if "spec" in data:
             for key in ("parameters", "properties"):
@@ -145,6 +150,30 @@ def _containers(data: Any) -> dict[str, Any]:
                 found["labels"] = data["metadata"]["labels"]
         return found
     return {key: data[key] for key in ("labels", "parameters", "properties") if key in data}
+
+
+def cleared_labels_warnings(layers: Iterable[SiteLayer]) -> tuple[str, ...]:
+    """Return a local warning for each file whose bare `labels:` clears the labels that earlier files set.
+
+    `labels:` with no value reads as an empty mapping, which merges, except
+    in a nested file without a `spec` mapping, where v1.0.0b7 reads it as
+    null, which replaces what earlier files set.
+    """
+    warnings = []
+    setters: list[str] = []
+    for layer in layers:
+        labels = _containers(layer.data).get("labels", {})
+        if isinstance(labels, dict):
+            if labels:
+                setters.append(layer.origin)
+            continue
+        if setters and labels is None and isinstance(layer.data.get("metadata"), dict):
+            warnings.append(
+                f"{layer.origin} writes `labels:` with no value under `metadata` and has no `spec` mapping, so it "
+                f"clears the labels that {_files(setters)} set. Add `spec: {{}}` to keep them, or remove `labels:`."
+            )
+        setters = []
+    return tuple(warnings)
 
 
 def _same(first: Any, second: Any) -> bool:
@@ -236,22 +265,60 @@ def private_site_copy(site: Site) -> Site:
     The copy holds each mapping and list once at each path, so a write at
     one path never reaches another path that YAML aliases or Python
     references made share it. Admission and the plan each take one before
-    they read a Site that a caller passes.
+    they read a Site that a caller passes. A Site is exactly a `Site` and
+    holds only what the Site loaders build, so no code of a caller's own
+    class runs here or in a later check.
 
     Raises:
-        ContentError: `content.site-too-large`, when the Site, a file it
-            merged or its `requiredFeatures`, holds more than 100,000 values,
-            counting each use of a YAML alias, nests more than 100 levels
-            deep, or holds a value that contains itself, and
-            `content.invalid-type` when it holds a key or value of a type
-            that no Site file can hold.
+        ContentError: `content.site-too-large` or `content.invalid-type`, as
+            `bounded_site_value` raises it for each field and each file the
+            Site merged. `content.invalid-type` too, when the object is of
+            another class than `Site`, or carries file layers that loading did
+            not build.
     """
-    containers = bounded_site_value(site_containers(site), f"Site '{site.name}'")
-    features = bounded_site_value(tuple(site.required_features), f"Site '{site.name}'")
-    layers = tuple(
-        replace(layer, data=bounded_site_value(layer.data, layer.origin, layer.path)) for layer in site._layers
+    if type(site) is not Site:
+        raise ContentError(
+            f"A Site passed from Python is of type {_type_name(type(site))}. Pass a plain `siteops.models.Site` that "
+            "holds the same values.", code="content.invalid-type", subject="site",
+        )
+    name = bounded_site_value({"name": site.name}, "A Site passed from Python")["name"]
+    owner = f"Site '{name}'"
+    files = site._layers
+    if type(files) is not tuple or not all(
+        type(layer) is SiteLayer
+        and (layer.path is None or type(layer.path) is PosixPath or type(layer.path) is WindowsPath)
+        for layer in files
+    ):
+        raise ContentError(
+            f"{owner} carries file layers in a form that Site Ops does not build. Load the Site again, or build it "
+            "without `_layers`.", code="content.invalid-type", subject="site",
+        )
+    target = bounded_site_value(
+        {"subscription": site.subscription, "resource_group": site.resource_group, "location": site.location}, owner,
     )
-    return replace(site, **containers, required_features=features, _layers=layers)
+    containers = bounded_site_value(
+        {"labels": site.labels, "parameters": site.parameters, "properties": site.properties}, owner,
+    )
+    features = _features_copy(site.required_features, owner)
+    layers = []
+    for layer in files:
+        origin = bounded_site_value({"origin": layer.origin}, owner)["origin"]
+        layers.append(SiteLayer(
+            origin, bounded_site_value(layer.data, origin, layer.path), _features_copy(layer.features, origin),
+            layer.path,
+        ))
+    return Site(name=name, **target, **containers, required_features=features, _layers=tuple(layers))
+
+
+def _features_copy(features: Any, owner: str) -> tuple[Any, ...]:
+    """Return a private copy of required features, each checked later as a feature name."""
+    copied = bounded_site_value({"required_features": features}, owner)["required_features"]
+    if not isinstance(copied, (tuple, list, set)):
+        raise ContentError(
+            f"{owner} holds required features of type {type(copied).__name__}. Use a tuple of feature names.",
+            code="content.invalid-type", subject="site",
+        )
+    return tuple(copied)
 
 
 # Far above the values any Site holds, so a value that YAML aliases repeat
@@ -261,112 +328,87 @@ _MAX_SITE_VALUES = 100_000
 # that the walk and every later step that recurses into a value stay well
 # within Python's recursion limit.
 _MAX_SITE_DEPTH = 100
-SITE_TOO_LARGE = "content.site-too-large"
-# The types the Site loaders build, and so the only ones a Site holds: what the
-# YAML loader's constructors build, which a test derives from its constructor
-# table, and of which the JSON loaders for answer and parameter files build a
-# subset. A mapping, a list, the tuples that !!pairs and !!omap hold and the
-# set that !!set loads are walked, so each member counts toward the limits. A
-# subclass of one of these types, such as OrderedDict or a string enum, is
-# read as that type.
+# The exact types the Site loaders build, and so the only ones a Site holds:
+# what the YAML loader's constructors build, which a test derives from its
+# constructor table, and of which the JSON loaders for answer and parameter
+# files build a subset. `!!pairs` and `!!omap` hold tuples, and `!!set` is a
+# set. Each member of a collection counts toward the limits.
 _SITE_COLLECTIONS = (dict, list, tuple, set)
 _SITE_SCALARS = (type(None), bool, int, float, str, bytes, date, datetime)
-_SITE_FORMS = "mappings, lists, tuples, sets, strings, numbers, booleans, null, dates or bytes"
-_UNSUPPORTED = object()
+# Types are compared by identity, since a metaclass can say that its type equals one of these.
+_SITE_COLLECTION_IDS = frozenset(map(id, _SITE_COLLECTIONS))
+_SITE_SCALAR_IDS = frozenset(map(id, _SITE_SCALARS))
 
 
-def _plain_scalar(node: Any) -> Any:
-    """Return a scalar that the Site loaders build, as its own type, or `_UNSUPPORTED` for any other value.
+def _type_name(kind: type) -> str:
+    """Return the name of a type, without a `__name__` that its metaclass defines."""
+    return str.__str__(type.__dict__["__name__"].__get__(kind))
 
-    A subclass is read through its base type's own methods, so no override
-    runs and a `(str, Enum)` member gives its value. A date and time keeps
-    only a fixed offset, the one time zone that YAML builds. The type is
-    read with `type()`, never `isinstance`, which an object's `__class__`
-    can claim.
-    """
-    kind = type(node)
-    if kind in _SITE_SCALARS and kind is not datetime:
-        return node
-    if issubclass(kind, datetime):
-        zone = datetime.tzinfo.__get__(node)
-        if zone is not None and type(zone) is not timezone:
-            return _UNSUPPORTED
-        if kind is datetime:
-            return node
-        parts = (getattr(datetime, part).__get__(node)
-                 for part in ("year", "month", "day", "hour", "minute", "second", "microsecond"))
-        return datetime(*parts, zone, fold=datetime.fold.__get__(node))
-    if issubclass(kind, date):
-        return date(date.year.__get__(node), date.month.__get__(node), date.day.__get__(node))
-    if issubclass(kind, str):
-        return str.__str__(node)
-    if issubclass(kind, int):
-        return int.__int__(node)
-    if issubclass(kind, float):
-        return float.__float__(node)
-    if issubclass(kind, bytes):
-        return bytes(memoryview(node))
-    return _UNSUPPORTED
+
+def _other_time_zone(moment: datetime) -> str | None:
+    """Name the time zone of a date and time unless the loader builds it: none, or a fixed offset without a name."""
+    zone = moment.tzinfo
+    if zone is None:
+        return None
+    if type(zone) is not timezone:
+        return _type_name(type(zone))
+    # The arguments that build the zone again, a name only when it has one.
+    offset, *name = cast(Any, zone).__getinitargs__()
+    return "named" if name else None if type(offset) is timedelta else _type_name(type(offset))
 
 
 def bounded_site_value(value: Any, owner: str, source: Path | None = None) -> Any:
-    """Copy a value so that each collection in it sits at one path, holding only what a Site file can hold.
+    """Copy a value so that each collection in it sits at one path, holding only what the Site loaders build.
 
     Loading reads each Site file through this before any merge, provenance
     walk or listing reads it, and admission and the plan read a Site and
     its files through it again, since a Site built in Python was never
-    loaded. Each key and value is one of the types the Site loaders build,
-    and a subclass of one is copied as that type. A mapping key that is a
-    tuple is read as a value is, and any other key keeps its value.
+    loaded. A key or value of any other class, a subclass included, is
+    refused before any of its code runs, since only that code knows what the
+    value means.
 
     Raises:
         ContentError: `content.site-too-large`, naming `owner`, when the value
             holds more than 100,000 values, counting each use of a YAML alias,
             nests more than 100 collections deep, or holds a mapping or list
             that contains itself. `content.invalid-type` when it holds a key
-            or value of another type, a collection whose members cannot be
-            read, or two keys or set members that are equal once copied. The
-            walk checks the depth before it reads into a collection, so it
-            never recurses past that depth.
+            or value of another type, or a date and time in a time zone other
+            than a fixed offset without a name. The walk checks the depth
+            before it reads into a collection, so it never recurses past that
+            depth.
     """
     count = 0
-    # The collections on the path from the top to the node being read. A collection is on it only while the
-    # walk reads inside it, so one that YAML aliases repeat elsewhere is read and counted at each use, and one
-    # that holds itself is found on the path. Adding on entry and removing on exit costs the same at any depth.
-    path: set[int] = set()
+    # The collections on the path from the top to the node being read, each with the text key or list position
+    # that the walk is at, or None for another key or a set. A collection is on it only while the walk reads
+    # inside it, so one that YAML aliases repeat elsewhere is read and counted at each use, and one that holds
+    # itself is found on the path. Adding on entry and removing on exit costs the same at any depth.
+    path: dict[int, str | int | None] = {}
 
     def refused(detail: str, code: str = SITE_TOO_LARGE) -> ContentError:
         return ContentError(f"{owner} {detail}", code=code, subject="site", source=source)
 
     def unsupported(node: Any, role: str) -> ContentError:
-        kind = type(node).__name__
-        if issubclass(type(node), datetime):
-            kind = f"{kind} with a {type(datetime.tzinfo.__get__(node)).__name__} time zone"
-        return refused(f"holds a {role} of type {kind}, which no Site file can hold. Use {_SITE_FORMS}.",
-                       "content.invalid-type")
+        kind = type(node)
+        name = _type_name(kind) if kind is not datetime else f"datetime with a {_other_time_zone(node)} time zone"
+        place = ""
+        for step in path.values():
+            if step is None:
+                break
+            place += f"[{step}]" if isinstance(step, int) else f".{step}" if place else step
+        # Only the caller knows which plain value its own class stands for, so the remedy names no conversion.
+        remedy = (
+            "Give the time a fixed offset without a name, or none." if kind is datetime else
+            "Use plain mappings, lists, tuples, sets, strings, numbers, booleans, null, dates or bytes, not a "
+            "subclass of one."
+        )
+        return refused(
+            f"holds a {role} of type {name}{f' at {place}' if place else ''}, which no Site file can hold. {remedy}",
+            "content.invalid-type",
+        )
 
-    def members(node: Any) -> Any:
-        """A collection's members, as its own methods give them, so an OrderedDict keeps its order."""
-        try:
-            yield from (node.items() if issubclass(type(node), dict) else node)
-        except RecursionError:
-            raise refused(
-                f"holds a {type(node).__name__} whose members cannot be read. Write it as a plain mapping, list, "
-                "tuple or set.", "content.invalid-type",
-            ) from None
-
-    def key_of(key: Any) -> Any:
-        plain = _plain_scalar(key)
-        if plain is not _UNSUPPORTED:
-            return plain
-        if issubclass(type(key), tuple):
-            return copied(key)
-        raise unsupported(key, "mapping key")
-
-    def distinct(read: int, kept: int) -> None:
-        if kept != read:
-            raise refused("holds two mapping keys or set members that are equal once read as the types a Site file "
-                          "holds. Keep one of them.", "content.invalid-type")
+    def is_scalar(node: Any) -> bool:
+        kind = type(node)
+        return id(kind) in _SITE_SCALAR_IDS and (kind is not datetime or _other_time_zone(node) is None)
 
     def copied(node: Any) -> Any:
         nonlocal count
@@ -376,11 +418,10 @@ def bounded_site_value(value: Any, owner: str, source: Path | None = None) -> An
                 f"holds more than {_MAX_SITE_VALUES:,} values, counting each use of a YAML alias. Write "
                 "repeated values with fewer aliases."
             )
-        plain = _plain_scalar(node)
-        if plain is not _UNSUPPORTED:
-            return plain
+        if is_scalar(node):
+            return node
         kind = type(node)
-        if not issubclass(kind, _SITE_COLLECTIONS):
+        if id(kind) not in _SITE_COLLECTION_IDS:
             raise unsupported(node, "value")
         if id(node) in path:
             raise refused(
@@ -388,26 +429,30 @@ def bounded_site_value(value: Any, owner: str, source: Path | None = None) -> An
             )
         if len(path) >= _MAX_SITE_DEPTH:
             raise refused(f"holds a value that nests more than {_MAX_SITE_DEPTH} levels deep. Write it with fewer levels.")
-        path.add(id(node))
+        path[id(node)] = None
         try:
-            if issubclass(kind, dict):
+            if kind is set:
+                return {copied(item) for item in node}
+            if kind is dict:
                 mapping: dict[Any, Any] = {}
-                read = 0
-                for key, item in members(node):
-                    read += 1
-                    mapping[key_of(key)] = copied(item)
-                distinct(read, len(mapping))
+                for key, item in node.items():
+                    path[id(node)] = None
+                    if type(key) is tuple:
+                        plain_key = copied(key)
+                    elif is_scalar(key):
+                        plain_key = key
+                    else:
+                        raise unsupported(key, "mapping key")
+                    path[id(node)] = key if type(key) is str else None
+                    mapping[plain_key] = copied(item)
                 return mapping
-            items = [copied(item) for item in members(node)]
-            if issubclass(kind, list):
-                return items
-            if issubclass(kind, tuple):
-                return tuple(items)
-            unique = set(items)
-            distinct(len(items), len(unique))
-            return unique
+            items = []
+            for index, item in enumerate(node):
+                path[id(node)] = index
+                items.append(copied(item))
+            return items if kind is list else tuple(items)
         finally:
-            path.discard(id(node))
+            del path[id(node)]
 
     return copied(value)
 
@@ -507,80 +552,94 @@ def admit_site(site: Site, interface: ContentInterface, provided: frozenset[str]
        values, so a Site that means the same to both stays usable on both.
     """
     site = private_site_copy(site)
-    diagnostics = list(feature_diagnostics(site, provided))
-    listed = interface.listed_paths
-    if not listed and not interface.renamed:
-        return Admission(None if diagnostics else site, tuple(diagnostics), name=site.name)
+    diagnostics = feature_diagnostics(site, provided)
+    if not interface.listed_paths and not interface.renamed:
+        return Admission(site, diagnostics)
     segments = _segments(interface)
     named = _named(segments)
     layers, files = _layers(site, list(segments.values()), named)
 
-    refused = False
-    for layer, containers in zip(layers, files):
-        for mapping in named:
-            node = read_site_value(containers, mapping)
-            templated = _templated(node)
-            for key in node if templated else ():
-                if key in templated:
-                    refused = True
-                    diagnostics.append(ContentDiagnostic(
-                        "content.site-path-templated",
-                        f"{layer.origin} names the parameter '{key}' with a template, under "
-                        f"{'.'.join(mapping)}, where the content declares settings that validation checks before "
-                        "deployment. Write the name without a template, so validation can see which setting the "
-                        "Site sets.",
-                        "site", source_path=layer.path,
-                    ))
-        for item in interface.renamed:
-            if (
-                read_site_value(containers, segments[item.path]) is not SITE_VALUE_ABSENT
-                and read_site_value(containers, segments[item.replacement]) is not SITE_VALUE_ABSENT
-            ):
-                refused = True
-                diagnostics.append(ContentDiagnostic(
-                    "content.site-path-conflict",
-                    f"{layer.origin} sets {item.path} and {item.replacement}. Keep {item.replacement} and "
-                    f"remove {item.path} in that file.",
-                    "site", source_path=layer.path,
-                ))
-        for path, (_, neutral) in listed.items():
-            value = read_site_value(containers, segments[path])
-            if value is SITE_VALUE_ABSENT or type(value) is type(neutral):
-                continue
-            refused = True
-            name, phrase, remedy = _KINDS[type(neutral)]
-            detail = (
-                f"{layer.origin} sets {path} to null. Remove it to inherit the value, or set {phrase}."
-                if value is None else
-                f"{layer.origin} sets {path} to {_kind(value)}. It takes {name}. {remedy}"
-            )
-            diagnostics.append(ContentDiagnostic("content.invalid-type", detail, "site", source_path=layer.path))
-        blocked: set[tuple[str, ...]] = set()
-        for path in listed:
-            for depth in range(1, len(segments[path])):
-                above = segments[path][:depth]
-                value = read_site_value(containers, above)
-                if value is SITE_VALUE_ABSENT or value is None or isinstance(value, dict) or above in blocked:
-                    continue
-                refused = True
-                blocked.add(above)
-                diagnostics.append(ContentDiagnostic(
-                    "content.invalid-type",
-                    f"{layer.origin} sets {'.'.join(above)} to {_kind(value)}. It contains {path}, so it "
-                    "takes a mapping.",
-                    "site", source_path=layer.path,
-                ))
-    if refused:
-        return Admission(None, tuple(diagnostics), name=site.name)
+    refusals = [
+        refusal for layer, containers in zip(layers, files)
+        for refusal in _file_refusals(layer, containers, interface, segments, named)
+    ]
+    if refusals:
+        return Admission(site, (*diagnostics, *refusals))
 
-    merged = site_containers(site)
     resolved = _resolved_parameter_renames(site, interface, files)
-    admitted = {
-        "labels": site.labels, "parameters": _placed(site.parameters, resolved, aliases=False),
-        "properties": site.properties,
-    }
-    writers = {path: _merged(files, path_segments)[1] for path, path_segments in segments.items()}
-    renamed_from = {site_path_segments(item.path)[1]: item for item in interface.renamed}
+    undeclared, needed = _undeclared_features(site, interface, segments, layers, files, resolved)
+    return Admission(
+        site, (*diagnostics, *undeclared), _rename_warnings(site, interface, segments, layers, files, resolved), needed,
+    )
+
+
+def _file_refusals(
+    layer: SiteLayer, containers: dict[str, Any], interface: ContentInterface,
+    segments: dict[str, tuple[str, ...]], named: list[tuple[str, ...]],
+) -> list[ContentDiagnostic]:
+    """Apply the rules that one file of a Site can break by itself, rules 1 and 2 of `admit_site`."""
+    refusals = []
+    for mapping in named:
+        node = read_site_value(containers, mapping)
+        templated = _templated(node)
+        for key in node if templated else ():
+            if key in templated:
+                refusals.append(ContentDiagnostic(
+                    "content.site-path-templated",
+                    f"{layer.origin} names the parameter '{key}' with a template, under "
+                    f"{'.'.join(mapping)}, where the content declares settings that validation checks before "
+                    "deployment. Write the name without a template, so validation can see which setting the "
+                    "Site sets.",
+                    "site", source_path=layer.path,
+                ))
+    for item in interface.renamed:
+        if (
+            read_site_value(containers, segments[item.path]) is not SITE_VALUE_ABSENT
+            and read_site_value(containers, segments[item.replacement]) is not SITE_VALUE_ABSENT
+        ):
+            refusals.append(ContentDiagnostic(
+                "content.site-path-conflict",
+                f"{layer.origin} sets {item.path} and {item.replacement}. Keep {item.replacement} and "
+                f"remove {item.path} in that file.",
+                "site", source_path=layer.path,
+            ))
+    listed = interface.listed_paths
+    for path, (_, neutral) in listed.items():
+        value = read_site_value(containers, segments[path])
+        if value is SITE_VALUE_ABSENT or type(value) is type(neutral):
+            continue
+        name, phrase, remedy = _KINDS[type(neutral)]
+        detail = (
+            f"{layer.origin} sets {path} to null. Remove it to inherit the value, or set {phrase}."
+            if value is None else
+            f"{layer.origin} sets {path} to {value_kind(value)}. It takes {name}. {remedy}"
+        )
+        refusals.append(ContentDiagnostic("content.invalid-type", detail, "site", source_path=layer.path))
+    blocked: set[tuple[str, ...]] = set()
+    for path in listed:
+        for depth in range(1, len(segments[path])):
+            above = segments[path][:depth]
+            value = read_site_value(containers, above)
+            if value is SITE_VALUE_ABSENT or value is None or isinstance(value, dict) or above in blocked:
+                continue
+            blocked.add(above)
+            refusals.append(ContentDiagnostic(
+                "content.invalid-type",
+                f"{layer.origin} sets {'.'.join(above)} to {value_kind(value)}. It contains {path}, so it "
+                "takes a mapping.",
+                "site", source_path=layer.path,
+            ))
+    return refusals
+
+
+def _rename_warnings(
+    site: Site, interface: ContentInterface, segments: dict[str, tuple[str, ...]],
+    layers: tuple[SiteLayer, ...], files: list[dict[str, Any]], resolved: list[tuple[str, str, Any, bool]],
+) -> tuple[str, ...]:
+    """Return a local warning for each renamed parameter the Site sets under its old name, with the files that do."""
+    merged = site_containers(site)
+    listed = interface.listed_paths
+    renamed_from = {_path_segments(item.path)[1]: item for item in interface.renamed}
     warnings = []
     for old_name, *_ in resolved:
         item = renamed_from[old_name]
@@ -592,10 +651,23 @@ def admit_site(site: Site, interface: ContentInterface, provided: frozenset[str]
         warnings.append(_renamed_warning(
             old_layers, item, read_site_value(merged, old), listed.get(item.replacement), site.required_features,
         ))
+    return tuple(warnings)
 
+
+def _undeclared_features(
+    site: Site, interface: ContentInterface, segments: dict[str, tuple[str, ...]],
+    layers: tuple[SiteLayer, ...], files: list[dict[str, Any]], resolved: list[tuple[str, str, Any, bool]],
+) -> tuple[list[ContentDiagnostic], tuple[str, ...]]:
+    """Refuse each listed setting whose feature the Site must add, rule 5 of `admit_site`, and list those features."""
+    merged = site_containers(site)
+    admitted = {
+        "labels": site.labels, "parameters": _placed(site.parameters, resolved, aliases=False),
+        "properties": site.properties,
+    }
     replaced = {item.replacement: item.path for item in interface.renamed}
+    diagnostics = []
     needed: list[str] = []
-    for path, (feature, neutral) in listed.items():
+    for path, (feature, neutral) in interface.listed_paths.items():
         if feature in site.required_features:
             continue
         new_value = read_site_value(admitted, segments[path])
@@ -610,16 +682,17 @@ def admit_site(site: Site, interface: ContentInterface, provided: frozenset[str]
             f"Add {feature} to the Site's requiredFeatures, so content that cannot honor the setting "
             "refuses the Site."
         )
-        if old_value is SITE_VALUE_ABSENT:
+        if old_path is None or old_value is SITE_VALUE_ABSENT:
             detail = f"Site '{site.name}' sets {path}, which needs {feature}. {remedy}"
         else:
+            # A value the merge keeps has a file that set it.
+            writer = cast(int, _merged(files, segments[old_path])[1])
             detail = (
                 f"Site '{site.name}' sets {path}, which overrides {old_path} from "
-                f"{layers[writers[old_path]].origin} and needs {feature}. {remedy}"
+                f"{layers[writer].origin} and needs {feature}. {remedy}"
             )
         diagnostics.append(ContentDiagnostic("content.site-feature-undeclared", detail, "site"))
-
-    return Admission(None if diagnostics else site, tuple(diagnostics), tuple(warnings), tuple(needed), name=site.name)
+    return diagnostics, tuple(needed)
 
 
 def _resolved_parameter_renames(
@@ -634,12 +707,14 @@ def _resolved_parameter_renames(
     """
     parameters = site.parameters
     active = [
-        (site_path_segments(item.path)[1], site_path_segments(item.replacement)[1]) for item in interface.renamed
+        (_path_segments(item.path)[1], _path_segments(item.replacement)[1]) for item in interface.renamed
     ]
     active = [(old, new) for old, new in active if old in parameters]
-    if files is None and any(new in parameters for _, new in active):
-        segments = _segments(interface)
-        files = _layers(site, list(segments.values()), _named(segments))[1]
+    if files is None:
+        files = []
+        if any(new in parameters for _, new in active):
+            segments = _segments(interface)
+            files = _layers(site, list(segments.values()), _named(segments))[1]
     resolved = []
     for old, new in active:
         from_old = new not in parameters
@@ -706,16 +781,21 @@ def changed_settings(site: Site, interface: ContentInterface) -> tuple[tuple[str
     containers = site_containers(carried_site(site, interface))
     changed = []
     for path, (_feature, neutral) in interface.listed_paths.items():
-        value = read_site_value(containers, site_path_segments(path))
+        value = read_site_value(containers, _path_segments(path))
         if value is not SITE_VALUE_ABSENT and not _same(value, neutral):
             changed.append((path, copy.deepcopy(value)))
     return tuple(changed)
 
 
+def _path_segments(path: str) -> tuple[str, ...]:
+    """Return the segments of a path that a parsed interface declares, which its parser has checked."""
+    return cast("tuple[str, ...]", site_path_segments(path))
+
+
 def _segments(interface: ContentInterface) -> dict[str, tuple[str, ...]]:
     """Return the segments of every path that the interface lists or renamed."""
     return {
-        path: site_path_segments(path)
+        path: _path_segments(path)
         for path in (*interface.listed_paths, *(item.path for item in interface.renamed))
     }
 
@@ -730,12 +810,6 @@ def _named(segments: dict[str, tuple[str, ...]]) -> list[tuple[str, ...]]:
         for path_segments in segments.values() if path_segments[0] == "parameters"
         for depth in range(1, len(path_segments))
     })
-
-
-def _kind(value: Any) -> str:
-    return {
-        str: "a string", bool: "a boolean", int: "a number", float: "a number", list: "a list", dict: "a mapping",
-    }.get(type(value), f"a {type(value).__name__}")
 
 
 def site_near_misses(
@@ -755,20 +829,24 @@ def site_near_misses(
     """
     candidates: dict[tuple[str, ...], list[tuple[str, str]]] = {}
     for path in interface.listed_paths:
-        segments = site_path_segments(path)
+        segments = _path_segments(path)
         candidates.setdefault(segments[:-1], []).append((segments[-1], path))
     for item in interface.renamed:
-        segments = site_path_segments(item.path)
+        segments = _path_segments(item.path)
         candidates.setdefault(segments[:-1], []).append((segments[-1], item.replacement))
     containers = site_containers(site)
     messages = []
     for container, names in candidates.items():
         mapping = read_site_value(containers, container)
-        if not isinstance(mapping, dict) or (container == ("parameters",) and accepted is None):
+        if not isinstance(mapping, dict):
             continue
-        declared = {name for name, _ in names}
+        quiet = {name for name, _ in names}
+        if container == ("parameters",):
+            if accepted is None:
+                continue
+            quiet |= accepted
         for key in mapping:
-            if not isinstance(key, str) or key in declared or (container == ("parameters",) and key in accepted):
+            if not isinstance(key, str) or key in quiet:
                 continue
             closest = set(name_matching.matches(key, [name for name, _ in names]))
             # An old name and its replacement suggest the same path, which is named once.
@@ -795,7 +873,7 @@ def renamed_parameters(interface: ContentInterface) -> dict[str, str]:
     parameters, so each name is one key of the merged parameters.
     """
     return {
-        site_path_segments(item.path)[1]: site_path_segments(item.replacement)[1]
+        _path_segments(item.path)[1]: _path_segments(item.replacement)[1]
         for item in interface.renamed if item.path.startswith("parameters.")
     }
 

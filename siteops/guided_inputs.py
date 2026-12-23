@@ -9,7 +9,8 @@ import copy
 import json
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import date
@@ -20,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from siteops import name_matching, yamlio
-from siteops.artifacts import open_regular_file
+from siteops.artifacts import ArtifactError, open_regular_file
 from siteops.cache_layout import write_new
 from siteops.diagnostics import ContentError, diagnostic_from_error
 from siteops.models import Site, _validate_resource
@@ -96,7 +97,8 @@ def _unknown_input(
         f"{source} contain an unknown input name.", code="content.unknown-field", subject="inputs",
     )
     if replacements is not None and name in replacements:
-        found: Sequence[str] = [replacements[name]] if replacements[name] else []
+        replacement = replacements[name]
+        found = [replacement] if replacement else []
     else:
         found = name_matching.choices(name_matching.matches(name, declared))
     if len(found) == 1:
@@ -138,27 +140,43 @@ def contract_path(manifest_path: Path) -> Path:
     return manifest_path.with_name(f"{manifest_path.stem}.inputs.yaml")
 
 
+def _file_error(message: str, path: Path, code: str | None = None) -> GuidedInputError:
+    """Refuse a file, naming its path only in private detail."""
+    error = GuidedInputError(message, code=code, subject="inputs", source=path)
+    error.private_message = f"{message} See {path}."
+    return error
+
+
+@contextmanager
+def naming_site_file(path: Path) -> Iterator[None]:
+    """Attach the absolute `path` to any refusal of a Site file, whichever reader raised it, in private detail only."""
+    try:
+        yield
+    except ContentError as error:
+        detail = getattr(error, "private_message", None) or str(error)
+        error.private_message = detail if str(path) in detail else f"{detail} See {path}."
+        error.diagnostic = diagnostic_from_error(error, subject="site", source=path)
+        raise
+
+
 def _read_yaml(path: Path, *, label: str) -> Any:
     if not path.exists() and not path.is_symlink():
-        raise GuidedInputError(
-            f"{label} was not found.", code="content.file-missing", subject="inputs", source=path,
-        ) from None
+        raise _file_error(f"{label} was not found.", path, "content.file-missing")
     with open_regular_file(path) as stream:
         raw = stream.read(_MAX_YAML_BYTES + 1)
     if len(raw) > _MAX_YAML_BYTES:
-        raise GuidedInputError(f"{label} exceeds the 128 KiB YAML limit.")
+        raise _file_error(f"{label} exceeds the 128 KiB YAML limit.", path)
     try:
         return yamlio.load_bounded(raw.decode("utf-8"))
-    except yamlio.DuplicateKeyError as error:
-        raise GuidedInputError(
-            f"{label} contains a duplicate YAML key.",
-            diagnostic=diagnostic_from_error(error, subject="inputs", source=path),
-        ) from error
     except (UnicodeError, yaml.YAMLError, RecursionError) as error:
-        raise GuidedInputError(
-            f"{label} must be valid UTF-8 YAML within structural limits.",
-            diagnostic=diagnostic_from_error(error, subject="inputs", source=path),
-        ) from error
+        message = (
+            f"{label} contains a duplicate YAML key." if isinstance(error, yamlio.DuplicateKeyError)
+            else f"{label} must be valid UTF-8 YAML within structural limits."
+        )
+        refused = GuidedInputError(message, diagnostic=diagnostic_from_error(error, subject="inputs", source=path))
+        line = refused.diagnostic.line
+        refused.private_message = f"{message} See {path}{f', line {line}' if line else ''}."
+        raise refused from error
 
 
 def _mapping(value: Any, label: str) -> dict[str, Any]:
@@ -1423,15 +1441,24 @@ def load_contract(
 
 def load_direct_site(path: Path) -> Site:
     """Read a bounded standalone Site, without access to configured inheritance."""
-    data = _mapping(_read_yaml(path, label="Site file"), "Site file")
+    try:
+        data = _read_yaml(path, label="Site file")
+    except (ArtifactError, OSError) as error:
+        raise _file_error(
+            "Site file could not be read. It must be a regular file, not a link or a directory, that you can open.", path,
+            "content.file-unreadable",
+        ) from error
+    if not isinstance(data, dict):
+        raise _file_error("Site file must be a mapping.", path, "content.invalid-type")
+    _mapping(data, "Site file")
     if "inherits" in data or (
         isinstance(data.get("spec"), dict) and "inherits" in data["spec"]
     ):
         raise GuidedInputError("A direct Site file cannot use inherits. Provide a complete Site.")
     if "apiVersion" in data and not isinstance(data["apiVersion"], str):
-        raise GuidedInputError("Site file apiVersion must be text.")
+        raise GuidedInputError("Site file apiVersion must be text.", code="content.invalid-type", subject="site")
     if data.get("kind") is not None and not isinstance(data["kind"], str):
-        raise GuidedInputError("Site file kind must be text.")
+        raise GuidedInputError("Site file kind must be text.", code="content.invalid-type", subject="site")
     try:
         _validate_resource(data, "Site", path)
     except ValueError as error:

@@ -60,7 +60,8 @@ preparation with `contains an unresolved or unsupported template`.
 When a whole value is a single `{{ site.properties.X }}` or
 `{{ site.parameters.X }}` reference, it keeps the referenced type, so a list or
 mapping reaches the template as a list or mapping. Embedded in a longer string,
-the reference is converted to text.
+the reference is converted to text. A YAML set (`!!set`) has no fixed order, so
+one [cannot be embedded](diagnostics.md#contentsite-set-in-text).
 
 An optional label can be the complete value of a parameter mapping member:
 

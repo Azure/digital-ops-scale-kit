@@ -17,23 +17,10 @@ from siteops.composition import CompositionError
 from siteops.diagnostics import REGISTRY, SITE_PATH_NEAR_MISS, public_entry, recording_warnings
 from siteops.orchestrator import Orchestrator
 from siteops.planning import PlanDisposition, PlanIntent, PlanStatus
+from tests.site_documents import _site, _write
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "interface-workspace"
-
-
-def _site(name="plant-a", **fields):
-    return {
-        "apiVersion": "siteops/v1", "kind": "Site", "name": name,
-        "subscription": "00000000-0000-0000-0000-000000000001", "resourceGroup": f"rg-{name}",
-        "location": "eastus", "labels": {"environment": "dev"}, **fields,
-    }
-
-
-def _write(path, document):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
-    return path
 
 
 @pytest.fixture
@@ -262,6 +249,7 @@ def test_a_site_whose_target_preparation_failed_is_not_checked(root, caplog, mon
     with caplog.at_level(logging.WARNING, logger="siteops"):
         result = Orchestrator(root).build_plan(root / "manifests" / "widget.yaml", intent=PlanIntent.EXECUTABLE)
     assert "composition.invalid" in [diagnostic.code for diagnostic in result.diagnostics]
+    assert result.plan is not None
     assert all(operation.disposition is PlanDisposition.BLOCKED for operation in result.plan.targets[0].operations)
     assert "Did you mean" not in caplog.text
 

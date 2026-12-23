@@ -7,7 +7,6 @@ Bicep functions and `fail()` without Azure.
 import json
 import re
 import shutil
-import subprocess
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -22,7 +21,7 @@ from tests.integration.helpers.extension_settings import (
 )
 from tests.workspace.bicep_snapshot_helpers import _bicep as _bicep
 from tests.workspace.bicep_snapshot_helpers import _snapshot, _snapshot_document
-from tests.workspace.conftest import WORKSPACE_PATH, az_path
+from tests.workspace.conftest import WORKSPACE_PATH, compiled_template
 
 UPGRADE = Path("templates") / "aio" / "upgrade"
 LIBRARY = UPGRADE / "upgrade-path.bicep"
@@ -712,16 +711,6 @@ def _declared_reads(template: Path) -> list[tuple[str, str]]:
     return reads
 
 
-
-def _compiled(template: Path) -> dict:
-    result = subprocess.run(
-        [az_path(), "bicep", "build", "--file", str(template), "--stdout"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)
-
-
 def _writes(template: dict) -> list[str]:
     """Resource types a compiled template would write, following nested module deployments."""
     resources = template.get("resources", [])
@@ -770,18 +759,18 @@ class TestPlacement:
         before = steps[:[step.name for step in steps].index("check-upgrade-path")]
         assert [step.name for step in before] == ["resolve-aio-extension"]
         for step in before:
-            assert _writes(_compiled(workspace / step.template)) == [], step.name
+            assert _writes(compiled_template(step.template)) == [], step.name
 
     def test_the_check_needs_no_read_at_the_target_api_version(self, workspace):
         """The identity read takes no API version from the AIO release, so a read that the target's
         API generation cannot serve comes after the decision. It reads the instance and its broker at
         IDENTITY_API, and no dependency extension."""
-        allowed = _compiled(workspace / "templates" / "aio" / "resolve-aio.bicep")["parameters"]["aioApiVersion"]
+        allowed = compiled_template("templates/aio/resolve-aio.bicep")["parameters"]["aioApiVersion"]
         assert sorted(allowed["allowedValues"]) == sorted(IDENTITY_API_DECIDED_FOR), (
             "resolve-aio accepts another AIO API version. Decide the identity read's API version again, "
             "as IDENTITY_API explains."
         )
-        assert set(_compiled(workspace / IDENTITY_TEMPLATE)["parameters"]) == {"aioInstanceName"}
+        assert set(compiled_template(IDENTITY_TEMPLATE)["parameters"]) == {"aioInstanceName"}
         reads = _declared_reads(workspace / IDENTITY_TEMPLATE)
         assert sorted(reads) == [
             ("Microsoft.ExtendedLocation/customLocations", "2021-08-31-preview"),
@@ -791,13 +780,13 @@ class TestPlacement:
             ("Microsoft.KubernetesConfiguration/extensions", "2023-05-01"),
         ]
 
-    def test_both_extension_reads_return_one_snapshot_shape(self, workspace):
+    def test_both_extension_reads_return_one_snapshot_shape(self):
         for template in (IDENTITY_TEMPLATE, UPGRADE / "resolve-extensions.bicep"):
-            values = _output_values(_compiled(workspace / template))
+            values = _output_values(compiled_template(template))
             assert any("aioExtensionSnapshot(" in value for value in values), template
 
-    def test_the_check_reads_nothing_itself(self, workspace):
-        template = _compiled(workspace / CHECK)
+    def test_the_check_reads_nothing_itself(self):
+        template = compiled_template(CHECK)
         assert _writes(template) == [] and not template.get("resources")
         assert set(template["parameters"]) == {"aio", "identity", "broker", "aioVersion", "aioTrain", "aioReleaseNotices"}
         assert {name: output["type"] for name, output in template["outputs"].items()} == {
@@ -1019,7 +1008,7 @@ class TestIdentity:
         assert re.search(r"connectedClusterName: empty\(hostOutsideSite\)\s*\?\s*last\(split\(hostResourceId, '/'\)\)"
                          r"\s*:\s*fail\(hostOutsideSite\)", source)
         identity = next(
-            value for value in _output_values(_compiled(workspace / IDENTITY_TEMPLATE)) if "hostResourceId" in value
+            value for value in _output_values(compiled_template(IDENTITY_TEMPLATE)) if "hostResourceId" in value
         )
         for key in IDENTITY:
             assert f"'{key}'" in identity, key
@@ -1064,11 +1053,11 @@ class TestWriter:
         assert versions == {"azure-iot-operations-abcde": target.get("aioVersion") or installed,
                             "azure-secret-store": "1.5.3", "cert-manager": "1.1.2"}
 
-    def test_the_extensions_update_in_installation_order(self, workspace):
+    def test_the_extensions_update_in_installation_order(self):
         """cert-manager when the step updates it, then the secret store, then AIO. ARM orders the
         writes of one deployment only by dependsOn, and a skipped cert-manager satisfies its
         dependents."""
-        resources = _compiled(workspace / self.TEMPLATE)["resources"]
+        resources = compiled_template(self.TEMPLATE)["resources"]
         writes = {name: resource for name, resource in resources.items() if not resource.get("existing")}
 
         def after(name: str) -> set[str]:

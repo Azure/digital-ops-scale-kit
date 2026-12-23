@@ -23,7 +23,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, NamedTuple
+from typing import Any, Callable, Iterable, Iterator, NamedTuple, cast
 
 import yaml
 
@@ -53,6 +53,7 @@ from siteops.composition import (
 from siteops.content_interface import ContentInterface, local_interface_path, read_content_interface
 from siteops.diagnostics import (
     PARAMETER_PATH_RENAMED,
+    SITE_LABELS_CLEARED,
     SITE_PATH_NEAR_MISS,
     SITE_PATH_RENAMED,
     ContentDiagnostic,
@@ -62,6 +63,7 @@ from siteops.diagnostics import (
     ValidationResult,
     diagnostic_from_error,
     warn,
+    yaml_limit_error,
 )
 from siteops.executor import (
     ARC_PROXY_MAX_PORT_RETRIES,
@@ -106,7 +108,10 @@ from siteops.models import (
     parse_selector,
     property_path_segments,
     read_property_path,
+    read_site_document,
     read_site_features,
+    refuse_without_text,
+    require_site_mapping,
     value_digest,
     without_site_features,
 )
@@ -191,6 +196,7 @@ from siteops.site_admission import (
     carried_site,
     carry_parameter_names,
     changed_settings,
+    cleared_labels_warnings,
     parameter_rename_warning,
     private_site_copy,
     reference_parameters,
@@ -207,12 +213,6 @@ from siteops.workspace_compatibility import (
 from siteops.workspace_package import MaterializedPackageBinding, workspace_payload_path
 
 logger = logging.getLogger(__name__)
-
-
-def _cache_state_digest(value: Any) -> str:
-    """Key a cache on runtime state, preserving set iteration order since templates format sets in order."""
-    return value_digest(value, ordered_sets=True).hex()
-
 
 
 # A template whose closing delimiter is intact but whose opening one is not,
@@ -410,9 +410,33 @@ def _provider_completion_unknown(result: StepResult) -> bool:
     return result.unconfirmed is not None
 
 
-def _normalize_null_site_mappings(data: dict[str, Any]) -> dict[str, Any]:
-    """Treat an explicitly empty site mapping as an empty mapping before merge."""
-    result = copy.deepcopy(data)
+class SiteLookupError(FileNotFoundError):
+    """No trusted Site file has a name.
+
+    `causes` holds the diagnostic of each file that could not be read, since
+    one of them may declare the name. A caller reports them beside the name it
+    could not find.
+    """
+
+    def __init__(self, message: str, causes: tuple[ContentDiagnostic, ...] = ()):
+        super().__init__(message)
+        self.causes = causes
+
+
+class InheritedFileMissingError(FileNotFoundError):
+    """A Site or SiteTemplate file names a parent file that does not exist. `diagnostic` names the file."""
+
+    def __init__(self, message: str, source: Path):
+        super().__init__(message)
+        self.diagnostic = ContentDiagnostic("content.file-missing", message, "site", source_path=source)
+
+
+def _normalize_null_site_mappings(result: dict[str, Any]) -> dict[str, Any]:
+    """Treat an explicitly empty site mapping as an empty mapping before merge.
+
+    Fills the document just read in place, so an alias of a mapping reads what
+    the mapping does, and nothing walks a value before its depth is checked.
+    """
     if "spec" in result and isinstance(result.get("spec"), dict):
         spec = result["spec"]
         for key in ("properties", "parameters"):
@@ -1072,6 +1096,10 @@ class Orchestrator:
         # Avoids 3N+ YAML re-parses across `_get_all_site_names`,
         # `_build_site_indexes`, and per-site `load_site` calls.
         self._template_check_cache: dict[Path, bool] = {}
+        # Why each trusted Site file that classification or the name index
+        # could not read failed, by resolved path, so a lookup that finds no
+        # file can say that an unreadable file may declare the name.
+        self._unreadable_site_files: dict[Path, ContentDiagnostic] = {}
         # Memo of the deduped site list returned by `load_all_sites`.
         self._all_sites_cache: list[Site] | None = None
         # Sites that failed to load on the last `load_all_sites`, as
@@ -1086,7 +1114,7 @@ class Orchestrator:
         self._content_interface: ContentInterface | None = None
         self._content_interface_lock = threading.Lock()
         # Each Site and renamed setting that warned, so each warns once.
-        self._warned_site_renames: set[tuple[str, str]] = set()
+        self._warned_site_renames: set[tuple[str | None, str]] = set()
         # Each parameter file and old parameter name that warned, so each warns once.
         self._warned_parameter_renames: set[tuple[str, str]] = set()
         self._admission_lock = threading.Lock()
@@ -1504,10 +1532,11 @@ class Orchestrator:
         internal_name_to_path: dict[str, Path] = {}
         for path in basename_to_path.values():
             try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = _normalize_null_site_mappings(yamlio.load(f) or {})
-            except (yaml.YAMLError, OSError):
-                # Defer parse errors to load_site() for context-rich reporting.
+                data = _normalize_null_site_mappings(self._read_site_document(path))
+            except (yaml.YAMLError, OSError, ValueError) as error:
+                # load_site() reports it with context. A lookup by a name the
+                # file may declare reports it too.
+                self._note_unreadable_site(path, error)
                 continue
             internal_name = self._read_internal_name(data)
             if not internal_name or internal_name == path.stem:
@@ -1681,8 +1710,8 @@ class Orchestrator:
             Absolute, resolved path to the parent template.
 
         Raises:
-            FileNotFoundError: If the parent cannot be resolved by either
-                strategy. The error lists every path that was checked.
+            InheritedFileMissingError: If the parent cannot be resolved by
+                either strategy. The error lists every path that was checked.
             ValueError: If the value is not a path.
         """
         # Checked here rather than with the other field types, since this is
@@ -1716,9 +1745,10 @@ class Orchestrator:
                     return workspace_candidate
 
         searched = "\n  - ".join(str(p) for p in tried)
-        raise FileNotFoundError(
+        raise InheritedFileMissingError(
             f"Inherited file not found for `inherits: {inherits_value}` "
-            f"declared in {child_path}. Searched:\n  - {searched}"
+            f"declared in {child_path}. Searched:\n  - {searched}",
+            child_path,
         )
 
     def _site_file_layer(self, data: Any, path: Path) -> tuple[Any, SiteLayer]:
@@ -1827,20 +1857,21 @@ class Orchestrator:
         if not path.exists():
             raise FileNotFoundError(f"Inherited file not found: {path}")
 
-        with open(path, "r", encoding="utf-8") as f:
-            data = _normalize_null_site_mappings(yamlio.load(f) or {})
+        data = _normalize_null_site_mappings(self._read_site_document(path))
+
+        kind = data.get("kind")
+        # The value limits come first, since the refusal of a `kind` writes it.
+        data, layer = self._site_file_layer(data, path)
 
         # Inherits parents must be SiteTemplates. A `kind: Site` parent
         # would chain deployable sites together, where editing one would
         # silently change the other. That is almost always an authoring
         # mistake. Use SiteTemplate for any reusable base.
-        kind = data.get("kind")
         if kind is not None and kind != "SiteTemplate":
             raise ValueError(
                 f"Cannot inherit from kind '{kind}' in {path}. "
                 f"Inherits parents must be SiteTemplate."
             )
-        data, layer = self._site_file_layer(data, path)
 
         # Handle chained inheritance
         if "inherits" in data:
@@ -1960,10 +1991,7 @@ class Orchestrator:
             for ext in (".yaml", ".yml"):
                 path = sites_dir / f"{name}{ext}"
                 if path.exists():
-                    with open(path, "r", encoding="utf-8") as f:
-                        data = _normalize_null_site_mappings(
-                            yamlio.load(f) or {}
-                        )
+                    data = _normalize_null_site_mappings(self._read_site_document(path))
                     data, layer = self._site_file_layer(data, path)
 
                     # Process inheritance only on the first file found (the base)
@@ -2053,6 +2081,46 @@ class Orchestrator:
             bounded_site_value(merged_data, f"Site '{name}', merged from {merged_from},", base_path)
         return merged_data, tuple(layers)
 
+    def _read_site_document(self, path: Path) -> dict[str, Any]:
+        """Read one trusted Site or SiteTemplate file within the parser limits, as a mapping.
+
+        A file that holds nothing, `null` or `[]` reads as an empty mapping,
+        so an overlay that sets nothing changes nothing.
+
+        Raises:
+            ContentError: As `read_site_document` raises it, or
+                `content.invalid-type` when the file holds a list or a value
+                rather than a mapping. Each names the file.
+            OSError: The file cannot be read.
+        """
+        label = self._origin_label(path)
+        return require_site_mapping(read_site_document(path, label), label, path)
+
+    def _note_unreadable_site(self, path: Path, error: Exception) -> None:
+        """Keep why a trusted Site file could not be read, for a lookup that finds no file."""
+        diagnostic = diagnostic_from_error(error, subject="site", source=path)
+        label = self._origin_label(path)
+        detail = diagnostic.private_detail
+        if not detail.startswith(label):
+            diagnostic = replace(diagnostic, private_detail=f"{label}: {detail}")
+        self._unreadable_site_files.setdefault(path.resolve(), diagnostic)
+
+    def _site_lookup_error(self, message: str) -> SiteLookupError:
+        """A lookup that found no file, naming and carrying each trusted Site file that could not be read."""
+        causes = tuple(self._unreadable_site_files.values())
+        if not causes:
+            return SiteLookupError(message)
+        files = "1 trusted Site file" if len(causes) == 1 else f"{len(causes)} trusted Site files"
+        details = " ".join(
+            cause.private_detail if cause.private_detail.endswith(".") else f"{cause.private_detail}."
+            for cause in causes
+        )
+        separator = " " if message.endswith(".") else ". "
+        return SiteLookupError(
+            f"{message}{separator}Site Ops could not read {files}, and the name may be declared there. {details}",
+            causes,
+        )
+
     def _origin_label(self, path: Path) -> str:
         """Return a stable configuration-root-relative label for a Site source.
 
@@ -2121,7 +2189,7 @@ class Orchestrator:
             where = "sites/"
             if self._extra_trusted_sites_dirs:
                 where += " or extra trusted sites dirs"
-            raise FileNotFoundError(f"Site file not found: {name} (searched {where})")
+            raise self._site_lookup_error(f"Site file not found: {name} (searched {where})")
         if self._is_site_template(site_path):
             raise ValueError(
                 f"Cannot load '{name}' as a site: it is a SiteTemplate "
@@ -2135,7 +2203,7 @@ class Orchestrator:
         # Built from merged data, so validation covers a key an overlay
         # contributed as well as one the base file carries.
         try:
-            site = Site.from_data(merged_data, source=name, default_name=default_name, layers=layers)
+            site = Site._from_layers(merged_data, source=name, default_name=default_name, layers=layers)
         except ValueError as e:
             raise ContentError(
                 self._name_the_files_behind(canonical_id, str(e)),
@@ -2218,7 +2286,7 @@ class Orchestrator:
                 files in the workspace would resolve to the same name.
             FileNotFoundError: If no form matches.
         """
-        return copy.deepcopy(self._cached_site(name))
+        return private_site_copy(self._cached_site(name))
 
     def _cached_site(self, name: str) -> Site:
         """Load a site as `load_site` does, returning the cached instance itself.
@@ -2247,7 +2315,7 @@ class Orchestrator:
             where = "sites/"
             if self._extra_trusted_sites_dirs:
                 where += " or extra trusted sites dirs"
-            raise FileNotFoundError(f"Site file not found: {name} (searched {where})")
+            raise self._site_lookup_error(f"Site file not found: {name} (searched {where})")
 
         # Canonical id keys the overlay merge in `_load_site_data`.
         # Equal to the basename for flat layouts, or to the relative
@@ -2272,12 +2340,23 @@ class Orchestrator:
         # Built from merged data, so validation covers a key an overlay
         # contributed as well as one the base file carries.
         try:
-            site = Site.from_data(merged_data, source=name, default_name=default_name, layers=layers)
+            site = Site._from_layers(merged_data, source=name, default_name=default_name, layers=layers)
         except ValueError as e:
             raise ContentError(
                 self._name_the_files_behind(canonical_id, str(e)),
                 diagnostic=diagnostic_from_error(e, subject="site", source=site_path),
             ) from e
+
+        # Each Site loads here once, before any selector reads its labels, so each of its files warns once.
+        for message in cleared_labels_warnings(layers):
+            warn(
+                logger, SITE_LABELS_CLEARED,
+                "A Site file writes `labels:` with no value under `metadata` and has no `spec` mapping, so it clears "
+                "the labels that earlier files set. Add `spec: {}` to keep them, or remove `labels:`. Run `siteops "
+                "validate` locally without redaction to see the files."
+                if is_redaction_enabled() else message,
+                site=site.name,
+            )
 
         # Cache under every form the caller might use later. Always
         # under the canonical id (basename or relative path) and the
@@ -2342,11 +2421,10 @@ class Orchestrator:
         if cached is not None:
             return cached
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = yamlio.load(f)
-            result = bool(data and data.get("kind") == "SiteTemplate")
-        except (yaml.YAMLError, OSError):
-            # Let load_site() handle parsing errors with full context
+            result = self._read_site_document(path).get("kind") == "SiteTemplate"
+        except (yaml.YAMLError, OSError, ValueError) as error:
+            # Read as a Site, so load_site() reports it with full context.
+            self._note_unreadable_site(path, error)
             result = False
         self._template_check_cache[resolved] = result
         return result
@@ -2369,7 +2447,7 @@ class Orchestrator:
             List of all Site instances found (with merged configuration).
         """
         if self._all_sites_cache is not None:
-            return copy.deepcopy(self._all_sites_cache)
+            return [private_site_copy(site) for site in self._all_sites_cache]
 
         sites: list[Site] = []
         skipped = []
@@ -2388,7 +2466,7 @@ class Orchestrator:
         # against a smaller fleet is reporting success for work it did not do.
         self._skipped_sites = tuple(skipped)
         self._all_sites_cache = sites
-        return copy.deepcopy(sites)
+        return [private_site_copy(site) for site in sites]
 
     @property
     def skipped_sites(self) -> tuple[SiteLoadFailure, ...]:
@@ -2434,6 +2512,17 @@ class Orchestrator:
             raise ContentError(
                 f"Parameter file '{path}' cannot be read: it nests deeper than {_PARAMETER_MAX_DEPTH} levels.",
                 subject="parameters", source=path,
+            ) from None
+        except yamlio.YamlStructureLimitError as error:
+            reasons: dict[str | None, str] = {
+                "bytes": f"it is larger than {yamlio.size_limit_text()}. Split its values into several files.",
+                "depth": f"it nests deeper than {yamlio.MAX_DEPTH} levels as written. Write it with fewer levels.",
+            }
+            reason = reasons.get(
+                error.limit, "it repeats YAML aliases more than Site Ops reads. Write repeated values with fewer aliases.",
+            )
+            raise yaml_limit_error(
+                f"Parameter file '{path}' cannot be read: {reason}", error, subject="parameters", source=path,
             ) from None
         if result is None:
             result = {}
@@ -2550,6 +2639,12 @@ class Orchestrator:
 
         Returns:
             Value with all site templates resolved
+
+        Raises:
+            ContentError: `content.site-set-in-text` or `content.invalid-type`,
+                when a template writes into text a set or an integer past
+                Python's digit limit, or a value that holds one. A value that
+                is one template passes it through whole.
         """
         if isinstance(value, str):
             if OPTIONAL_LABEL_VALUE_PATTERN.search(value):
@@ -2563,17 +2658,20 @@ class Orchestrator:
 
             # Labels
             for key, val in site.labels.items():
-                result = result.replace(f"{{{{ site.labels.{key} }}}}", str(val))
+                reference = f"{{{{ site.labels.{key} }}}}"
+                if reference in result:
+                    refuse_without_text(site.name, f"labels.{key}", val)
+                    result = result.replace(reference, str(val))
 
             # Properties (complex paths) - may return non-string for entire object/array templates
-            result = self._resolve_properties_templates(result, site.properties)
+            result = self._resolve_properties_templates(result, site.properties, site.name)
 
             # Parameters (complex paths) - only if result is still a string
             # (properties resolution may have returned a list/dict for templates like {{ site.properties.endpoints }})
             if isinstance(result, str) and "site.parameters" in result:
                 # A Site that writes a renamed parameter's old name reads it under either name.
                 result = self._resolve_parameters_templates(
-                    result, reference_parameters(site, self.content_interface()),
+                    result, reference_parameters(site, self.content_interface()), site.name,
                 )
 
             return result
@@ -2588,6 +2686,7 @@ class Orchestrator:
                     label = optional.group(1)
                     if label not in site.labels:
                         continue
+                    refuse_without_text(site.name, f"labels.{label}", site.labels[label])
                     item = str(site.labels[label])
                 selected[key] = item
             return _resolve_parameter_mapping(
@@ -2597,16 +2696,17 @@ class Orchestrator:
             return [self._resolve_template_strings(v, site, step_outputs) for v in value]
         return value
 
-    def _resolve_parameters_templates(self, value: str, parameters: dict[str, Any]) -> Any:
+    def _resolve_parameters_templates(self, value: str, parameters: dict[str, Any], site_name: str) -> Any:
         """Resolve {{ site.parameters.<path> }} templates in a string.
 
         Supports nested paths like:
         - {{ site.parameters.clusterName }}
-        - {{ site.parameters.brokerConfig.memoryProfile }}
+        - {{ site.parameters.storage.tier }}
 
         Args:
             value: String potentially containing parameter templates
             parameters: Site parameters dict
+            site_name: The Site to name when a value cannot be written into text
 
         Returns:
             Resolved value (may be non-string if entire value is a single template)
@@ -2627,22 +2727,24 @@ class Orchestrator:
             path = match.group(1)
             resolved = self._resolve_property_path(parameters, path)
             if resolved is not None:
+                refuse_without_text(site_name, f"parameters.{path}", resolved)
                 return str(resolved)
             return match.group(0)  # Return original if not found
 
         return SITE_PARAMETERS_PATTERN.sub(replacer, value)
 
-    def _resolve_properties_templates(self, value: str, properties: dict[str, Any]) -> Any:
+    def _resolve_properties_templates(self, value: str, properties: dict[str, Any], site_name: str) -> Any:
         """Resolve {{ site.properties.<path> }} templates in a string.
 
         Supports nested paths like:
-        - {{ site.properties.mqtt.broker }}
+        - {{ site.properties.network.gateway }}
         - {{ site.properties.deviceEndpoints[0].host }}
         - {{ site.properties.deviceEndpoints }} (returns entire list/object)
 
         Args:
             value: String potentially containing property templates
             properties: Site properties dict
+            site_name: The Site to name when a value cannot be written into text
 
         Returns:
             Resolved value (may be non-string if entire value is a single template)
@@ -2662,6 +2764,7 @@ class Orchestrator:
             path = match.group(1)
             resolved = self._resolve_property_path(properties, path)
             if resolved is not None:
+                refuse_without_text(site_name, f"properties.{path}", resolved)
                 # Convert to string for embedded templates
                 if isinstance(resolved, (dict, list)):
                     return json.dumps(resolved)
@@ -2674,7 +2777,7 @@ class Orchestrator:
         """Resolve a dotted path with optional array indices.
 
         Examples:
-            - "mqtt.broker" -> obj["mqtt"]["broker"]
+            - "network.gateway" -> obj["network"]["gateway"]
             - "endpoints[0].host" -> obj["endpoints"][0]["host"]
             - "devices[0]" -> obj["devices"][0]
 
@@ -3053,9 +3156,9 @@ class Orchestrator:
         }
         key = (
             manifest_key,
-            _cache_state_digest(manifest_state),
+            value_digest(manifest_state),
             site.name,
-            _cache_state_digest(site_state),
+            value_digest(site_state),
         )
         with self._composition_cache_lock:
             cached = self._composition_cache.get(key)
@@ -3109,6 +3212,7 @@ class Orchestrator:
                     )
                     continue
                 file_parameters = self.load_parameters(full_path)
+                first: dict[Any, str] = {}
                 if renames:
                     # A file's own names, as written and once they resolve in the first pass, decide a conflict
                     # before any of its values resolve.
@@ -3498,6 +3602,11 @@ class Orchestrator:
 
         Returns:
             True if condition passes (or is None/empty), False otherwise
+
+        Raises:
+            ContentError: The condition compares a property that has no text,
+                as `refuse_without_text` refuses it. `any` stops at the first
+                expression that passes, so one after it compares nothing.
         """
         if not condition:
             return True
@@ -3513,26 +3622,16 @@ class Orchestrator:
             logger.warning(f"Invalid condition syntax: {condition}")
             return True
 
-        field_path = match.group(1)  # e.g., "labels.environment" or "properties.deployOptions.enableSecretSync"
+        field_path = match.group(1)  # e.g., "labels.environment" or "properties.deployOptions.enableMonitoring"
         operator = match.group(2)  # "==" or "!=" or None (for truthy check)
         # Group 3 is quoted string value, group 4 is unquoted boolean
         expected_value = match.group(3) if match.group(3) is not None else match.group(4)
 
-        # Resolve the actual value based on field path
+        # Resolve the raw value based on field path
         if field_path.startswith("labels."):
-            label_key = field_path[7:]  # Remove "labels." prefix
-            actual_value = site.labels.get(label_key, "")
-            raw_value = actual_value  # For truthy check
+            raw_value = site.labels.get(field_path[7:], "")  # Remove "labels." prefix
         elif field_path.startswith("properties."):
-            prop_path = field_path[11:]  # Remove "properties." prefix
-            raw_value = self._resolve_property_path(site.properties, prop_path)
-            # Convert to string for comparison (booleans become "true"/"false")
-            if raw_value is None:
-                actual_value = ""
-            elif isinstance(raw_value, bool):
-                actual_value = "true" if raw_value else "false"
-            else:
-                actual_value = str(raw_value)
+            raw_value = self._resolve_property_path(site.properties, field_path[11:])  # Remove "properties." prefix
         else:
             logger.warning(f"Unknown condition field type: {field_path}")
             return True
@@ -3551,13 +3650,17 @@ class Orchestrator:
             # For lists/dicts, truthy if non-empty
             return bool(raw_value)
 
-        # Handle comparison operators
-        if operator == "==":
-            return actual_value == expected_value
-        elif operator == "!=":
-            return actual_value != expected_value
-
-        return True
+        # A label compares as it is, and a property as text (booleans become "true"/"false")
+        actual_value = raw_value
+        if field_path.startswith("properties."):
+            if raw_value is None:
+                actual_value = ""
+            elif isinstance(raw_value, bool):
+                actual_value = "true" if raw_value else "false"
+            else:
+                refuse_without_text(site.name, field_path, raw_value, use="a condition compares as text")
+                actual_value = str(raw_value)
+        return (actual_value == expected_value) is (operator == "==")
 
     @staticmethod
     def _check_step_site_compatibility(step: ManifestStep, site: Site) -> str | None:
@@ -3594,7 +3697,12 @@ class Orchestrator:
         step: ManifestStep,
         site: Site,
     ) -> PlanSkipReason | None:
-        """Return the shared static reason an operation does not apply."""
+        """Return the shared static reason an operation does not apply.
+
+        Raises:
+            ContentError: As `_evaluate_condition` raises it. Validation
+                reports it, so a validated step and Site raise none.
+        """
         compatibility = self._check_step_site_compatibility(step, site)
         if compatibility is not None:
             return PlanSkipReason(
@@ -3628,6 +3736,9 @@ class Orchestrator:
 
         Returns:
             True if at least one step would execute (needs subscription-level site)
+
+        Raises:
+            ContentError: As `_evaluate_condition` raises it, naming the step.
         """
         for step in subscription_steps:
             # No condition = always runs
@@ -3636,8 +3747,11 @@ class Orchestrator:
 
             # Check if condition passes for any RG-level site
             for site in rg_level_sites:
-                if self._evaluate_condition(step.when, site):
-                    return True
+                try:
+                    if self._evaluate_condition(cast("str | AnyCondition", step.when), site):
+                        return True
+                except ContentError as error:
+                    raise ContentError(f"{error} (step: {step.name})", diagnostic=error.diagnostic) from None
 
         return False
 
@@ -3762,8 +3876,10 @@ class Orchestrator:
                 no `selector:`) AND no `-l/--selector` was passed. The
                 operator must add targeting to the manifest or supply it
                 on the CLI.
-            FileNotFoundError: When the manifest lists explicit site names
+            SiteLookupError: When the manifest lists explicit site names
                 that do not resolve to any file in the workspace.
+            FileNotFoundError: When a named Site's file inherits one that does
+                not exist.
 
         Args:
             manifest: The manifest
@@ -3802,17 +3918,17 @@ class Orchestrator:
             for name in manifest.sites:
                 try:
                     site = self._cached_site(name)
-                except FileNotFoundError:
+                except SiteLookupError:
                     missing.append(name)
                     continue
                 if id(site) in seen:
                     duplicates.append(name)
                     continue
                 seen.add(id(site))
-                sites.append(copy.deepcopy(site))
+                sites.append(private_site_copy(site))
             if missing:
                 names = ", ".join(missing)
-                raise FileNotFoundError(
+                raise self._site_lookup_error(
                     f"Site files not found for manifest '{manifest.name}': {names}. "
                     f"Create those Site YAML files under `sites/`, or fix the Site names listed in the manifest."
                 )
@@ -3929,7 +4045,7 @@ class Orchestrator:
         except ContentError as error:
             return Admission(None, (error.diagnostic,))
         # The name of the copy that admission read, whether or not it admits the Site.
-        name = admission.name
+        name = admission.copy.name if admission.copy is not None else None
         for message in admission.renamed:
             with self._admission_lock:
                 if (name, message) in self._warned_site_renames:
@@ -3985,11 +4101,11 @@ class Orchestrator:
         every other problem.
         """
         interface = self.content_interface()
-        written = replace(site, _layers=())
-        needed = admit_site(written, interface, interface.feature_names).needed
+        written = private_site_copy(site)
+        needed = admit_site(replace(written, _layers=()), interface, interface.feature_names).needed
         if not needed:
             return site
-        return replace(site, required_features=(*site.required_features, *needed))
+        return replace(written, required_features=(*written.required_features, *needed))
 
     def site_to_save(self, site: Site) -> Site:
         """Return the Site that `inputs` previews and saves for typed answers.
@@ -4051,6 +4167,21 @@ class Orchestrator:
         Returns:
             A typed result, including every independent content issue.
         """
+        return self._validate_and_admit(manifest_path, selector, manifest=manifest, sites=sites)[0]
+
+    def _validate_and_admit(
+        self,
+        manifest_path: Path,
+        selector: str | None = None,
+        *,
+        manifest: Manifest | None = None,
+        sites: list[Site] | None = None,
+    ) -> tuple[ValidationResult, list[Site]]:
+        """Validate as `validate` does, and also return the copy of each Site that admission read.
+
+        When the result has no diagnostics, every selected Site is among them
+        and admitted, so a plan can read the Sites that validation read.
+        """
         errors = DiagnosticCollector()
 
         try:
@@ -4068,7 +4199,7 @@ class Orchestrator:
             return ValidationResult(
                 errors.error(e, subject="manifest", source=manifest_path).diagnostics,
                 target_resolution="incomplete", source_path=manifest_path,
-            )
+            ), []
 
         resolve_targets = sites is None
         try:
@@ -4097,8 +4228,9 @@ class Orchestrator:
             sites = []
             selector_parse_failed = False
         except OSError as e:
-            # A selected site could not be read.
-            errors = errors.error(e, subject="site")
+            # A selected site could not be read. A lookup that could not find a name carries each file that
+            # could not be read, which may declare it.
+            errors = errors.extend(getattr(e, "causes", ())).error(e, subject="site")
             sites = []
             selector_parse_failed = False
         if (
@@ -4133,10 +4265,10 @@ class Orchestrator:
             admission = self._admit(site)
             errors = errors.extend(admission.diagnostics)
             # Like a Site that fails to load, a Site that admission could not copy, past the Site value limits or
-            # holding a type that no Site file holds, is left out of the checks that read it.
-            if admission.site is None and admission.name is None:
-                continue
-            admitted_sites.append(admission.site or site)
+            # holding a type that no Site file holds, is left out of the checks that read it. The checks read any
+            # other Site as the copy that admission read, refused or not.
+            if admission.copy is not None:
+                admitted_sites.append(admission.copy)
         sites = admitted_sites
 
         interface = self.content_interface()
@@ -4323,15 +4455,19 @@ class Orchestrator:
                         continue
 
                     for site in sites:
-                        if (
-                            self._static_step_skip_reason(step, site)
-                            is not None
-                        ):
+                        try:
+                            if self._static_step_skip_reason(step, site) is not None:
+                                continue
+                        except ContentError:  # the condition check below reports it
                             continue
-                        resolved_path = self._resolve_template_strings(
-                            declared_path,
-                            site,
-                        )
+                        try:
+                            resolved_path = self._resolve_template_strings(
+                                declared_path,
+                                site,
+                            )
+                        except ContentError as e:
+                            errors = errors.error(e, detail=f"{e} (step: {step.name})")
+                            continue
                         if not isinstance(resolved_path, str):
                             errors = errors.add(
                                 f"Kubectl file path '{declared_path}' "
@@ -4402,8 +4538,8 @@ class Orchestrator:
                     if "{{" in param_path:
                         # Dynamic path: validate resolved path for each site
                         for site in sites:
-                            resolved = manifest.resolve_parameter_path(param_path, site)
                             try:
+                                resolved = manifest.resolve_parameter_path(param_path, site)
                                 self._require_selected_parameter_file(
                                     param_path, resolved, site, self.workspace, "Step"
                                 )
@@ -4498,12 +4634,19 @@ class Orchestrator:
             )
 
         for step in manifest.steps:
-            if step.when and isinstance(step.when, str):
-                if not CONDITION_PATTERN.fullmatch(step.when.strip()):
-                    errors = errors.add(
-                        f"Invalid 'when' condition in step '{step.name}': "
-                        f"{step.when}", code="content.condition-invalid", subject="manifest",
-                    )
+            if not step.when:
+                continue
+            if isinstance(step.when, str) and not CONDITION_PATTERN.fullmatch(step.when.strip()):
+                errors = errors.add(
+                    f"Invalid 'when' condition in step '{step.name}': "
+                    f"{step.when}", code="content.condition-invalid", subject="manifest",
+                )
+                continue
+            for site in sites:
+                try:
+                    self._static_step_skip_reason(step, site)
+                except ContentError as e:
+                    errors = errors.error(e, detail=f"{e} (step: {step.name})")
 
         for step in manifest.steps:
             if isinstance(step, DeploymentStep) and step.scope == "resourceGroup":
@@ -4532,9 +4675,13 @@ class Orchestrator:
                     # RG-level sites exist but no subscription-level site.
                     # Check if any subscription-scoped step would actually execute
                     # based on its `when` condition evaluated against RG-level sites.
-                    needs_subscription_site = self._any_subscription_step_would_execute(
-                        subscription_steps, rg_level_sites
-                    )
+                    try:
+                        needs_subscription_site = self._any_subscription_step_would_execute(
+                            subscription_steps, rg_level_sites
+                        )
+                    except ContentError as e:
+                        errors = errors.error(e)
+                        continue
 
                     if needs_subscription_site:
                         site_names = ", ".join(s.name for s in rg_level_sites[:3])
@@ -4564,7 +4711,7 @@ class Orchestrator:
         return ValidationResult(
             errors.diagnostics, resolution if requested else "not-requested",
             manifest.name, manifest_path,
-        )
+        ), sites
 
     def _composition_source_origins(
         self,
@@ -4968,7 +5115,7 @@ class Orchestrator:
                 logger.debug(
                     scrub_for_output(
                         f"Step '{step.name}': Filtered out parameters not "
-                        f"in template: {unused}"
+                        f"in template: {[key for key in unused if isinstance(key, str)]}"
                     )
                 )
             classified = classify_plan_value(
@@ -5482,16 +5629,14 @@ class Orchestrator:
         site_by_name = {site.name: site for site in sites}
         for target in targets:
             site = site_by_name.get(target.name)
-            units = [
+            outcomes = [
                 operation_templates.get(operation.identity)
                 for operation in target.operations
                 if operation.disposition is PlanDisposition.EXECUTE
                 and isinstance(operation.details, DeploymentOperation)
             ]
-            if (
-                site is None or target.diagnostics
-                or not all(isinstance(unit, PreparedTemplateUnit) for unit in units)
-            ):
+            units = [outcome for outcome in outcomes if isinstance(outcome, PreparedTemplateUnit)]
+            if site is None or target.diagnostics or len(units) != len(outcomes):
                 continue
             accepted = frozenset(name for unit in units for name in unit.parameter_names) if units else None
             for message in site_near_misses(site, interface, accepted):
@@ -5938,7 +6083,7 @@ class Orchestrator:
             )
         except (ValueError, OSError, yaml.YAMLError) as error:
             return self._invalid_preparation(
-                (diagnostic_from_error(error, source=manifest_path),), intent,
+                (*getattr(error, "causes", ()), diagnostic_from_error(error, source=manifest_path)), intent,
             )
 
         incomplete = not explicit_target and bool(self.skipped_sites) and bool(
@@ -5973,17 +6118,15 @@ class Orchestrator:
                 code="plan.targeting.empty",
                 summary="No Sites matched the selected criteria.",
             )
-        errors = self.validate(
+        # The plan reads each Site as validation admitted it.
+        validation, sites = self._validate_and_admit(
             manifest_path,
             selector,
             manifest=manifest,
             sites=sites,
         )
-        if errors.diagnostics:
-            return self._invalid_preparation(errors.diagnostics, intent)
-        # Validation admitted each Site, so the plan reads the admitted values,
-        # with each renamed setting under its new name.
-        sites = [self._admit(site).site or site for site in sites]
+        if validation.diagnostics:
+            return self._invalid_preparation(validation.diagnostics, intent)
         interface = self.content_interface()
         plan_steps = tuple(
             self._build_plan_step(step, sequence)

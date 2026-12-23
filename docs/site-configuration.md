@@ -358,8 +358,11 @@ Further rules apply:
   a blank key overrides the inherited value.
 - **`labels`, `properties`, and `parameters` must be mappings** when present.
   Writing one with no value is normalized as an empty mapping before
-  inheritance merge, so it preserves values from the parent. Use an explicit
-  nested value to clear supported state, such as
+  inheritance merge, so it preserves values from the parent. The exception is
+  `labels:` under `metadata` in a file without a `spec` mapping, which clears
+  the labels that earlier files set and
+  [warns](diagnostics.md#warningsite-labels-cleared). Use an explicit nested
+  value to clear supported state, such as
   `resourceSets.dataflows: []`.
 - **A label value must be text.** Selectors compare text, so `release: 2607`
   matches nothing. Quote it as `release: "2607"`.
@@ -533,6 +536,9 @@ location: germanywestcentral
 subscription: "real-subscription-id"
 resourceGroup: real-resource-group
 ```
+
+An overlay that is empty, or holds only comments, `null` or `[]`, changes
+nothing. Any other file that does not hold a mapping is refused with its path.
 
 > **Security**: Only base files (in trusted Site directories) can specify `inherits`. Overlays in `sites.local/` cannot inject inheritance.
 

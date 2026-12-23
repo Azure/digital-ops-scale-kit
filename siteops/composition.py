@@ -11,7 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from siteops import name_matching, yamlio
-from siteops.diagnostics import ContentError, diagnostic_from_error, public_entry, resolve_member
+from siteops.diagnostics import (
+    ContentError,
+    diagnostic_from_error,
+    public_entry,
+    resolve_member,
+    yaml_limit_error,
+)
 from siteops.sanitize import is_redaction_enabled
 
 
@@ -656,8 +662,14 @@ def _parse_references(
 
 def load_contract(path: Path) -> CompositionContract:
     """Load one strict `ParameterComposition` contract."""
-    with open(path, "r", encoding="utf-8") as handle:
-        data = yamlio.load(handle)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = yamlio.load(handle)
+    except yamlio.YamlStructureLimitError as error:
+        raise yaml_limit_error(
+            yamlio.limit_sentence(f"Parameter composition '{path}'", error, "Shorten it."), error,
+            subject="composition", source=path, error_type=CompositionError,
+        ) from None
     body = _require_mapping(data, f"Parameter composition '{path}'")
     _known_keys(
         body,

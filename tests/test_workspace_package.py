@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from siteops import artifacts, package_builder
+from siteops import artifacts, package_builder, yamlio
 from siteops import workspace_package as package
 from siteops.artifacts import (
     ArtifactError,
@@ -938,6 +938,87 @@ def test_manifest_shaped_parameter_data_is_not_a_package_entry(snapshot, tmp_pat
         "templates/storage.template.json",
     }
 
+
+_EXTRA_STEP = "name: extra\nsteps:\n  - name: extra\n    template: templates/storage.template.json\n    scope: resourceGroup\n"
+
+
+@pytest.mark.parametrize("relative,content,reason", [
+    ("custom/extensionless", "apiVersion: siteops/v1\nkind: Manifest\n" + _EXTRA_STEP + "# " + "x" * 5000 + "\n",
+     "is larger than 4,096 bytes"),
+    ("custom/kindless.yaml", _EXTRA_STEP + "# " + "x" * 5000 + "\n", "is larger than 4,096 bytes"),
+    ("custom/deep", "kind: Manifest\n" + _EXTRA_STEP + "description: " + "[" * 101 + "x" + "]" * 101 + "\n",
+     "nests more than 100 levels deep as written"),
+    # A null `kind` passes the Manifest header check, so it proves nothing.
+    ("custom/null-kind", "kind: null\n" + _EXTRA_STEP + "# " + "x" * 5000 + "\n", "is larger than 4,096 bytes"),
+    ("custom/empty-kind", "kind:\n" + _EXTRA_STEP + "# " + "x" * 5000 + "\n", "is larger than 4,096 bytes"),
+    # YAML's value key `=` lets a tagged mapping give a scalar, here `Manifest` and null, which the header accepts.
+    ("custom/tagged-kind", "kind: !!str {=: Manifest}\n" + _EXTRA_STEP + "# " + "x" * 5000 + "\n",
+     "is larger than 4,096 bytes"),
+    ("custom/tagged-null-kind", "kind: !!null {=: null}\n" + _EXTRA_STEP + "# " + "x" * 5000 + "\n",
+     "is larger than 4,096 bytes"),
+    # A tag makes a key of any spelling a merge key, and what it merges can be the whole header.
+    ("custom/tagged-merge", "!!merge header: {kind: Manifest}\n" + _EXTRA_STEP + "# " + "x" * 5000 + "\n",
+     "is larger than 4,096 bytes"),
+    ("custom/merge", "<<: {kind: Manifest}\n" + _EXTRA_STEP + "# " + "x" * 5000 + "\n", "is larger than 4,096 bytes"),
+    ("custom/tagged-key", "!!str name: extra\nother: 1\n# " + "x" * 5000 + "\n", "is larger than 4,096 bytes"),
+    ("custom/utf-8-mark", "\ufeffkind: Manifest\n" + _EXTRA_STEP + "# " + "x" * 5000 + "\n", "is larger than 4,096 bytes"),
+    # The limit cuts `kind: Manifest` after `Manif`, which a cut scalar must not be read as.
+    ("custom/cut-kind", "# " + "x" * 4082 + "\nkind: Manifest\n" + _EXTRA_STEP, "is larger than 4,096 bytes"),
+    # Nothing but a comment comes before the limit, so no document has started.
+    ("custom/late-document", "# " + "x" * 5000 + "\nkind: Manifest\n" + _EXTRA_STEP, "is larger than 4,096 bytes"),
+    # A byte that is not UTF-8 or a character that YAML does not read proves nothing, whatever comes before it.
+    ("custom/latin-comment", ("kind: Manifest\n" + _EXTRA_STEP + "# caf\xe9 " + "x" * 5000 + "\n").encode("latin-1"),
+     "is larger than 4,096 bytes"),
+    ("custom/latin-first", ("# caf\xe9\nkind: Manifest\n" + _EXTRA_STEP + "# " + "x" * 5000 + "\n").encode("latin-1"),
+     "is larger than 4,096 bytes"),
+    ("custom/latin-kind", ("kind: Man\xe9ifest\n" + _EXTRA_STEP + "# " + "x" * 5000 + "\n").encode("latin-1"),
+     "is larger than 4,096 bytes"),
+    ("custom/nul-comment", "kind: Manifest\n" + _EXTRA_STEP + "# \0 " + "x" * 5000 + "\n", "is larger than 4,096 bytes"),
+    # Nor does a fault that parsing would reach only after the limit stopped it.
+    ("custom/broken", "kind: Manifest\n" + _EXTRA_STEP + "description: " + "[" * 101 + "x" + "]" * 101 + "\nparameters: [\n",
+     "nests more than 100 levels deep as written"),
+])
+def test_a_manifest_past_a_parser_limit_stops_the_package_rather_than_leaving_it_out(
+    snapshot, tmp_path, monkeypatch, relative, content, reason,
+):
+    """Discovery recognizes explicit-path Manifests by parsing them, so one that a parser limit stops is refused,
+    since skipping it as unreadable collateral would publish a package without it."""
+    monkeypatch.setattr(yamlio, "MAX_BYTES", 4096)
+    manifest = snapshot.joinpath("workspace", *relative.split("/"))
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+    with pytest.raises(ArtifactError) as error:
+        _build(snapshot, tmp_path / "package.zip")
+    assert error.value.code == ("content.yaml-too-deep" if "nests" in reason else "content.yaml-too-large")
+    assert f"{relative} {reason}, so Site Ops cannot tell whether it is a Manifest" in str(error.value.private_message)
+
+
+@pytest.mark.parametrize("content", [
+    "apiVersion: v1\nkind: ConfigMap\ndata:\n  blob: FILL\n",
+    b"kind: ConfigMap\ndata:\n  name: caf\xe9\n  blob: FILL\n",
+    # Images, archives and executables hold a NUL byte, and nothing that starts a mapping before their first
+    # byte that no text holds.
+    b"\x89PNG\r\n\x1a\n\0\0\0\rIHDRFILL",
+    b"PK\x03\x04\x14\0\0\0\x08\0FILL",
+    "kind: Deployment\nspec:\n  blob: FILL\n",
+    "values:\n  blob: FILL\n",
+    "- FILL\n",
+    # A Manifest is UTF-8, so a file that starts as UTF-16 is none, whatever it holds.
+    b"\xff\xfe" + "kind: Manifest\nname: ".encode("utf-16-le") + b"FILL",
+    b"\xff\xfeFILL",
+    b"\xfe\xffFILL",
+    "apiVersion: v1\nkind: List\nitems: " + "[" * 120 + "x" + "]" * 120 + "\n",
+], ids=["kubernetes", "latin-1", "png", "zip", "kind-only", "data", "list", "utf-16", "utf-16-le-no-nul", "utf-16-be-no-nul", "deep"])
+def test_collateral_past_a_parser_limit_is_still_packaged(snapshot, tmp_path, monkeypatch, content):
+    """Its first keys, or its bytes, prove it is no Manifest, so discovery skips it as before, and the package keeps
+    the file."""
+    monkeypatch.setattr(yamlio, "MAX_BYTES", 4096)
+    collateral = snapshot / "workspace" / "data" / "collateral.yaml"
+    collateral.parent.mkdir(parents=True, exist_ok=True)
+    content = content if isinstance(content, bytes) else content.encode("utf-8")
+    collateral.write_bytes(content.replace(b"FILL", b"y" * 5000))
+    built = _build(snapshot, tmp_path / "package.zip")
+    assert "workspace/data/collateral.yaml" in {entry.path for entry in built.metadata.files}
 
 def test_mis_cased_workspace_configuration_is_rejected():
     document, files = _bicep_document()

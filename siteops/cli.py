@@ -33,7 +33,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import FrameType
-from typing import Any, Callable
+from typing import Any, Callable, Literal, cast, overload
 
 import yaml
 
@@ -81,6 +81,7 @@ from siteops.guided_inputs import (
     ResourceInputError,
     load_contract,
     load_direct_site,
+    naming_site_file,
     write_yaml_exclusive,
 )
 from siteops.manifest_selection import (
@@ -101,6 +102,7 @@ from siteops.models import (
 )
 from siteops.orchestrator import Orchestrator
 from siteops.planning import (
+    DeploymentPlan,
     DiagnosticSeverity,
     PlanBuildResult,
     PlanDiagnostic,
@@ -211,8 +213,11 @@ class _PlanWarnings(logging.Handler):
 
     def lines(self) -> tuple[tuple[str, int], ...]:
         """Return each distinct warning once, in the order first logged, with the number of Sites it names."""
-        with self.lock:
+        self.acquire()
+        try:
             records = list(self.records)
+        finally:
+            self.release()
         self.shown = len(records)
         sites: dict[str, set[str]] = {}
         for record in records:
@@ -331,6 +336,10 @@ def _missing_manifest_path(manifest: str | Path, workspace: Path | None) -> Mani
     return error
 
 
+@overload
+def _command_manifest(args: argparse.Namespace, *, report_errors: Literal[False]) -> Path: ...
+@overload
+def _command_manifest(args: argparse.Namespace, *, report_errors: bool = True) -> Path | None: ...
 def _command_manifest(args: argparse.Namespace, *, report_errors: bool = True) -> Path | None:
     try:
         binding = getattr(args, "package_binding", None)
@@ -1139,8 +1148,10 @@ def _explicit_site(
             raise ExplicitSiteConflict(
                 "--site-file cannot be combined with --input-file or --input."
             )
-        _require_operator_file_path(site_file, args)
-        site = load_direct_site(site_file)
+        site_file = site_file.absolute()
+        with naming_site_file(site_file):
+            _require_operator_file_path(site_file, args)
+            site = load_direct_site(site_file)
         _require_site_match(requirement, site.name, site.labels)
         return site
     if input_file is not None:
@@ -1957,7 +1968,7 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
         _progress(args)(ProgressEvent(
             kind=ProgressEventKind.PHASE_STARTED, phase=ProgressPhase.PREPARATION,
         ))
-        site_options = {"sites": [explicit_site]} if explicit_site is not None else {}
+        site_options: dict[str, Any] = {"sites": [explicit_site]} if explicit_site is not None else {}
         with _plan_warnings(confirming and not is_redaction_enabled()) as warnings:
             with _preparation_heartbeat(args):
                 prepared = orchestrator.build_plan(
@@ -1970,7 +1981,9 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
             if not prepared.executable:
                 raise PlanNotExecutableError(prepared)
             orchestrator.check_execution(prepared)
-            confirming = confirming and bool(prepared.plan.targets)
+            # An executable result always holds a plan.
+            targets = cast(DeploymentPlan, prepared.plan).targets
+            confirming = confirming and bool(targets)
             if confirming:
                 _require_interactive_deployment(args)
                 rendered = render_plain_plan(
@@ -1985,7 +1998,7 @@ def cmd_deploy(args: argparse.Namespace, orchestrator: Orchestrator) -> int:
                 return 130
         else:
             print(
-                _prepared_sites_line(args, len(prepared.plan.targets), explicit=explicit_site is not None),
+                _prepared_sites_line(args, len(targets), explicit=explicit_site is not None),
                 file=sys.stderr,
             )
         revalidate = getattr(args, "revalidate_content", None)
@@ -2209,7 +2222,7 @@ def _redact_sensitive(value: Any, key: Any = None) -> Any:
     Display-only redaction for all `siteops sites` output formats.
     A value is redacted when its own key matches `_is_sensitive_key`, except
     booleans: a sensitive-looking key with a bool value is a toggle, not a
-    secret (e.g. `enableSecretSync: false`), so it is left as-is. The whole
+    secret (e.g. `rotateSecrets: false`), so it is left as-is. The whole
     subtree under a sensitive key is replaced so a nested credential object is
     fully masked. The real value is never mutated.
 
@@ -2703,16 +2716,17 @@ _ROOT_EPILOG = """
 Global options such as -w, --project and --approved-source go before the command.
 
 Examples:
-  # Enroll the official content source once, then deploy AIO to one Arc cluster.
+  # Enroll the official content source once, then browse the manifests in a release.
   siteops source enroll official
-  siteops deploy aio-install --source "official@<release>" --input "cluster=<Arc-cluster-resource-ID>"
-  # Inspect the typed inputs a manifest accepts.
-  siteops inputs aio-install --source "official@<release>"
+  siteops browse --source "official@<release>"
+  # Inspect the typed inputs a manifest accepts, then deploy it to one Site.
+  siteops inputs <manifest> --source "official@<release>"
+  siteops deploy <manifest> --source "official@<release>" --input "<name>=<value>"
   # Pin a release in an operator project, then plan for selected Sites.
   siteops --approved-source official project pin ./factory --release <release>
-  siteops --approved-source official --project ./factory plan aio-install -l name=plant-two,name=plant-three
+  siteops --approved-source official --project ./factory plan <manifest> -l name=plant-two,name=plant-three
   # Author content in a local checkout.
-  siteops -w workspaces/iot-operations plan aio-install --input "cluster=<Arc-cluster-resource-ID>"
+  siteops -w ./workspace plan <manifest> --input "<name>=<value>"
 
 Environment:
   SITEOPS_REDACT_OUTPUT     1 withholds private details from output, 0 shows them.

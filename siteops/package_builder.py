@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import logging
 import os
@@ -14,7 +15,7 @@ import stat
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path, PurePosixPath
 
 import yaml
@@ -45,9 +46,16 @@ from siteops.compilation import (
     resolve_tool_from_path,
 )
 from siteops.content_interface import read_content_interface
-from siteops.diagnostics import ContentError
+from siteops.diagnostics import ContentError, yaml_limit_error
 from siteops.guided_inputs import GuidedInputError, contract_path, declares_string_map
-from siteops.models import DeploymentStep, Manifest, _parse_manifest_spec
+from siteops.models import (
+    _MANIFEST_FLAT_KNOWN_KEYS,
+    _MANIFEST_NESTED_TOP_KEYS,
+    SUPPORTED_API_VERSIONS,
+    DeploymentStep,
+    Manifest,
+    _parse_manifest_spec,
+)
 from siteops.runtime import RuntimePaths
 from siteops.workspace_compatibility import (
     CONTENT_INTERFACE_FEATURE,
@@ -178,6 +186,65 @@ def _content_failure(error: ContentError, workspace_path: Path) -> ArtifactError
     return failure
 
 
+_MANIFEST_TOP_KEYS = frozenset(_MANIFEST_FLAT_KNOWN_KEYS | _MANIFEST_NESTED_TOP_KEYS)
+# What a Manifest header can hold as written. A null `kind` passes the header check.
+_HEADER_VALUES: dict[str | None, Collection[str]] = {
+    "kind": ("Manifest", "", "~", "null", "Null", "NULL"), "apiVersion": SUPPORTED_API_VERSIONS,
+}
+
+
+def _not_a_manifest(prefix: bytes, *, truncated: bool) -> bool:
+    """Whether a document's first events prove it is no Manifest, without building it.
+
+    Only what YAML reads as written is proof: a document that is not a mapping,
+    and at its top level an untagged key that no Manifest has, or an untagged
+    `kind` or `apiVersion` that this engine does not read. A tag, a merge key
+    or a key that is not a scalar can stand for any header, so reading ends
+    there without proof, as it does at the first byte or character that YAML
+    does not read, at a syntax error and at the cut of a `truncated` prefix. A
+    NUL byte proves a binary file when no mapping starts before that end, and a
+    UTF-16 byte order mark proves a file that no Manifest reader decodes. The
+    caller refuses a file that nothing proves.
+    """
+    if prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return True
+    # A byte that is not UTF-8 decodes to a surrogate, which YAML does not read.
+    text = prefix.decode("utf-8", "surrogateescape")
+    unread = yaml.reader.Reader.NON_PRINTABLE.search(text)
+    if unread is not None:
+        text, truncated = text[: unread.start()], True
+    depth, key = 0, None
+    try:
+        for event in yaml.parse(text):
+            if truncated and event.end_mark.index >= len(text):
+                break
+            if isinstance(event, (yaml.StreamStartEvent, yaml.DocumentStartEvent)):
+                continue
+            tagged = getattr(event, "tag", None) is not None
+            if depth == 0:
+                if tagged or not isinstance(event, yaml.MappingStartEvent):
+                    return not tagged
+            elif depth == 1 and key is None:
+                if tagged or not isinstance(event, yaml.ScalarEvent) or event.value == "<<":
+                    return False
+                if event.value not in _MANIFEST_TOP_KEYS:
+                    return True
+                key = event.value
+                continue
+            elif depth == 1:
+                accepted = _HEADER_VALUES.get(key)
+                if (
+                    accepted is not None and not tagged and isinstance(event, yaml.ScalarEvent)
+                    and event.value not in accepted
+                ):
+                    return True
+                key = None
+            depth += isinstance(event, yaml.CollectionStartEvent) - isinstance(event, yaml.CollectionEndEvent)
+    except yaml.YAMLError:
+        pass
+    return depth == 0 and b"\0" in prefix
+
+
 def _discover_template_sources(root: Path, workspace: str) -> tuple[str, ...]:
     return _discover_workspace(root, workspace)[1]
 
@@ -216,17 +283,28 @@ def _discover_workspace(root: Path, workspace: str) -> tuple[tuple[str, ...], tu
             manifest_path = path.relative_to(workspace_path).as_posix()
             if manifest_path in manifests:
                 continue
+            with open_regular_file(path) as stream:
+                raw = stream.read(yamlio.MAX_BYTES + 1)
             try:
-                with open_regular_file(path) as stream:
-                    raw = stream.read(package.MAX_FILE_BYTES + 1)
-                if len(raw) > package.MAX_FILE_BYTES:
-                    raise ArtifactError("A package source file exceeds its byte limit.")
+                if len(raw) > yamlio.MAX_BYTES:
+                    raise yamlio.YamlStructureLimitError("YAML input is too large.", "bytes")
                 document = yamlio.load(raw.decode("utf-8"))
                 if not isinstance(document, dict):
                     continue
                 _parse_manifest_spec(document, path)
             except ArtifactError:
                 raise
+            except yamlio.YamlStructureLimitError as error:
+                # A file the parser limits stop may still be a Manifest, which the
+                # package must not omit. Its first events can prove it is not one.
+                if _not_a_manifest(raw[: yamlio.MAX_BYTES], truncated=len(raw) > yamlio.MAX_BYTES):
+                    continue
+                raise yaml_limit_error(
+                    f"{manifest_path} {yamlio.limit_predicate(error)}, so Site Ops cannot tell whether it is a "
+                    "Manifest, and the package would omit it. Bring it within the limit, or, when it is not a "
+                    "Manifest, begin it with a top-level `kind` other than Manifest.",
+                    error, subject="manifest", source=path,
+                ) from None
             except (ValueError, yaml.YAMLError):
                 continue
             try:

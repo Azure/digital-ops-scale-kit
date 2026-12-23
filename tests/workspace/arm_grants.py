@@ -112,7 +112,7 @@ def parse(expression: str) -> tuple:
     body, tokens, position = expression[1:-1], [], 0
     while body[position:].strip():
         match = _TOKEN.match(body, position)
-        assert match and match.end() > position, f"Unrecognized ARM expression syntax at {position}: {expression}"
+        assert match and match.lastgroup and match.end() > position, f"Unrecognized ARM expression syntax at {position}: {expression}"
         tokens.append((match.lastgroup, match.group(match.lastgroup)))
         position = match.end()
     reader = _Reader(tokens, expression)
@@ -270,8 +270,9 @@ class Tracer:
                 if "defaultValue" in definition:
                     result |= self.value(definition["defaultValue"], scope)
                 return result
-            if name in (scope.bindings or {}):
-                binding = scope.bindings[name]
+            bindings = scope.bindings or {}
+            if name in bindings:
+                binding = bindings[name]
                 if isinstance(binding, str):
                     return self.value(binding, scope.parent)
                 assert isinstance(binding, dict) and "reference" not in binding, (
@@ -432,8 +433,8 @@ def inline_templates(document: dict) -> set[str]:
         for resource in (resources.values() if isinstance(resources, dict) else resources or []):
             if not isinstance(resource, dict):
                 continue
-            properties = resource.get("properties") if isinstance(resource.get("properties"), dict) else {}
-            template = properties.get("template")
+            properties = resource.get("properties")
+            template = properties.get("template") if isinstance(properties, dict) else None
             if str(resource.get("type", "")).lower() == "microsoft.resources/deployments" and isinstance(template, dict):
                 found.add(canonical(template))
                 walk(template.get("resources"))
