@@ -332,7 +332,13 @@ def load_bounded(text: str, *, max_nodes: int = 10000, max_depth: int = 40) -> A
     """
     depth = 0
     events = 0
-    for event in yaml.parse(text):
+
+    # Both passes use the strict loader, so that an error of either leaves out the text of an unknown tag. Inspection
+    # keeps its own budget, with no alias rule.
+    reader, loader = _StrictLoader(text), _StrictLoader(text)
+    reader._budget = loader._budget = None
+    while reader.check_event():
+        event = reader.get_event()
         events += 1
         if isinstance(event, yaml.events.CollectionStartEvent):
             depth += 1
@@ -341,9 +347,6 @@ def load_bounded(text: str, *, max_nodes: int = 10000, max_depth: int = 40) -> A
         if events > max_nodes * 3 or depth > max_depth:
             raise YamlStructureLimitError("YAML structure exceeds the inspection limit.")
 
-    loader = _StrictLoader(text)
-    # Inspection keeps its own budget, checked above and below, with no alias rule.
-    loader._budget = None
     try:
         root = loader.get_single_node()
         if root is None:

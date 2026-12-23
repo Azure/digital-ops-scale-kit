@@ -238,9 +238,9 @@ def _discover_workspace(root: Path, workspace: str) -> tuple[tuple[str, ...], tu
             except ArtifactError:
                 raise
             except yamlio.YamlStructureLimitError as error:
-                # No command reads a file past a limit. One that says it is a Manifest stops the build, so that its
-                # author learns before a consumer does.
-                if _SAYS_MANIFEST.search(raw) is None:
+                # No command reads a file past a limit. A YAML file that says it is a Manifest stops the build, so
+                # that its author learns before a consumer does.
+                if path.suffix.lower() not in {".yaml", ".yml"} or _SAYS_MANIFEST.search(raw) is None:
                     continue
                 raise yaml_limit_error(
                     f"{manifest_path} {yamlio.limit_predicate(error)}, so the package would omit this Manifest. "

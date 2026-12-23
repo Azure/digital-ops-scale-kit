@@ -1147,10 +1147,12 @@ def test_a_refused_answer_file_is_named_in_private_output_only(
 @pytest.mark.parametrize("option", ["--site-file", "--input-file"])
 @pytest.mark.parametrize("value,reason", [
     ("*PRIVATE", "found an alias that no anchor defines. Quote a value that begins with *."),
+    ("!PRIVATE x", "found a tag that Site Ops does not read. Quote a value that begins with !."),
+    ("!PRIVATE!x", "found a tag that Site Ops does not read. Quote a value that begins with !."),
     ("!!int PRIVATE", "found a value that its type cannot hold. Correct it, or remove any type tag"),
     ("[PRIVATE", "expected ',' or ']'"),
     ("[" * 60 + "]" * 60, "limits. YAML structure exceeds the inspection limit. See"),
-], ids=["alias", "tagged value", "syntax", "depth"])
+], ids=["alias", "tag", "tag handle", "tagged value", "syntax", "depth"])
 def test_an_operator_file_that_yaml_cannot_read_gives_the_reason_in_private_output(
     guided_workspace, tmp_path, capsys, monkeypatch, option, value, reason,
 ):

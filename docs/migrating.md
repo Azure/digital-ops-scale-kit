@@ -492,9 +492,9 @@ These need action only in uncommon cases.
   Write repeated values out, or reuse fewer aliases.
 - `so the package would omit this Manifest`: so that you find a Manifest that
   no command can read before your consumers do, building a package now refuses
-  a workspace file that says `kind: Manifest` and that one of the limits above
-  stops. Bring it within the limits. Other files past a limit are packaged as
-  before.
+  a `.yaml` or `.yml` file that says `kind: Manifest` and that one of the limits
+  above stops. Bring it within the limits. Other files past a limit are packaged
+  as before.
 - `which no Site file can hold` or `A Site passed from Python is of type`:
   this concerns only Python code that builds a Site and passes it to Site Ops.
   Validation, planning and deployment now take a `siteops.models.Site` that

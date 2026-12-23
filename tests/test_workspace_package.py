@@ -955,14 +955,22 @@ def test_a_file_past_a_limit_that_says_it_is_a_manifest_stops_the_package(
     snapshot, tmp_path, monkeypatch, header, fill, reason, code,
 ):
     monkeypatch.setattr(yamlio, "MAX_BYTES", 4096)
-    manifest = snapshot / "workspace" / "custom" / "extra"
+    manifest = snapshot / "workspace" / "custom" / "extra.yaml"
     manifest.parent.mkdir()
     manifest.write_bytes(header + (_EXTRA_STEP + fill).encode())
     with pytest.raises(ArtifactError) as error:
         _build(snapshot, tmp_path / "package.zip")
     assert error.value.code == code
-    assert f"custom/extra {reason}, so the package would omit this Manifest." in str(error.value.private_message)
+    assert f"custom/extra.yaml {reason}, so the package would omit this Manifest." in str(error.value.private_message)
     assert "custom" not in str(error.value)
+
+
+def test_an_oversized_document_that_shows_a_manifest_is_still_packaged(snapshot, tmp_path, monkeypatch):
+    monkeypatch.setattr(yamlio, "MAX_BYTES", 4096)
+    guide = snapshot / "workspace" / "guide.md"
+    guide.write_text("# Guide\n\n```yaml\nkind: Manifest\n```\n" + "x" * 5000 + "\n", encoding="utf-8")
+    built = _build(snapshot, tmp_path / "package.zip")
+    assert "workspace/guide.md" in {entry.path for entry in built.metadata.files}
 
 
 @pytest.mark.parametrize("content", [
