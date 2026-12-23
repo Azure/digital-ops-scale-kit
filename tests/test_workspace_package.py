@@ -296,7 +296,7 @@ def test_producer_keeps_a_manifest_content_error(snapshot, tmp_path):
     public, private = str(error.value), error.value.private_message
     assert error.value.code == "content.unknown-field"
     assert public == (
-        "A workspace Manifest failed content validation with content.unknown-field. "
+        "Workspace content failed validation with content.unknown-field. "
         "Output without redaction names the file and the remedy."
     )
     assert private.startswith("Manifest 'manifests/storage/manifest.yaml' has unknown step")
@@ -991,6 +991,7 @@ def test_a_manifest_past_a_parser_limit_stops_the_package_rather_than_leaving_it
         _build(snapshot, tmp_path / "package.zip")
     assert error.value.code == ("content.yaml-too-deep" if "nests" in reason else "content.yaml-too-large")
     assert f"{relative} {reason}, so Site Ops cannot tell whether it is a Manifest" in str(error.value.private_message)
+    assert "Manifest" not in str(error.value)
 
 
 @pytest.mark.parametrize("content", [

@@ -160,6 +160,9 @@ _CONTENT = (
     ("site-set-in-text", "A template or condition reads a set from a Site as text.",
      "A set has no fixed order, so the text, such as a resource name, could change from one run to the next. "
      "Write the setting as a list, or as the exact text. Local output names the Site and the setting."),
+    ("value-not-deployable", "A deployment or a text would receive a number that Site Ops cannot write.",
+     "JSON has no number that is not finite, such as `.nan`, and Python writes no integer past its digit limit, "
+     "4,300 digits by default. Write a finite number or a string. Local output names the setting or the parameter."),
     ("site-too-large", "A Site, or a file it merges, holds more values or levels than Site Ops reads, counting "
      "each use of a YAML alias, or a value that contains itself.",
      "Site Ops checks each Site file as it loads, and the Site that its files merge into, so the Site fails to "
@@ -206,9 +209,12 @@ _ADDENDA = {
                         "`parameterCompositions`, keeping each reference rule with the collections it names."),
     ),
 }
+# Validation resolves no deployment parameter, so a value refused there needs `plan` to repeat it.
+_PREPARED_CONTENT = frozenset({"site-set-in-text", "value-not-deployable"})
 _definitions = [
     _definition(
-        f"content.{code}", summary, guidance, reproduction=LOCAL_REPRODUCTION, addenda=_ADDENDA.get(code, ()),
+        f"content.{code}", summary, guidance, addenda=_ADDENDA.get(code, ()),
+        reproduction=PREPARATION_REPRODUCTION if code in _PREPARED_CONTENT else LOCAL_REPRODUCTION,
     )
     for code, summary, guidance in _CONTENT
 ]

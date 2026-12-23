@@ -397,12 +397,12 @@ def classify_plan_value(
         if limit is not None:
             raise ContentError(
                 f"{_value_location(path)} holds an integer with more than {limit:,} digits, which deployment cannot "
-                "encode. Write it as a string.", code="content.invalid-type",
+                "encode. Write it as a string.", code="content.value-not-deployable", subject="parameters",
             )
     if isinstance(value, float) and not math.isfinite(value):
         raise ContentError(
             f"{_value_location(path)} holds a number that is not finite, which deployment cannot encode. Write a "
-            "finite number or a string.", code="content.invalid-type",
+            "finite number or a string.", code="content.value-not-deployable", subject="parameters",
         )
     if value is None or isinstance(value, (bool, int, float)):
         return LiteralValue(value)

@@ -376,7 +376,8 @@ def require_site_mapping(data: Any, label: str, source: Path) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         raise ContentError(
-            f"Site file {label} must contain a mapping.", code="content.invalid-type", subject="site", source=source,
+            f"Site file {label} must contain a mapping. Write its settings, or leave an overlay empty.",
+            code="content.invalid-type", subject="site", source=source,
         )
     return data
 
@@ -1251,7 +1252,7 @@ def refuse_without_text(
     integer past Python's digit limit cannot be written in decimal.
 
     Raises:
-        ContentError: `content.site-set-in-text` or `content.invalid-type`, or
+        ContentError: `content.site-set-in-text` or `content.value-not-deployable`, or
             `error_type` with it, naming where the value sits in `setting`.
     """
     found = _textless(value)
@@ -1267,7 +1268,7 @@ def refuse_without_text(
     raise error_type(
         f"Site '{site_name}' {setting}{place} holds an integer with more than {exceeded_digit_limit(item):,} digits, "
         "which Site Ops cannot write as text. Write it as a string.",
-        code="content.invalid-type", subject="site",
+        code="content.value-not-deployable", subject="site",
     )
 
 

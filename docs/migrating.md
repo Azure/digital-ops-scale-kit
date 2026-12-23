@@ -517,11 +517,11 @@ These need action only in uncommon cases.
   plan ready only when it can send the deployment, planning now refuses an
   integer too long for Python to write in decimal where a deployment receives
   it or text includes it, with
-  [`content.invalid-type`](diagnostics.md#contentinvalid-type). Write it as a
-  string.
+  [`content.value-not-deployable`](diagnostics.md#contentvalue-not-deployable).
+  Write it as a string.
 - `holds a number that is not finite`: planning now refuses `.nan`, `.inf` and
-  `-.inf` where a deployment receives them, since JSON has no such number.
-  Write a finite number or a string.
+  `-.inf` where a deployment receives them, with the same code, since JSON has
+  no such number. Write a finite number or a string.
 - `Site file <file> must contain a mapping`: so that a mistyped overlay is not
   silently ignored, a configured Site's file or overlay now holds settings or
   nothing, which is an empty file, `null` or `[]`. Earlier releases also read

@@ -178,7 +178,7 @@ def _content_failure(error: ContentError, workspace_path: Path) -> ArtifactError
         )
     code = error.diagnostic.code
     failure = ArtifactError(
-        f"A workspace Manifest failed content validation with {code}. "
+        f"Workspace content failed validation with {code}. "
         "Output without redaction names the file and the remedy.",
         code=code,
     )

@@ -335,12 +335,43 @@ def test_a_number_that_is_not_finite_is_refused_where_a_deployment_receives_it(t
     result = _engine(tmp_path).build_plan(manifest, intent=PlanIntent.EXECUTABLE)
     assert not result.executable
     assert {(item.code, item.detail) for item in result.diagnostics if item.content_diagnostic} == {(
-        "content.invalid-type",
+        "content.value-not-deployable",
         f"Plan value at 'plant.widget.parameters.{place}' holds a number that is not finite, which deployment cannot encode. Write a finite number or a string.",
     )}
     finite = _workspace(tmp_path, held.replace(written, "{k: [1.5, 1.0e+300]}", 1),
                         parameters={"copied": "{{ site.properties.held }}"})
     assert _plan(tmp_path, finite) == {"copied": {"k": [1.5, 1e300]}}
+
+
+@pytest.mark.usefixtures("deterministic_local_tools")
+@pytest.mark.parametrize("written,template", [
+    (".nan", "{{ site.properties.held }}"), (f"{10 ** 4300:#x}", "{{ site.properties.held }}"),
+    ("!!set {b, a}", "x {{ site.parameters.held }}"),
+], ids=["not finite", "huge integer", "set in text"])
+def test_the_command_that_a_value_refusal_names_repeats_it(tmp_path, monkeypatch, capsys, written, template):
+    """A CI log is redacted, so its reader depends on the command that the guidance names."""
+    _workspace(tmp_path, HEAD + f"properties: {{held: {written}}}\nparameters: {{held: {written}}}\n")
+    manifest = tmp_path / "manifests" / "widget.yaml"
+    document = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    document["steps"][0]["parameters"] = ["parameters/step.yaml"]
+    _write(tmp_path, "manifests/widget.yaml", document)
+    _write(tmp_path, "parameters/step.yaml", {"copied": template})
+
+    def run(command, *output):
+        code, out, err = _cli(monkeypatch, capsys, "-w", str(tmp_path), command, str(manifest), *output)
+        return code, out, err
+
+    monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "1")
+    code, out, _ = run("plan", "--output", "json")
+    guidance = [item["guidance"] for item in json.loads(out)["diagnostics"] if item["code"].startswith("content.")]
+    assert code == 1 and len(guidance) == 1
+    named = re.findall(r"`siteops (\w+) <manifest>`", guidance[0])
+    monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", "0")
+    for command in named:
+        code, text, detail = run(command)
+        text += detail
+        assert (code, "Write it as a" in text or "Write a finite number" in text) == (1, True), command
+    assert named == ["plan"]
 
 
 HUGE_DETAIL = "holds an integer with more than {limit} digits, which"
@@ -366,7 +397,7 @@ def test_a_huge_integer_that_a_deployment_would_send_is_refused_by_the_plan(tmp_
     result = planned(sign * LIMIT)
     assert not result.executable
     assert {(item.code, item.detail) for item in result.diagnostics if item.content_diagnostic} == {(
-        "content.invalid-type",
+        "content.value-not-deployable",
         f"Plan value at 'plant.widget.parameters.copied{place}' {HUGE_DETAIL.format(limit='4,300')} deployment cannot "
         "encode. Write it as a string.")}
 
@@ -394,7 +425,7 @@ def test_a_huge_integer_that_a_template_reads_as_text_is_refused_by_validation(t
                 for item in Orchestrator(tmp_path).validate(manifest, sites=[site]).diagnostics]
 
     assert codes(LIMIT) == [(
-        "content.invalid-type", "site",
+        "content.value-not-deployable", "site",
         f"Site 'plant' {setting} {HUGE_DETAIL.format(limit='4,300')} Site Ops cannot write as text. Write it as a "
         "string.")]
     if sink != "manifest path":
@@ -420,7 +451,7 @@ def _conditioned(root: Path, when, *, scope="resourceGroup", kind=None) -> Path:
     return _write(root, "manifests/widget.yaml", document)
 
 
-_UNCOMPARED = {"a set": ({"b", "a"}, "content.site-set-in-text"), "a huge integer": (LIMIT, "content.invalid-type")}
+_UNCOMPARED = {"a set": ({"b", "a"}, "content.site-set-in-text"), "a huge integer": (LIMIT, "content.value-not-deployable")}
 _COMPARED = "{{ site.properties.held == 'x' }}"
 
 
@@ -886,7 +917,7 @@ def test_a_site_file_that_is_not_a_mapping_is_refused_beside_a_readable_site(tmp
     """Classification read the file's `kind` with `.get`, so a list or a value raised `AttributeError`."""
     manifest = _workspace(tmp_path)
     _write(tmp_path, "sites/other.yaml", content)
-    expected = "Site file sites/other.yaml must contain a mapping."
+    expected = "Site file sites/other.yaml must contain a mapping. Write its settings, or leave an overlay empty."
     assert Orchestrator(tmp_path).validate(manifest).diagnostics == ()
     by_label = _workspace(tmp_path, sites=None)
     result = Orchestrator(tmp_path).validate(by_label, "location=eastus")

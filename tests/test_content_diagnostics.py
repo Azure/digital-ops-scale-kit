@@ -213,12 +213,13 @@ def test_registry_public_text_cannot_be_supplied_by_producer(projection):
 
 
 def test_only_content_diagnostics_point_to_validation_for_the_file_and_line():
-    # Validation checks content only. Reads, targeting, lookups and preparation
-    # name the command that repeats their stage.
+    # Validation checks content only. Reads, targeting, lookups, preparation and
+    # the values that only preparation resolves name the command that repeats their stage.
+    prepared = {"content.site-set-in-text", "content.value-not-deployable"}
     validation = {"validation.failed", "plan.validation-failed", "run.validation-failed"}
     pointing = {code for code, definition in REGISTRY.items()
                 if LOCAL_REPRODUCTION in public_entry(definition.member, None).guidance}
-    assert pointing == {code for code in REGISTRY if code.startswith("content.") or code in validation}
+    assert pointing == {code for code in REGISTRY if code.startswith("content.") or code in validation} - prepared
 
 
 _OPTION_VALUES = {

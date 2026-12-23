@@ -2,7 +2,7 @@
 
 Use a diagnostic code to identify the next action without publishing Site values,
 paths or provider messages. Validate the same Manifest locally for file and line
-details of a content diagnostic:
+details of most content diagnostics:
 
 ```bash
 siteops -w <workspace> validate <manifest> -l <key>=<value>
@@ -231,6 +231,14 @@ list, or as the exact text. A value that is one whole reference, such as
 condition reads. `siteops plan` also reports one in the Site's `parameters` and
 in a step's own parameter files and fields, which it resolves for the
 deployment.
+
+## content.value-not-deployable
+
+A deployment, or a text such as a resource name, would receive a number that
+Site Ops cannot write: `.nan`, `.inf` or `-.inf`, which JSON does not have, or
+an integer past Python's digit limit, 4,300 digits by default. Write a finite
+number or a string. Run `siteops plan` to see the setting or the parameter,
+since `siteops validate` does not resolve every deployment parameter.
 
 ## content.site-too-large
 
