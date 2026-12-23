@@ -92,9 +92,14 @@ TRUST = {
 CONNECTOR_CERTIFICATE = "aio-opc-opcuabroker-default-application-cert"
 CONNECTOR_TRUST = "aio-opc-ua-broker-trust-list"
 # As kubectl does, a read of a Secret that does not exist yet fails. A certificate's Secret then
-# exists without its certificate for one more read. Reads and patches are logged.
+# exists without its certificate for one more read. Reads and patches are logged, and so is one
+# without a request timeout, which could wait for the API server without end.
 KUBECTL = r"""
 kubectl() {
+  case "$*" in
+    *"get secret "*--request-timeout=*|*"patch secret "*--request-timeout=*) ;;
+    *"get secret "*|*"patch secret "*) echo "unbounded $*" >> calls.log ;;
+  esac
   case "$*" in
     *"get secret "*)
       name=$(printf '%s\n' "$*" | sed -n 's/.*get secret \([^ ]*\).*/\1/p')
