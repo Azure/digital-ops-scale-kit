@@ -76,11 +76,10 @@ The producer expands includes and compiles distinct deployment template paths,
 not every Bicep module. It does not construct Sites, apply overlays or resolve
 runtime parameter values. Supplemental kindless parameter data that cannot
 form a Manifest is ignored. Incomplete Manifest discovery blocks production.
-So does a file that a YAML limit stops, such as one
-[larger than 4 MiB](diagnostics.md#contentyaml-too-large), unless its first keys
-or bytes show that it is not a Manifest. Bring it within the limit, or, when it
-is not a Manifest, begin it with a top-level `kind` other than Manifest,
-written without a tag.
+So does a file that says `kind: Manifest` and that a YAML limit stops, such as
+one [larger than 4 MiB](diagnostics.md#contentyaml-too-large). Bring it within
+the limit. Any other file past a limit is packaged as it is, without compiling
+a template for it.
 Optional guidance remains advisory, so its errors do not independently
 prevent template discovery or compilation.
 

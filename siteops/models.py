@@ -350,7 +350,8 @@ def read_site_document(path: Path, label: str) -> Any:
             repeats YAML aliases past the parser's rule.
             `content.duplicate-key` or `content.syntax-invalid` when it is not
             well-formed UTF-8 YAML, with the line when the parser gives one.
-        OSError: The file cannot be read.
+            `content.file-unreadable` when it cannot be opened, such as a folder.
+        FileNotFoundError: The file does not exist.
     """
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -364,6 +365,13 @@ def read_site_document(path: Path, label: str) -> Any:
         raise ContentError(
             str(error) if placed else f"{label} cannot be read: {error}",
             diagnostic=diagnostic_from_error(error, subject="site", source=path),
+        ) from error
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise ContentError(
+            f"{label} cannot be read. It must be a file that you can open.",
+            code="content.file-unreadable", subject="site", source=path,
         ) from error
 
 

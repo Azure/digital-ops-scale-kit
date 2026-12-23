@@ -38,7 +38,7 @@ _ALIAS_RATIO_LOW = 400_000
 _ALIAS_RATIO_HIGH = 4_000_000
 _ALIAS_MIN_ALIASED = 100
 _ALIAS_MIN_DECODED = 1_000
-_UNREADABLE_VALUE = "found a value that its type cannot hold. Correct it, or quote it to keep it as text."
+_UNREADABLE_VALUE = "found a value that its type cannot hold. Correct it, or remove any type tag, such as !!int, and quote it to keep it as text."
 _UNKNOWN_TAG = "found a tag that Site Ops does not read. Quote a value that begins with !."
 
 

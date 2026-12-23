@@ -83,13 +83,6 @@ the file. Remove a `null` to inherit the value, or set the type the setting
 takes, such as `true` or `false` without quotes for a boolean, or a mapping
 above it.
 
-Planning refuses with this code an integer that Python cannot write in
-decimal, one with more than 4,300 digits by default, where a deployment
-receives it or a template or condition reads it as text. Write it as a string.
-It also refuses a number that is not finite, `.nan`, `.inf` or `-.inf`, where
-a deployment receives it, since JSON has no such number. Write a finite number
-or a string.
-
 A Site that a Python caller passes is a `siteops.models.Site`, not a subclass
 of it, and holds only the plain types that reading a Site file gives: `dict`,
 `list`, `tuple`, `set`, `str`, `int`, `float`, `bool`, `None`, `bytes`, `date`
@@ -142,7 +135,7 @@ detail. Public output never includes a source excerpt.
 
 The same code reports a value that its YAML type cannot hold, such as the date
 `2026-02-30` or `!!int abc`, with its line and without the value. Correct the
-value, or quote it to keep it as text.
+value, or remove any type tag, such as `!!int`, and quote it to keep it as text.
 
 ## content.file-unreadable
 
@@ -263,21 +256,19 @@ that holds it.
 A YAML file is larger than the 4 MiB that Site Ops reads. Site Ops reads at
 most that much of each Site, SiteTemplate, overlay, YAML parameter file,
 Manifest, include and parameter composition contract, and refuses a larger
-file before it parses it. The diagnostic names the file. Split Site values
+file before it parses it. Local output names the file. Split Site values
 into a SiteTemplate and overlays, parameter values into several files, and
 Manifest steps into included files. Shorten a composition contract, or split
 it into several that the Manifest lists in `parameterCompositions`, keeping
 each reference rule with the collections it names. `--site-file`, input
-contracts and answer files keep their 128 KiB limit. When a package build
-reports this code for a file that is not a Manifest, see
-[Produce from a reviewed commit](workspace-packages.md#produce-from-a-reviewed-commit).
+contracts and answer files keep their 128 KiB limit.
 
 ## content.yaml-too-deep
 
 A YAML file nests more than 100 levels deep as written. Site Ops counts
 nesting as the file writes it, before it builds any value, so a mapping
 written inline under a merge key `<<` counts although the merge removes it.
-The diagnostic names the file and the line where reading stopped. Write the
+Local output names the file and the line where reading stopped. Write the
 value with fewer levels, or move an inline `<<` mapping to an anchor at a
 shallower level and merge it through an alias.
 
@@ -287,7 +278,7 @@ A YAML file takes almost all of its values from aliases. Once more than 100
 values come from aliases and more than 1,000 are read, aliases may supply at
 most 99 percent of a file's values, a share that falls to 10 percent at
 4,000,000 values, as Go's yaml.v3 allows. A merge key `<<` counts when it
-merges an alias. The diagnostic names the file and the line where reading
+merges an alias. Local output names the file and the line where reading
 stopped. Write repeated values out, or reuse fewer aliases.
 
 This rule covers the files that the 4 MiB limit covers. `--site-file`, input

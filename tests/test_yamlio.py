@@ -263,7 +263,9 @@ class TestParserLimits:
         with pytest.raises(yaml.constructor.ConstructorError) as refused:
             read(f"kept: 1\nbox: [{written}]\n")
         assert refused.value.problem_mark is not None and refused.value.problem_mark.line == 1
-        assert refused.value.problem == "found a value that its type cannot hold. Correct it, or quote it to keep it as text."
+        assert refused.value.problem == (
+            "found a value that its type cannot hold. Correct it, or remove any type tag, such as !!int, and quote it to "
+            "keep it as text.")
         assert refused.value.context is None
 
     def test_a_file_that_was_read_in_part_is_parsed_from_where_the_reading_stopped(self, tmp_path):

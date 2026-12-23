@@ -374,6 +374,46 @@ def test_the_command_that_a_value_refusal_names_repeats_it(tmp_path, monkeypatch
     assert named == ["plan"]
 
 
+# Each kind of authored file that a run of the Manifest opens.
+_OPENED_FILES = {
+    "Site": "sites/plant.yaml", "SiteTemplate": "sites/base.yaml", "overlay": "sites.local/plant.yaml",
+    "Manifest parameters": "parameters/shared.yaml", "step parameters": "parameters/step.yaml",
+    "include": "manifests/more.yaml", "composition": "compositions/set.yaml",
+}
+
+
+@pytest.mark.usefixtures("deterministic_local_tools")
+@pytest.mark.parametrize("command", ["validate", "plan", "deploy", "sites"])
+@pytest.mark.parametrize("kind", _OPENED_FILES)
+def test_a_file_that_cannot_be_opened_is_a_refusal_in_every_command(tmp_path, monkeypatch, capsys, kind, command):
+    """A folder in place of a file raised `PermissionError` or `IsADirectoryError` with its full path."""
+    root = tmp_path / "PRIVATE_WORKSPACE"
+    manifest = _workspace(root, HEAD + "inherits: base.yaml\n")
+    _write(root, "sites/base.yaml", "apiVersion: siteops/v1\nkind: SiteTemplate\nlabels: {environment: dev}\n")
+    _write(root, "parameters/step.yaml", {"tierName": "x"})
+    document = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    document["steps"][0]["parameters"] = ["parameters/step.yaml"]
+    if kind == "include":
+        document["steps"].append({"include": "more.yaml"})
+    if kind == "composition":
+        document["parameterCompositions"] = ["compositions/set.yaml"]
+    _write(root, "manifests/widget.yaml", document)
+    broken = root / _OPENED_FILES[kind]
+    broken.unlink(missing_ok=True)
+    broken.mkdir(parents=True)
+    arguments = {"sites": ["plant"], "deploy": [str(manifest), "--yes"]}.get(command, [str(manifest)])
+    for redacted in ("0", "1"):
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", redacted)
+        code, out, err = _cli(monkeypatch, capsys, "-w", str(root), command, *arguments)
+        if command == "sites" and kind not in ("Site", "SiteTemplate", "overlay"):
+            continue
+        assert code == 1
+        if redacted == "1":
+            assert "PRIVATE" not in out + err
+        else:
+            assert broken.name in out + err
+
+
 HUGE_DETAIL = "holds an integer with more than {limit} digits, which"
 
 

@@ -490,13 +490,11 @@ These need action only in uncommon cases.
   A merge key `<<` counts when it merges an alias. `--site-file`, input
   contracts and answer files keep their smaller limits instead of this rule.
   Write repeated values out, or reuse fewer aliases.
-- `cannot tell whether it is a Manifest`: so that a package does not silently
-  leave out a Manifest that a path selects, building one now refuses a
-  workspace file that one of the limits above stops, unless it is a binary
-  file, such as an image or archive, or its first keys show it is not a
-  Manifest. Bring the file within the limits, or, when it is not a Manifest,
-  begin it with a top-level `kind` other than Manifest, as Kubernetes manifests
-  do.
+- `so the package would omit this Manifest`: so that you find a Manifest that
+  no command can read before your consumers do, building a package now refuses
+  a workspace file that says `kind: Manifest` and that one of the limits above
+  stops. Bring it within the limits. Other files past a limit are packaged as
+  before.
 - `which no Site file can hold` or `A Site passed from Python is of type`:
   this concerns only Python code that builds a Site and passes it to Site Ops.
   Validation, planning and deployment now take a `siteops.models.Site` that
@@ -637,9 +635,9 @@ These need action only in uncommon cases.
   while that input has another value is refused with
   `Input '<name>' applies only when '<controller>' is <value>. Remove it, or set '<controller>' to <value>.`,
   where v1.0.0b7 printed
-  `Input '<name>' was supplied while its condition is inactive.` The code
-  stays [`inputs.invalid`](diagnostics.md#inputsinvalid). Match the code
-  rather than the text.
+  `Input '<name>' was supplied while its condition is inactive.` Redacted
+  output leaves the value out. The diagnostic code does not change, so match
+  the code rather than the text.
 - `Did you mean one of:`, or a suggestion that is gone: Site Ops now
   suggests a name only when the typed one reads as a typing error in it, so
   that a suggestion is less likely to name another setting, input,
@@ -1324,7 +1322,7 @@ Find text from the message in the first column, then follow the link.
 | `Secret Sync needs` or `Duplicate step name 'check-secretsync-prerequisites'` | v1.0.0b8 | [Secret Sync prerequisites](#secret-sync-prerequisites) |
 | `AIO release 2512 is deprecated` or `AIO release 2602 is deprecated` | v1.0.0b8 | [AIO releases 2512 and 2602](#aio-releases-2512-and-2602) |
 | `Run the installer as your own user, without sudo.`, `with bash, not source.`, `not by dot-sourcing it or through Invoke-Expression.`, `A positional parameter cannot be found that accepts argument`, `Warning: new terminals run`, `CPython 3.14.7 could not be downloaded.` or `Cache paths need trusted ownership and access controls.` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
-| `The trusted-root snapshot must be JSON Lines`, `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `holds more than 100,000 values`, `nests more than 100 levels deep`, `contains itself`, `is larger than 4 MiB`, `as written`, `repeats YAML aliases more than Site Ops reads`, `cannot tell whether it is a Manifest`, `which no Site file can hold`, `which a template writes into text`, `which a condition compares as text`, `holds an integer with more than`, `holds a number that is not finite`, `Site file <file> must contain a mapping`, `A Site passed from Python is of type`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `The artifact proof names a runner class`, `Missing required input`, `applies only when`, `contains an unresolved or unsupported template`, `may have reached Azure`, `DeploymentQuotaExceeded`, `because it wrote more than 64 MiB to`, `Workspace pin not found`, `A field that a newer Site Ops engine added needs that engine.`, `Warning (<N> Sites):` or `Did you mean one of:` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
+| `The trusted-root snapshot must be JSON Lines`, `found a duplicate key '='`, `is not a valid property path`, `cannot be read:`, `holds more than 100,000 values`, `nests more than 100 levels deep`, `contains itself`, `is larger than 4 MiB`, `as written`, `repeats YAML aliases more than Site Ops reads`, `so the package would omit this Manifest`, `which no Site file can hold`, `which a template writes into text`, `which a condition compares as text`, `holds an integer with more than`, `holds a number that is not finite`, `Site file <file> must contain a mapping`, `A Site passed from Python is of type`, `must be a whole number`, `update-extensions would apply AIO`, `which its release declaration does not list`, `The artifact proof names a runner class`, `Missing required input`, `applies only when`, `contains an unresolved or unsupported template`, `may have reached Azure`, `DeploymentQuotaExceeded`, `because it wrote more than 64 MiB to`, `Workspace pin not found`, `A field that a newer Site Ops engine added needs that engine.`, `Warning (<N> Sites):` or `Did you mean one of:` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `This read did not start. It needs Azure CLI's TLS certificate verification` or `inputs.resource.tls-verification-disabled` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `This read did not start. It needs the active Azure CLI cloud's Resource Manager endpoint` or `inputs.resource.invalid-endpoint` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |
 | `inputs.resource.throttled` or `inputs.resource.server-error` | v1.0.0b8 | [Other changes in v1.0.0b8](#other-changes-in-v100b8) |

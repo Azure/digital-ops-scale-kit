@@ -1144,6 +1144,27 @@ def test_a_refused_answer_file_is_named_in_private_output_only(
     assert "PRIVATE" not in "".join(run(True)) + "".join(run(True, "--output", "json"))
 
 
+@pytest.mark.parametrize("option", ["--site-file", "--input-file"])
+@pytest.mark.parametrize("value,reason", [
+    ("*PRIVATE", "found an alias that no anchor defines. Quote a value that begins with *."),
+    ("!!int PRIVATE", "found a value that its type cannot hold. Correct it, or remove any type tag"),
+    ("[PRIVATE", "expected ',' or ']'"),
+    ("[" * 60 + "]" * 60, "limits. YAML structure exceeds the inspection limit. See"),
+], ids=["alias", "tagged value", "syntax", "depth"])
+def test_an_operator_file_that_yaml_cannot_read_gives_the_reason_in_private_output(
+    guided_workspace, tmp_path, capsys, monkeypatch, option, value, reason,
+):
+    path = tmp_path / "operator.yaml"
+    path.write_text(f"name: {value}\n", encoding="utf-8")
+    for redacted in ("0", "1"):
+        monkeypatch.setenv("SITEOPS_REDACT_OUTPUT", redacted)
+        assert _invoke(["-w", str(guided_workspace), "validate", _manifest(guided_workspace), option, str(path)]) == 1
+        captured = capsys.readouterr()
+        text = " ".join((captured.out + captured.err).split())
+        assert (reason in text) is (redacted == "0")
+        assert "PRIVATE" not in text
+
+
 @pytest.mark.parametrize("arguments", [
     ["--input", "siteName=one"], ["--input", "PRIVATE=one"], ["--input-file", "answers.yaml"],
     ["--site-file", "site.yaml", "-l", "name=two"],

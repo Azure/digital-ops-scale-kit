@@ -10,7 +10,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import date
@@ -174,8 +174,11 @@ def _read_yaml(path: Path, *, label: str) -> Any:
             else f"{label} must be valid UTF-8 YAML within structural limits."
         )
         refused = GuidedInputError(message, diagnostic=diagnostic_from_error(error, subject="inputs", source=path))
-        line = refused.diagnostic.line
-        refused.private_message = f"{message} See {path}{f', line {line}' if line else ''}."
+        line, problem = refused.diagnostic.line, getattr(error, "problem", None)
+        detail = f" {error}" if isinstance(error, yamlio.YamlStructureLimitError) else (
+            f" The parser {str(problem).rstrip('.')}." if problem else ""
+        )
+        refused.private_message = f"{message}{detail} See {path}{f', line {line}' if line else ''}."
         raise refused from error
 
 
@@ -1037,10 +1040,18 @@ class InputContract:
                 if controller != field.when.equals:
                     if field.name in file_values or field.name in inline_values:
                         expected = json.dumps(field.when.equals)
-                        raise GuidedInputError(
+                        from_file = field.name in map_sources or field.name not in inline_values
+                        error = GuidedInputError(
+                            f"Input '{field.name}' applies only for another value of '{field.when.input}'. "
+                            f"Remove it, or change '{field.when.input}'.",
+                            subject="inputs",
+                        )
+                        error.private_message = (
                             f"Input '{field.name}' applies only when '{field.when.input}' is {expected}. "
                             f"Remove it, or set '{field.when.input}' to {expected}."
                         )
+                        with naming_file(values_file, subject="inputs") if from_file else nullcontext():
+                            raise error
                     continue
             value = effective.get(field.name, _MISSING)
             if value is _MISSING or value is None or (
