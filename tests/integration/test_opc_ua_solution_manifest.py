@@ -724,7 +724,8 @@ class TestOpcUaSolutionDataFlowing:
             )
             # Best-effort cleanup of any residue from a previous attempt
             # (e.g., a prior failed test left the pod behind).
-            delete_resource("pod", self.POD_NAME, aio_namespace)
+            # One that still runs can use its 30 second grace period to stop.
+            delete_resource("pod", self.POD_NAME, aio_namespace, timeout=90)
             try:
                 apply_manifest(manifest)
                 # Wait briefly for the API server to project the pod and
