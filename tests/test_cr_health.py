@@ -199,6 +199,39 @@ def test_polls_until_health_becomes_available(monkeypatch, no_sleep):
     assert calls["n"] == len(readings), "stopped polling before health settled"
 
 
+def _failed_read(category, stderr=""):
+    return kube.KubectlError("'flow' did not appear.", 1, stderr, category)
+
+
+def test_a_read_that_times_out_does_not_end_the_health_wait(monkeypatch, no_sleep):
+    readings = iter([_failed_read("timeout"), _cr("Unknown"), _failed_read("timeout"), _cr("Available")])
+
+    def read(*_args, **_kwargs):
+        reading = next(readings)
+        if isinstance(reading, Exception):
+            raise reading
+        return reading
+
+    monkeypatch.setattr(kube, "wait_for_cr", read)
+    assert kube.wait_for_cr_health("dataflows", "flow", "ns", **_BUDGET)["status"] == "Available"
+
+
+@pytest.mark.parametrize("category,stderr,reads", [
+    ("timeout", "", range(3, 11)), (None, "Error from server (Forbidden): no", [1]),
+], ids=["times out until the budget ends", "refused"])
+def test_a_health_wait_that_cannot_read_raises_the_read_error(monkeypatch, no_sleep, category, stderr, reads):
+    calls = []
+
+    def read(*_args, **_kwargs):
+        calls.append(1)
+        raise _failed_read(category, stderr)
+
+    monkeypatch.setattr(kube, "wait_for_cr", read)
+    with pytest.raises(kube.KubectlError, match="did not appear"):
+        kube.wait_for_cr_health("dataflows", "flow", "ns", **_BUDGET)
+    assert len(calls) in reads
+
+
 def test_unhealthy_reports_the_reason_and_message(monkeypatch, no_sleep):
     """The reason and message are what name the underlying fault."""
     monkeypatch.setattr(

@@ -945,6 +945,8 @@ def wait_for_cr_health(
         AssertionError: The status did not reach `expected` within the budget.
             The message carries the last status with the reason and message AIO
             supplied, which is what names the underlying fault.
+        KubectlError: The resource could not be read. A read that times out is
+            repeated within the budget.
     """
     deadline = time.monotonic() + timeout
     observed: str | None = None
@@ -954,12 +956,17 @@ def wait_for_cr_health(
         # budget is a wall-clock bound. Without that, a read starting just
         # before the deadline runs to its own timeout past it.
         remaining = deadline - time.monotonic()
-        health = cr_health(
-            resource_type,
-            name,
-            namespace,
-            timeout=max(1, int(min(_HEALTH_READ_TIMEOUT, max(remaining, 1)))),
-        )
+        try:
+            health = cr_health(
+                resource_type,
+                name,
+                namespace,
+                timeout=max(1, int(min(_HEALTH_READ_TIMEOUT, max(remaining, 1)))),
+            )
+        except KubectlError as error:
+            if error_category(error) != "timeout" or time.monotonic() >= deadline:
+                raise
+            continue
         observed = health.get("status")
         if isinstance(observed, str) and observed.casefold() == expected.casefold():
             return health
