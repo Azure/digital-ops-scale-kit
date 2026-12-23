@@ -480,10 +480,122 @@ def test_a_kubectl_timeout_names_the_command_without_its_kubeconfig(monkeypatch)
         kube, "subprocess", SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
     )
 
-    with pytest.raises(subprocess.TimeoutExpired) as timeout:
+    with pytest.raises(kube.KubectlError) as timeout:
         kube.kubectl_text(["logs", "pod", "-n", "ns"])
 
+    assert kube.error_category(timeout.value) == "timeout"
     assert _KUBECONFIG not in str(timeout.value) and "<kubeconfig>" in str(timeout.value)
+
+
+# The last line kubectl printed when its own limit expired, recorded from v1.27.1 and v1.36.1 against
+# a listener that never answers and one that stops partway through its answer.
+_LIMITS = {
+    "no-answer": "Unable to connect to the server: net/http: request canceled "
+                 "(Client.Timeout exceeded while awaiting headers)",
+    "no-answer-context": "Unable to connect to the server: context deadline exceeded",
+    "partial-answer": "error: unexpected error when reading response body. Please retry. Original error: "
+                      "net/http: request canceled (Client.Timeout or context cancellation while reading body)",
+    "partial-answer-connection": "error: unexpected error when reading response body. Please retry. Original "
+                                 "error: read tcp 127.0.0.1:50454->127.0.0.1:50443: use of closed network "
+                                 "connection (Client.Timeout or context cancellation while reading body)",
+    "partial-log": "error: context deadline exceeded",
+    "apply": 'error: error validating "STDIN": error validating data: failed to download openapi: Get '
+             '"http://127.0.0.1:50443/openapi/v2?timeout=10s": context deadline exceeded; if you choose to '
+             "ignore these errors, turn validation off with --validate=false",
+    "wait": "error: timed out waiting for the condition on jobs/trust",
+    # The reasons `Timeout` and `ServerTimeout` of the Kubernetes API, apimachinery `StatusReason`.
+    "server-timeout": "Error from server (Timeout): request did not complete within requested timeout",
+    "server-busy": "Error from server (ServerTimeout): The get operation against secrets could not be "
+                   "completed at this time, please try again.",
+}
+# kubectl logs each request it repeats, and then prints the error it failed with.
+_RETRIED = (
+    'E1222 18:52:46.319382   31956 memcache.go:265] "Unhandled Error" err="couldn\'t get current server API '
+    'group list: Get \\"http://127.0.0.1:50443/api?timeout=10s\\": context deadline exceeded '
+    '(Client.Timeout exceeded while awaiting headers)"\n'
+)
+
+
+@pytest.mark.parametrize("line", _LIMITS.values(), ids=_LIMITS.keys())
+def test_a_limit_that_kubectl_or_the_server_reached_first_reads_as_a_timeout(line):
+    assert kube.error_category(kube.KubectlError("", 1, f"{_RETRIED}{line}\n")) == "timeout"
+
+
+@pytest.mark.parametrize(("line", "category"), [
+    ("Error from server (Forbidden): secrets is forbidden", "forbidden"),
+    ("The connection to the server 127.0.0.1:50443 was refused - did you specify the right host or port?",
+     "failed"),
+    ("Error from server (InternalError): failed calling webhook: context deadline exceeded\n"
+     "error: context deadline exceeded", "failed"),
+], ids=["forbidden", "refused", "webhook"])
+def test_a_timeout_that_is_not_the_final_error_does_not_name_it(line, category):
+    assert kube.error_category(kube.KubectlError("", 1, _RETRIED + line)) == category
+
+
+def _replies(monkeypatch, *replies):
+    """Answer each kubectl call with the next reply, and the last one from then on. A reply is a
+    document, a string as the error output of a failed call, or None for a call that never ends.
+    Return the calls' arguments."""
+    calls = []
+
+    def run(args, **kwargs):
+        reply = replies[min(len(calls), len(replies) - 1)]
+        calls.append(args)
+        if reply is None:
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        failed = isinstance(reply, str)
+        return SimpleNamespace(
+            returncode=int(failed), stdout=b"" if failed else json.dumps(reply).encode(),
+            stderr=reply.encode() if failed else b"",
+        )
+
+    monkeypatch.setattr(
+        kube, "subprocess", SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
+    )
+    return calls
+
+
+def _deployment(generation=2, **status):
+    """A Deployment of one replica whose rollout is complete, with `status` in place of its own."""
+    settled = {"observedGeneration": 2, "replicas": 1, "updatedReplicas": 1, "readyReplicas": 1,
+               "availableReplicas": 1}
+    return {"metadata": {"name": "simulator", "generation": generation}, "spec": {"replicas": 1},
+            "status": {**settled, **status}}
+
+
+_SLICE = {"endpoints": [{"addresses": ["10.0.0.1"], "conditions": {"ready": True}}]}
+
+
+@pytest.mark.parametrize(("wait", "answer"), [
+    (lambda: kube.wait_for_secret("trust", "ns", timeout=10), {"metadata": {"name": "trust"}}),
+    (lambda: kube.wait_for_cr("things.x.io", "trust", "ns", timeout=10), {"metadata": {"name": "trust"}}),
+    (lambda: kube.wait_for_cr_deleted("things.x.io", "trust", "ns", timeout=10),
+     'Error from server (NotFound): things "trust" not found'),
+    (lambda: kube.wait_for_deployment_ready("simulator", "ns", timeout=10), _deployment()),
+    (lambda: kube.wait_for_service_endpoints("simulator", "ns", timeout=10), {"items": [_SLICE]}),
+    (lambda: kube.wait_for_pod_phase("probe", "ns", timeout=10),
+     {"metadata": {"name": "probe"}, "status": {"phase": "Succeeded"}}),
+    (lambda: kube.wait_for_job_complete("trust", "ns", timeout=10), {"metadata": {"name": "trust"}}),
+], ids=["secret", "appear", "deleted", "deployment", "endpoints", "pod-phase", "job"])
+def test_a_wait_outlasts_one_call_that_never_ends(monkeypatch, wait, answer):
+    calls = _replies(monkeypatch, None, answer)
+
+    wait()
+
+    assert len(calls) > 1
+
+
+@pytest.mark.parametrize(("error", "category", "repeated"), [
+    (_LIMITS["no-answer"], "timeout", True),
+    ("Error from server (Forbidden): jobs is forbidden", "forbidden", False),
+], ids=["timeout", "forbidden"])
+def test_a_job_wait_repeats_only_a_call_that_timed_out(monkeypatch, error, category, repeated):
+    calls = _replies(monkeypatch, error)
+
+    with pytest.raises(kube.KubectlError) as failure:
+        kube.wait_for_job_complete("trust", "ns", timeout=10)
+
+    assert kube.error_category(failure.value) == category and (len(calls) > 1) == repeated
 
 
 def _stand_in(monkeypatch, tmp_path, *, stdout=b"", stderr=b"", code=0):

@@ -142,6 +142,13 @@ def text_for_output(text: str, site_name: str | None = None) -> str:
 # kubectl writes the error it failed with at the start of a line. That error's text can quote
 # another, such as a webhook's, so only the first such line names the failure.
 _SERVER_ERROR = re.compile(r"^Error from server \((\w+)\)", re.MULTILINE)
+# How kubectl ends when its own limit expires: `--request-timeout` before or partway through an
+# answer, or `--timeout` in `kubectl wait`. Its log lines for retried requests start otherwise.
+_CLIENT_TIMEOUT = re.compile(
+    r"^(?:Unable to connect to the server|error): .*(?:context deadline exceeded|\(Client\.Timeout )"
+    r"|^error: timed out waiting for the condition on ",
+    re.MULTILINE,
+)
 
 
 def _primary_reason(stderr: Any) -> str | None:
@@ -158,10 +165,14 @@ def error_category(error: BaseException) -> str:
         return "kubectl unavailable"
     if getattr(error, "category", None):
         return error.category
-    reason = _primary_reason(getattr(error, "stderr", ""))
-    return {"Forbidden": "forbidden", "NotFound": "not found", "BadRequest": "bad request"}.get(
-        reason, "failed"
-    )
+    stderr = getattr(error, "stderr", "")
+    reason = _primary_reason(stderr)
+    if reason is None and isinstance(stderr, str) and _CLIENT_TIMEOUT.search(stderr):
+        return "timeout"
+    return {
+        "Forbidden": "forbidden", "NotFound": "not found", "BadRequest": "bad request",
+        "Timeout": "timeout", "ServerTimeout": "timeout",
+    }.get(reason, "failed")
 
 
 # The category of a kubectl result that is not UTF-8, or not the JSON document it should be.
@@ -179,8 +190,13 @@ def _run(full_args: list[str], *, timeout: float, input: str | None = None) -> s
 
     Text decoding in the process would fail on a byte that is not UTF-8, and on Windows it would
     turn the whole stream into None. Here stderr becomes text with U+FFFD for such a byte, and each
-    reader decodes stdout as it needs: as text the same way, or as JSON strictly. A timeout names
-    the command with its kubeconfig path replaced.
+    reader decodes stdout as it needs: as text the same way, or as JSON strictly.
+
+    Raises:
+        KubectlError: with category `timeout` when kubectl does not finish within `timeout`, so a
+            poll retries it as it retries a request that timed out. kubectl repeats its first
+            request to a silent API server, so it can outlast this limit. The message names the
+            command with its kubeconfig path replaced.
     """
     try:
         proc = subprocess.run(
@@ -188,7 +204,9 @@ def _run(full_args: list[str], *, timeout: float, input: str | None = None) -> s
             capture_output=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
-        raise subprocess.TimeoutExpired(scrub_command(full_args), error.timeout) from None
+        raise KubectlError(
+            str(subprocess.TimeoutExpired(scrub_command(full_args), error.timeout)), 1, "", "timeout"
+        ) from None
     proc.stderr = _decoded(proc.stderr)
     return proc
 
@@ -1062,7 +1080,7 @@ def is_available() -> bool:
             timeout=15,
         )
         return proc.returncode == 0
-    except (subprocess.TimeoutExpired, FileNotFoundError):
+    except (KubectlError, FileNotFoundError):
         return False
 
 
@@ -1191,26 +1209,41 @@ def wait_for_job_complete(
     *,
     timeout: int = 360,
 ) -> dict[str, Any]:
-    """Wait for one Kubernetes Job to report its Complete condition."""
-    args = [
-        *_kubectl_base(),
-        "wait",
-        "--for=condition=complete",
-        f"job/{name}",
-        "-n",
-        namespace,
-        f"--timeout={timeout}s",
-        f"--request-timeout={KUBECTL_REQUEST_TIMEOUT}",
-    ]
-    proc = _run(args, timeout=timeout + 30)
-    if proc.returncode != 0:
-        raise KubectlError(
-            f"kubectl wait for job/{name} failed (exit {proc.returncode}): "
-            f"{text_for_output(proc.stderr.strip())}",
-            proc.returncode,
-            proc.stderr,
-        )
-    return kubectl_object(["get", "job", name, "-n", namespace])
+    """Wait for one Kubernetes Job to report its Complete condition.
+
+    `kubectl wait` ends when its first request times out, so a call that timed out is repeated
+    until `timeout` seconds have passed.
+
+    Raises:
+        KubectlError: if the Job is not complete in time, or at once for any other failure.
+    """
+    deadline, remaining = time.monotonic() + timeout, timeout
+    while True:
+        args = [
+            *_kubectl_base(),
+            "wait",
+            "--for=condition=complete",
+            f"job/{name}",
+            "-n",
+            namespace,
+            f"--timeout={remaining}s",
+            f"--request-timeout={KUBECTL_REQUEST_TIMEOUT}",
+        ]
+        try:
+            proc = _run(args, timeout=remaining + 30)
+            if proc.returncode != 0:
+                raise KubectlError(
+                    f"kubectl wait for job/{name} failed (exit {proc.returncode}): "
+                    f"{text_for_output(proc.stderr.strip())}",
+                    proc.returncode,
+                    proc.stderr,
+                )
+            return kubectl_object(["get", "job", name, "-n", namespace])
+        except KubectlError as error:
+            remaining = int(deadline - time.monotonic())
+            if error_category(error) != "timeout" or remaining < 1:
+                raise
+        time.sleep(1)
 
 
 def get_endpoint_addresses(
