@@ -285,7 +285,7 @@ jobs:
           path: ${{ runner.temp }}/fleet/ownership
           merge-multiple: true
           digest-mismatch: error
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         if: steps.ownership.outputs.ownership-id != ''
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
